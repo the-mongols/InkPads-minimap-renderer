@@ -8,10 +8,12 @@ use crate::Rc;
 use crate::data::ResourceLoader;
 use crate::data::TranslationKey;
 use crate::data::Version;
+use crate::game_types::BuoyancyState;
 use crate::game_types::GameParamId;
 use crate::game_types::GunId;
 use crate::game_types::Vec2;
 use crate::game_types::Vec3;
+use crate::recognized::Recognized;
 
 /// Friendly game version (major, minor, patch) at which the captain-skill rework
 /// landed. Before this, a captain's learned skills are a single `learnedSkills`
@@ -28,6 +30,12 @@ use super::provider::GameMetadataProvider;
 pub use wows_core::units::BigWorldDistance;
 /// Distance newtypes. Defined in `wows-core`; re-exported so existing
 /// `wowsunpack::game_params::types::{Meters, ...}` paths keep working.
+pub use wows_core::units::Degrees;
+/// Distance newtypes. Defined in `wows-core`; re-exported so existing
+/// `wowsunpack::game_params::types::{Meters, ...}` paths keep working.
+pub use wows_core::units::Kilograms;
+/// Distance newtypes. Defined in `wows-core`; re-exported so existing
+/// `wowsunpack::game_params::types::{Meters, ...}` paths keep working.
 pub use wows_core::units::Km;
 /// Distance newtypes. Defined in `wows-core`; re-exported so existing
 /// `wowsunpack::game_params::types::{Meters, ...}` paths keep working.
@@ -40,7 +48,16 @@ pub use wows_core::units::MetersPerSecond;
 pub use wows_core::units::Millimeters;
 /// Distance newtypes. Defined in `wows-core`; re-exported so existing
 /// `wowsunpack::game_params::types::{Meters, ...}` paths keep working.
+pub use wows_core::units::Radians;
+/// Distance newtypes. Defined in `wows-core`; re-exported so existing
+/// `wowsunpack::game_params::types::{Meters, ...}` paths keep working.
+pub use wows_core::units::Seconds;
+/// Distance newtypes. Defined in `wows-core`; re-exported so existing
+/// `wowsunpack::game_params::types::{Meters, ...}` paths keep working.
 pub use wows_core::units::ShipModelDistance;
+/// Distance newtypes. Defined in `wows-core`; re-exported so existing
+/// `wowsunpack::game_params::types::{Meters, ...}` paths keep working.
+pub use wows_core::units::WorldDistance;
 
 /// Per-material armor thickness map.
 ///
@@ -416,6 +433,21 @@ pub enum Species {
 }
 
 impl Species {
+    /// The species a playable ship carries. Ship lists keep these and leave out buildings and the
+    /// other params that also have a species.
+    pub const SHIP_CLASSES: [Species; 6] =
+        [Self::AirCarrier, Self::Battleship, Self::Cruiser, Self::Destroyer, Self::Submarine, Self::Auxiliary];
+
+    /// The order ship lists group classes in.
+    pub const CLASS_DISPLAY_ORDER: [Species; 5] =
+        [Self::Destroyer, Self::Cruiser, Self::Battleship, Self::AirCarrier, Self::Submarine];
+
+    /// Where this species sorts in [`Self::CLASS_DISPLAY_ORDER`]. Every other species sorts after
+    /// those, together.
+    pub fn class_display_rank(self) -> usize {
+        Self::CLASS_DISPLAY_ORDER.iter().position(|class| *class == self).unwrap_or(Self::CLASS_DISPLAY_ORDER.len())
+    }
+
     pub fn from_name(name: &str) -> crate::recognized::Recognized<Self> {
         use crate::recognized::Recognized;
         match name {
@@ -605,6 +637,13 @@ impl Species {
     }
 }
 
+/// A ship tier as the game writes it, in roman numerals. A tier outside I to XI shows as `?`.
+pub fn tier_roman(tier: u32) -> &'static str {
+    const NUMERALS: [&str; 11] = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI"];
+
+    tier.checked_sub(1).and_then(|index| NUMERALS.get(index as usize)).copied().unwrap_or("?")
+}
+
 #[derive(Builder, Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
@@ -698,10 +737,10 @@ impl Param {
         }
     }
 
-    /// Returns the DogTag data if this param is a DogTag type.
-    pub fn dog_tag(&self) -> Option<&DogTag> {
+    /// Returns the modifier set if this param is a `Modifier` param.
+    pub fn modifier_param(&self) -> Option<&ModifierParam> {
         match &self.data {
-            ParamData::DogTag(d) => Some(d),
+            ParamData::Modifier(m) => Some(m),
             _ => None,
         }
     }
@@ -722,12 +761,35 @@ impl Param {
         }
     }
 
+    /// Returns the DogTag data if this param is a DogTag type.
+    pub fn dog_tag(&self) -> Option<&DogTag> {
+        match &self.data {
+            ParamData::DogTag(d) => Some(d),
+            _ => None,
+        }
+    }
+
     /// Returns the Unit data if this param is a Unit (ship module) type.
     pub fn unit(&self) -> Option<&Unit> {
         match &self.data {
             ParamData::Unit(u) => Some(u),
             _ => None,
         }
+    }
+
+    /// This ship param with its main battery in the alternative fire mode.
+    /// See [`Vehicle::in_alternative_fire_mode`].
+    pub fn in_alternative_fire_mode(&self) -> Option<Self> {
+        let vehicle = self.vehicle()?.in_alternative_fire_mode()?;
+
+        Some(Self {
+            id: self.id,
+            index: self.index.clone(),
+            name: self.name.clone(),
+            species: self.species.clone(),
+            nation: self.nation.clone(),
+            data: ParamData::Vehicle(vehicle),
+        })
     }
 }
 
@@ -851,19 +913,49 @@ impl MountSpecies {
             _ => None,
         }
     }
+}
 
-    /// Display group name for Blender outliner hierarchy.
-    pub fn display_group(&self) -> &'static str {
+/// A yaw arc in a mount's own frame, from `start` turning toward increasing
+/// yaw until `end`, wrapping through 180 when `start > end`. Yaw 0 is the
+/// direction the mount's hull hardpoint faces. GameParams `horizSector` and
+/// `deadZone` entries use this form (the client's `angleInSector`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct YawSector {
+    pub start: Degrees,
+    pub end: Degrees,
+}
+
+impl YawSector {
+    pub fn new(start: Degrees, end: Degrees) -> Self {
+        Self { start, end }
+    }
+
+    /// Whether `yaw` lies on the arc, ends included.
+    pub fn contains(&self, yaw: Degrees) -> bool {
+        let width = (self.end.value() - self.start.value()).rem_euclid(360.0);
+        let offset = (yaw.value() - self.start.value()).rem_euclid(360.0);
+
+        offset <= width
+    }
+}
+
+/// How far a mount turns, from GameParams `horizSector`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub enum Traverse {
+    /// `horizSector` with equal ends: the client does not limit rotation.
+    Unlimited,
+    Limited(YawSector),
+}
+
+impl Traverse {
+    pub fn allows(&self, yaw: Degrees) -> bool {
         match self {
-            Self::Main => "Main Battery",
-            Self::Secondary => "Secondary Battery",
-            Self::AAircraft => "AA Guns",
-            Self::Torpedo => "Torpedoes",
-            Self::DCharge => "Depth Charges",
-            Self::FireControl => "Fire Control",
-            Self::Search => "Radar",
-            Self::MissileGun => "Missiles",
-            Self::Decoration => "Decorations",
+            Self::Unlimited => true,
+            Self::Limited(sector) => sector.contains(yaw),
         }
     }
 }
@@ -894,11 +986,56 @@ pub struct MountPoint {
     /// to `[pitch_min, pitch_max]`.
     #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
     pitch_dead_zones: Vec<[f32; 4]>,
+    /// Yaw limits from `horizSector`. Absent on mounts that do not aim.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    traverse: Option<Traverse>,
+    /// `deadZone` arcs: the mount turns through them but does not fire.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
+    yaw_dead_zones: Vec<YawSector>,
+    /// `additionalAimSector`: the turn, relative to the mount's yaw, a
+    /// torpedo makes after launch (the client's start maneuver; its aim
+    /// sector is `horizSector` widened by these offsets). `None` when the
+    /// mount has no start maneuver.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    aim_offsets: Option<YawSector>,
+    /// `numBarrels`: barrels or tubes on the mount.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    num_barrels: Option<u32>,
+    /// Projectile param names from `ammoList`.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
+    ammo: Vec<String>,
+    /// Whitelist of misc-part node names (`MP_*`) from this mount's model that are
+    /// visible when the mount is equipped. The game's `MiscsController` shows a
+    /// mount model's misc node only if its full node name is in this list (or its
+    /// misc name is in an active `custom_miscs` preset).
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Vec::is_empty"))]
+    misc_filter: Vec<String>,
+    /// Preset-keyed extra misc names shown for this mount (e.g. `"battle"` or
+    /// `"dock"` -> misc names). The armor viewer applies the `battle` preset.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "HashMap::is_empty"))]
+    custom_miscs: HashMap<String, Vec<String>>,
+    /// The mount's own GameParams entry. `None` when the mount lists none.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    param: Option<MountParam>,
 }
 
 impl MountPoint {
     pub fn new(hp_name: String, model_path: String) -> Self {
-        Self { hp_name, model_path, mount_armor: None, species: None, pitch_dead_zones: Vec::new() }
+        Self {
+            hp_name,
+            model_path,
+            mount_armor: None,
+            species: None,
+            pitch_dead_zones: Vec::new(),
+            traverse: None,
+            yaw_dead_zones: Vec::new(),
+            aim_offsets: None,
+            num_barrels: None,
+            ammo: Vec::new(),
+            misc_filter: Vec::new(),
+            custom_miscs: HashMap::new(),
+            param: None,
+        }
     }
 
     pub fn with_armor(
@@ -908,7 +1045,119 @@ impl MountPoint {
         species: Option<MountSpecies>,
         pitch_dead_zones: Vec<[f32; 4]>,
     ) -> Self {
-        Self { hp_name, model_path, mount_armor, species, pitch_dead_zones }
+        Self {
+            hp_name,
+            model_path,
+            mount_armor,
+            species,
+            pitch_dead_zones,
+            traverse: None,
+            yaw_dead_zones: Vec::new(),
+            aim_offsets: None,
+            num_barrels: None,
+            ammo: Vec::new(),
+            misc_filter: Vec::new(),
+            custom_miscs: HashMap::new(),
+            param: None,
+        }
+    }
+
+    /// Attach misc-part selection data (`miscFilter` / `customMiscs`) to this mount.
+    pub fn with_miscs(mut self, misc_filter: Vec<String>, custom_miscs: HashMap<String, Vec<String>>) -> Self {
+        self.misc_filter = misc_filter;
+        self.custom_miscs = custom_miscs;
+        self
+    }
+
+    /// Attach the mount's own GameParams entry.
+    pub fn with_param(mut self, param: Option<MountParam>) -> Self {
+        self.param = param;
+        self
+    }
+
+    pub fn param(&self) -> Option<&MountParam> {
+        self.param.as_ref()
+    }
+
+    /// Attach aiming data: yaw limits, yaw dead zones, the start maneuver
+    /// offsets, barrel count and ammo.
+    pub fn with_aiming(
+        mut self,
+        traverse: Option<Traverse>,
+        yaw_dead_zones: Vec<YawSector>,
+        aim_offsets: Option<YawSector>,
+        num_barrels: Option<u32>,
+        ammo: Vec<String>,
+    ) -> Self {
+        self.traverse = traverse;
+        self.yaw_dead_zones = yaw_dead_zones;
+        self.aim_offsets = aim_offsets;
+        self.num_barrels = num_barrels;
+        self.ammo = ammo;
+        self
+    }
+
+    pub fn traverse(&self) -> Option<Traverse> {
+        self.traverse
+    }
+
+    pub fn yaw_dead_zones(&self) -> &[YawSector] {
+        &self.yaw_dead_zones
+    }
+
+    pub fn aim_offsets(&self) -> Option<YawSector> {
+        self.aim_offsets
+    }
+
+    pub fn num_barrels(&self) -> Option<u32> {
+        self.num_barrels
+    }
+
+    pub fn ammo(&self) -> &[String] {
+        &self.ammo
+    }
+
+    /// Whether the mount can fire at `yaw` in its own frame: from a yaw
+    /// inside its traverse and outside every yaw dead zone, and for a mount
+    /// with a start maneuver, from any such yaw its torpedoes turn onto
+    /// `yaw` from. `None` when the mount has no traverse data.
+    pub fn can_fire_at(&self, yaw: Degrees) -> Option<bool> {
+        // Nudge either side of an arc end, past the closed end itself.
+        const NUDGE: f32 = 0.01;
+
+        let traverse = self.traverse?;
+        let fires_from = |launcher: Degrees| {
+            traverse.allows(launcher) && !self.yaw_dead_zones.iter().any(|zone| zone.contains(launcher))
+        };
+        let Some(offsets) = self.aim_offsets else {
+            return Some(fires_from(yaw));
+        };
+
+        // The launcher yaws whose torpedoes turn onto `yaw`. The yaws a
+        // launcher fires from are arcs ending at traverse and dead zone
+        // ends, so this arc meets one exactly when one of its own ends, or
+        // a point just beside such an end, fires.
+        let launchers = YawSector::new(
+            Degrees::new(yaw.value() - offsets.end.value()),
+            Degrees::new(yaw.value() - offsets.start.value()),
+        );
+        let traverse_ends = match traverse {
+            Traverse::Unlimited => Vec::new(),
+            Traverse::Limited(sector) => vec![sector.start, sector.end],
+        };
+        let ends = traverse_ends.into_iter().chain(self.yaw_dead_zones.iter().flat_map(|zone| [zone.start, zone.end]));
+        let beside_ends = ends.flat_map(|end| [Degrees::new(end.value() - NUDGE), Degrees::new(end.value() + NUDGE)]);
+        let mut candidates = [launchers.start, launchers.end].into_iter().chain(beside_ends);
+
+        Some(candidates.any(|launcher| launchers.contains(launcher) && fires_from(launcher)))
+    }
+
+    pub fn misc_filter(&self) -> &[String] {
+        &self.misc_filter
+    }
+
+    pub fn custom_miscs(&self) -> &HashMap<String, Vec<String>> {
+        &self.custom_miscs
     }
 
     pub fn hp_name(&self) -> &str {
@@ -932,15 +1181,43 @@ impl MountPoint {
     }
 
     /// Get the minimum barrel elevation (degrees) at a given yaw angle (degrees)
-    /// by checking pitch dead zones. Returns 0.0 if no dead zone applies.
-    pub fn min_pitch_at_yaw(&self, yaw_deg: f32) -> f32 {
-        for dz in &self.pitch_dead_zones {
+    /// by checking pitch dead zones. `None` if no dead zone applies.
+    pub fn min_pitch_at_yaw(&self, yaw_deg: f32) -> Option<f32> {
+        self.pitch_dead_zones.iter().find_map(|dz| {
             let [yaw_min, yaw_max, pitch_min, _pitch_max] = *dz;
-            if yaw_deg >= yaw_min && yaw_deg <= yaw_max {
-                return pitch_min;
-            }
-        }
-        0.0
+            (yaw_deg >= yaw_min && yaw_deg <= yaw_max).then_some(pitch_min)
+        })
+    }
+}
+
+/// The GameParams entry a mount is built from, e.g. `PAGM034_16in50_Mk7`.
+/// The game translates gun and torpedo mounts under `IDS_<NAME>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct MountParam {
+    id: GameParamId,
+    /// e.g. `PAGM034`.
+    index: String,
+    /// e.g. `PAGM034_16in50_Mk7`.
+    name: String,
+}
+
+impl MountParam {
+    pub fn new(id: GameParamId, index: String, name: String) -> Self {
+        Self { id, index, name }
+    }
+
+    pub fn id(&self) -> GameParamId {
+        self.id
+    }
+
+    pub fn index(&self) -> &str {
+        &self.index
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 }
 
@@ -984,11 +1261,32 @@ pub struct Exterior {
     /// Empty for camos with no gameplay effect.
     #[cfg_attr(feature = "serde", serde(default))]
     modifiers: Vec<CrewSkillModifier>,
+    /// Whether this exterior is a tile camo. Universal (all-ship) camos are the
+    /// `MSkin`-species exteriors with this flag set; see `discover_universal_camo_schemes`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[builder(default)]
+    is_tileflage: bool,
+    /// Fallback camouflage texture used when the peculiarity is not owned. Some decorative
+    /// `Skin`/`MSkin` exteriors leave `camouflage` empty and carry the texture name here.
+    #[cfg_attr(feature = "serde", serde(default))]
+    unpeculiar_camouflage: Option<String>,
+    /// Whether this exterior is hidden from the shop/offering (legacy/removed items).
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[builder(default)]
+    hidden: bool,
+    /// Models the exterior swaps in (`peculiarityModels`), sorted by stock path.
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[builder(default)]
+    peculiarity_models: Vec<PeculiarityModel>,
 }
 
 impl Exterior {
     pub fn camouflage(&self) -> Option<&str> {
         self.camouflage.as_deref()
+    }
+
+    pub fn unpeculiar_camouflage(&self) -> Option<&str> {
+        self.unpeculiar_camouflage.as_deref()
     }
 
     pub fn title(&self) -> Option<&str> {
@@ -998,6 +1296,28 @@ impl Exterior {
     pub fn modifiers(&self) -> &[CrewSkillModifier] {
         &self.modifiers
     }
+
+    pub fn is_tileflage(&self) -> bool {
+        self.is_tileflage
+    }
+
+    pub fn hidden(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn peculiarity_models(&self) -> &[PeculiarityModel] {
+        &self.peculiarity_models
+    }
+}
+
+/// One `peculiarityModels` entry: a stock model and the model an exterior
+/// shows in its place. Both are VFS `.model` paths.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct PeculiarityModel {
+    pub stock: String,
+    pub replacement: String,
 }
 
 /// All range data associated with a specific hull upgrade.
@@ -1010,9 +1330,11 @@ impl Exterior {
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub struct HullUpgradeConfig {
     /// Sea detection range in km.
-    pub detection_km: Km,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub detection_km: Option<Km>,
     /// Air detection range in km.
-    pub air_detection_km: Km,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub air_detection_km: Option<Km>,
     /// Component type key to component name (e.g. "artillery" -> "AB1_Artillery").
     #[cfg_attr(feature = "serde", serde(default))]
     pub component_names: HashMap<super::keys::ComponentType, String>,
@@ -1027,6 +1349,10 @@ pub struct HullUpgradeConfig {
     /// Used to position the waterline plane on the ship model.
     #[cfg_attr(feature = "serde", serde(default))]
     pub dock_y_offset: Option<f32>,
+    /// Skeleton extender paths the hull component adds in battle
+    /// (`customSkeletonExtenders.battle`), keyed by hull section, e.g. `MidFront`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub battle_skeleton_extenders: HashMap<String, Vec<String>>,
     /// Mount points grouped by component type key (default selection).
     #[cfg_attr(feature = "serde", serde(default))]
     pub mounts_by_type: HashMap<super::keys::ComponentType, ComponentMounts>,
@@ -1292,13 +1618,14 @@ pub struct ShipConfigData {
     /// Secondary (ATBA) ammo GameParam name per gun, ordered by hardpoint number
     /// (HP_GGS_<n>). Index == wire gunID under the assumption that the client's
     /// gun list follows hardpoint numeric order. Used for per-gun dot pacing;
-    /// empty string marks a mount with no resolvable ammo so indices stay aligned.
-    pub secondary_guns: Vec<String>,
+    /// `None` marks a mount with no resolvable ammo so indices stay aligned.
+    pub secondary_guns: Vec<Option<String>>,
 }
 
 /// Resolved ship range values in real-world units.
 /// Detection is in km, all weapon/consumable ranges are in meters.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub struct ShipRanges {
     /// Sea detection range in km.
     pub detection_km: Option<Km>,
@@ -1321,18 +1648,20 @@ pub struct ShipRanges {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub struct HitLocation {
-    max_hp: f32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    max_hp: Option<f32>,
     hl_type: String,
-    regenerated_hp_part: f32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    regenerated_hp_part: Option<f32>,
     /// Default armor plating thickness for this zone, in mm.
     #[cfg_attr(feature = "serde", serde(default))]
-    thickness: f32,
+    thickness: Option<f32>,
     #[cfg_attr(feature = "serde", serde(default))]
     splash_boxes: Vec<String>,
 }
 
 impl HitLocation {
-    pub fn max_hp(&self) -> f32 {
+    pub fn max_hp(&self) -> Option<f32> {
         self.max_hp
     }
 
@@ -1340,17 +1669,104 @@ impl HitLocation {
         &self.hl_type
     }
 
-    pub fn regenerated_hp_part(&self) -> f32 {
+    pub fn regenerated_hp_part(&self) -> Option<f32> {
         self.regenerated_hp_part
     }
 
     /// Default armor plating thickness for this zone, in mm.
-    pub fn thickness(&self) -> f32 {
+    pub fn thickness(&self) -> Option<f32> {
         self.thickness
     }
 
     pub fn splash_boxes(&self) -> &[String] {
         &self.splash_boxes
+    }
+}
+
+/// A price in credits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(transparent))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct Credits(u64);
+
+impl Credits {
+    pub fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub fn value(self) -> u64 {
+        self.0
+    }
+}
+
+/// A price in doubloons (GameParams `costGold`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(transparent))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct Doubloons(u64);
+
+impl Doubloons {
+    pub fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub fn value(self) -> u64 {
+        self.0
+    }
+}
+
+/// An amount of ship experience.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(transparent))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct Experience(u64);
+
+impl Experience {
+    pub fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub fn value(self) -> u64 {
+        self.0
+    }
+}
+
+/// Port price and research-tree links from a ship's `ShipUpgradeInfo`. A zero
+/// price in GameParams means the ship is not sold for that currency and is
+/// stored as `None`.
+#[derive(Clone, Builder, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct ShipResearch {
+    cost_credits: Option<Credits>,
+    cost_doubloons: Option<Doubloons>,
+    cost_xp: Option<Experience>,
+    /// Ship param names unlocked by researching this ship's modules.
+    #[builder(default)]
+    next_ships: Vec<String>,
+    /// Ship param name that must be researched before this ship can be bought.
+    required_ship: Option<String>,
+}
+
+impl ShipResearch {
+    pub fn cost_credits(&self) -> Option<Credits> {
+        self.cost_credits
+    }
+
+    pub fn cost_doubloons(&self) -> Option<Doubloons> {
+        self.cost_doubloons
+    }
+
+    pub fn cost_xp(&self) -> Option<Experience> {
+        self.cost_xp
+    }
+
+    pub fn next_ships(&self) -> &[String] {
+        &self.next_ships
+    }
+
+    pub fn required_ship(&self) -> Option<&str> {
+        self.required_ship.as_deref()
     }
 }
 
@@ -1384,6 +1800,19 @@ pub struct Vehicle {
     /// Empty for ships that have no innate skills.
     #[cfg_attr(feature = "serde", serde(default))]
     innate_skills: Vec<InnateSkill>,
+    /// Price and research links. Empty when the build carries none.
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[builder(default)]
+    research: ShipResearch,
+    /// Param name of the ship this one replicates (GameParams `originShipName`),
+    /// e.g. a collaboration or recolored premium version. The client shows the
+    /// origin's name when the player turns the replica's series off.
+    #[cfg_attr(feature = "serde", serde(default))]
+    origin_ship: Option<String>,
+    /// Cosmetic series (GameParams `peculiarity`), e.g. "azurlane" or
+    /// "arpeggio". `None` for ships outside any series.
+    #[cfg_attr(feature = "serde", serde(default))]
+    peculiarity: Option<String>,
 }
 
 impl Vehicle {
@@ -1393,6 +1822,12 @@ impl Vehicle {
 
     pub fn group(&self) -> &str {
         self.group.as_ref()
+    }
+
+    /// Whether this is a test/preview ship. WG marks these with a `group`
+    /// beginning with `"demo"` (e.g. `demoWithoutStats`, `demoWithStats`).
+    pub fn is_test_ship(&self) -> bool {
+        self.group.starts_with("demo")
     }
 
     pub fn abilities(&self) -> Option<&[Vec<(String, String)>]> {
@@ -1437,6 +1872,52 @@ impl Vehicle {
         &self.innate_skills
     }
 
+    /// Port price and research-tree links.
+    pub fn research(&self) -> &ShipResearch {
+        &self.research
+    }
+
+    /// Param name of the ship this one replicates, when it is a replica.
+    pub fn origin_ship(&self) -> Option<&str> {
+        self.origin_ship.as_deref()
+    }
+
+    /// Cosmetic series, e.g. "azurlane". `None` outside any series.
+    pub fn peculiarity(&self) -> Option<&str> {
+        self.peculiarity.as_deref()
+    }
+
+    /// This ship with its main battery in the alternative fire mode: guns
+    /// reload for the mode's full reload and load its shells when it has its
+    /// own. `None` when the ship has no such mode.
+    pub fn in_alternative_fire_mode(&self) -> Option<Self> {
+        let components = self.ttx_components.as_ref()?;
+        let switched_components = components.in_alternative_fire_mode()?;
+
+        let mut switched = self.clone();
+        if let Some(config) = &mut switched.config_data {
+            for hull in config.hull_upgrades.values_mut() {
+                let mounted = hull.mounts_by_type.get_mut(&super::keys::ComponentType::Artillery);
+                for component in mounted.into_iter().chain(hull.alternative_mounts.values_mut()) {
+                    let Some(mode) = components.alternative_fire(&component.component_name) else {
+                        continue;
+                    };
+                    if mode.ammo.is_empty() {
+                        continue;
+                    }
+
+                    let names: Vec<String> = mode.ammo.iter().map(|ammo| ammo.name.clone()).collect();
+                    for mount in &mut component.mounts {
+                        mount.ammo = names.clone();
+                    }
+                }
+            }
+        }
+        switched.ttx_components = Some(switched_components);
+
+        Some(switched)
+    }
+
     /// Look up a specific hull upgrade config by name.
     pub fn hull_upgrade(&self, name: &str) -> Option<&HullUpgradeConfig> {
         self.config_data.as_ref()?.hull_upgrades.get(name)
@@ -1478,8 +1959,8 @@ impl Vehicle {
                 .and_then(|name| config.hull_upgrades.get(name))
                 .or_else(|| config.hull_upgrades.values().next());
             if let Some(hc) = hull_config {
-                ranges.detection_km = Some(hc.detection_km);
-                ranges.air_detection_km = Some(hc.air_detection_km);
+                ranges.detection_km = hc.detection_km;
+                ranges.air_detection_km = hc.air_detection_km;
                 ranges.main_battery_m = config.main_battery_m;
                 ranges.secondary_battery_m = config.secondary_battery_m;
                 // Torpedo range: look up all ammo params and take the max range
@@ -1535,18 +2016,96 @@ impl Vehicle {
     }
 }
 
+/// Client `ConsumableGroup` (`ConsumableConstants.py`): which group-scoped
+/// consumable coefficients apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub enum ConsumableGroup {
+    Ship,
+    Squadron,
+}
+
+impl ConsumableGroup {
+    /// Parse the GameParams `group` string. `None` for any other value.
+    pub fn from_game_str(group: &str) -> Option<Self> {
+        match group {
+            "ship" => Some(Self::Ship),
+            "squadron" => Some(Self::Squadron),
+            _ => None,
+        }
+    }
+}
+
+/// Client `ConsumableLifeCycleType` (`ConsumableConstants.py`) with the fields
+/// of its GameParams schema class (`CountBasedConsumable`,
+/// `TimeBasedConsumable`). A TIME_BASED category has no `numConsumables` or
+/// `workTime`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub enum ConsumableLifecycle {
+    /// A fixed number of charges, each active for `work_time`.
+    CountBased {
+        /// `numConsumables`: the base charge pool before build modifiers.
+        charges: crate::game_types::ChargeCount,
+        /// `workTime`, seconds.
+        work_time: f32,
+    },
+    /// A pool of seconds of use, drained while active and spent in
+    /// activations separated by `reloadTime`.
+    TimeBased {
+        /// `maxCapacity`.
+        capacity: ConsumableCapacity,
+        /// `minWorkTime`, seconds: the shortest activation.
+        min_work_time: f32,
+        /// `capacityRegenCoeff`: seconds of capacity regained per second
+        /// once an activation ends. Zero when the pool does not refill.
+        capacity_regen_coeff: f32,
+    },
+}
+
+/// `maxCapacity` of a TIME_BASED consumable.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub enum ConsumableCapacity {
+    Unlimited,
+    /// Seconds of use per battle before build modifiers.
+    Seconds(f32),
+}
+
+impl ConsumableCapacity {
+    /// Parse a GameParams `maxCapacity`, where `-1` marks an unlimited pool
+    /// (`UsageFuncs._CheckIsConsumableLimited`). `None` for any other
+    /// negative value.
+    pub fn from_game_params(value: f32) -> Option<Self> {
+        if value == -1.0 {
+            Some(Self::Unlimited)
+        } else if value >= 0.0 {
+            Some(Self::Seconds(value))
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Builder, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub struct AbilityCategory {
     special_sound_id: Option<String>,
     consumable_type: String,
-    group: String,
-    icon_id: String,
-    num_consumables: isize,
-    preparation_time: f32,
+    /// `None` when the category names no client `ConsumableGroup`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    group: Option<ConsumableGroup>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    icon_id: Option<String>,
+    lifecycle: ConsumableLifecycle,
+    /// `preparationTime`, seconds. `None` when the category does not list it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    preparation_time: Option<f32>,
     reload_time: f32,
-    work_time: f32,
     /// Detection radius for ships (radar, hydro, sublocator). BigWorld units.
     #[cfg_attr(feature = "serde", serde(default))]
     dist_ship: Option<BigWorldDistance>,
@@ -1580,6 +2139,19 @@ pub struct AbilityCategory {
     #[cfg_attr(feature = "serde", serde(default))]
     #[builder(default)]
     modifiers: Vec<CrewSkillModifier>,
+
+    /// `logic.buff`: the buff modifier param the consumable applies to its
+    /// target, e.g. `PCOM914_SupportHeal`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    buff: Option<String>,
+
+    /// `logic.buffOnSelf`: the buff applied instead when used on the own ship.
+    #[cfg_attr(feature = "serde", serde(default))]
+    buff_on_self: Option<String>,
+
+    /// `tacticalParams.targetTeam`, e.g. `ally`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    target_team: Option<String>,
 }
 
 impl AbilityCategory {
@@ -1587,10 +2159,8 @@ impl AbilityCategory {
         &self.consumable_type
     }
 
-    /// The consumable group string, `"ship"` or `"squadron"` (client
-    /// `ConsumableGroup`). Empty when absent.
-    pub fn group(&self) -> &str {
-        &self.group
+    pub fn group(&self) -> Option<ConsumableGroup> {
+        self.group
     }
 
     pub fn consumable_type(
@@ -1600,27 +2170,20 @@ impl AbilityCategory {
         crate::game_types::Consumable::from_consumable_type(&self.consumable_type, version)
     }
 
-    pub fn icon_id(&self) -> &str {
-        &self.icon_id
-    }
-
-    pub fn work_time(&self) -> f32 {
-        self.work_time
+    pub fn icon_id(&self) -> Option<&str> {
+        self.icon_id.as_deref()
     }
 
     pub fn reload_time(&self) -> f32 {
         self.reload_time
     }
 
-    pub fn preparation_time(&self) -> f32 {
+    pub fn preparation_time(&self) -> Option<f32> {
         self.preparation_time
     }
 
-    /// Raw `numConsumables` from GameParams. A value of `-1` means unlimited.
-    /// Callers that want a typed result should wrap this via
-    /// `wows_replay_insights::build::ChargeCount::from_game_params`.
-    pub fn num_consumables(&self) -> isize {
-        self.num_consumables
+    pub fn lifecycle(&self) -> ConsumableLifecycle {
+        self.lifecycle
     }
 
     /// Detection radius in meters.
@@ -1662,6 +2225,18 @@ impl AbilityCategory {
     pub(crate) fn modifiers(&self) -> &[CrewSkillModifier] {
         &self.modifiers
     }
+
+    pub fn buff(&self) -> Option<&str> {
+        self.buff.as_deref()
+    }
+
+    pub fn buff_on_self(&self) -> Option<&str> {
+        self.buff_on_self.as_deref()
+    }
+
+    pub fn target_team(&self) -> Option<&str> {
+        self.target_team.as_deref()
+    }
 }
 
 #[derive(Clone, Builder, Debug)]
@@ -1669,8 +2244,6 @@ impl AbilityCategory {
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub struct Ability {
     can_buy: bool,
-    cost_credits: isize,
-    cost_gold: isize,
     is_free: bool,
     categories: HashMap<String, AbilityCategory>,
 }
@@ -1695,15 +2268,28 @@ pub struct CrewPersonalityShips {
     ships: Vec<String>,
 }
 
+/// The ships a commander can serve on: those of the listed nations, plus the
+/// listed ships.
+impl CrewPersonalityShips {
+    pub fn nations(&self) -> &[String] {
+        &self.nation
+    }
+
+    /// Ship param names.
+    pub fn ships(&self) -> &[String] {
+        &self.ships
+    }
+
+    pub fn groups(&self) -> &[String] {
+        &self.groups
+    }
+}
+
 #[derive(Clone, Builder, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub struct CrewPersonality {
     can_reset_skills_for_free: bool,
-    cost_credits: usize,
-    cost_elite_xp: usize,
-    cost_gold: usize,
-    cost_xp: usize,
     has_custom_background: Option<bool>,
     has_overlay: Option<bool>,
     has_rank: Option<bool>,
@@ -1715,7 +2301,7 @@ pub struct CrewPersonality {
     peculiarity: Option<String>,
     /// TODO: flags?
     permissions: Option<u32>,
-    person_name: String,
+    person_name: Option<String>,
     ships: CrewPersonalityShips,
     subnation: Option<String>,
     tags: Vec<String>,
@@ -1734,10 +2320,19 @@ impl CrewPersonality {
         self.is_person.unwrap_or(false)
     }
 
-    /// The person-name token (e.g. "Halsey"). The localized display name is
-    /// looked up as `IDS_<NAME>` with the token uppercased.
-    pub fn name(&self) -> &str {
-        &self.person_name
+    /// The person-name token (e.g. "Halsey"), `None` for crews without one.
+    /// The localized display name is looked up as `IDS_<NAME>` with the token
+    /// uppercased.
+    pub fn name(&self) -> Option<&str> {
+        self.person_name.as_deref()
+    }
+
+    pub fn ships(&self) -> &CrewPersonalityShips {
+        &self.ships
+    }
+
+    pub fn tags(&self) -> &[String] {
+        &self.tags
     }
 }
 
@@ -1823,6 +2418,8 @@ impl CrewSkillModifier {
             Species::Destroyer => self.destroyer,
             Species::Submarine => self.submarine,
             Species::Auxiliary => self.auxiliary,
+            // Event classes (e.g. Airship) carry no per-class value; 1.0 leaves
+            // multiplicative coefficients unchanged.
             _ => 1.0,
         }
     }
@@ -1903,13 +2500,13 @@ impl Interpolator {
         last_y
     }
 
-    /// The last control point's x (the saturation input); 0.0 if empty.
-    pub fn max_x(&self) -> f32 {
-        self.0.last().map(|&(x, _)| x).unwrap_or(0.0)
+    /// The last control point's x (the saturation input); `None` if empty.
+    pub fn max_x(&self) -> Option<f32> {
+        self.0.last().map(|&(x, _)| x)
     }
 }
 
-#[derive(Clone, Builder, Debug)]
+#[derive(Clone, Builder, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub struct CrewSkillLogicTrigger {
@@ -1919,7 +2516,8 @@ pub struct CrewSkillLogicTrigger {
     /// (added across patches); model absence as None rather than a fake default.
     consumable_type: Option<String>,
     cooling_delay: Option<f32>,
-    cooling_interpolator: Interpolator,
+    /// `None` when the trigger has no `coolingInterpolator` points.
+    cooling_interpolator: Option<Interpolator>,
     count_to_modifier: Vec<(u32, Vec<CrewSkillModifier>)>,
     damage_value: Option<f32>,
     divider_type: Option<String>,
@@ -1928,7 +2526,8 @@ pub struct CrewSkillLogicTrigger {
     energy_coeff: Option<f32>,
     flood_count: Option<usize>,
     health_factor: Option<f32>,
-    heat_interpolator: Interpolator,
+    /// `None` when the trigger has no `heatInterpolator` points.
+    heat_interpolator: Option<Interpolator>,
     modifiers: Option<Vec<CrewSkillModifier>>,
     trigger_desc_ids: Option<String>,
     trigger_type: Option<String>,
@@ -1951,12 +2550,12 @@ impl CrewSkillLogicTrigger {
         &self.count_to_modifier
     }
 
-    pub fn heat_interpolator(&self) -> &Interpolator {
-        &self.heat_interpolator
+    pub fn heat_interpolator(&self) -> Option<&Interpolator> {
+        self.heat_interpolator.as_ref()
     }
 
-    pub fn cooling_interpolator(&self) -> &Interpolator {
-        &self.cooling_interpolator
+    pub fn cooling_interpolator(&self) -> Option<&Interpolator> {
+        self.cooling_interpolator.as_ref()
     }
 
     /// The consumable this trigger watches (`activationOnConsumable`), resolved to a type.
@@ -1973,6 +2572,19 @@ impl CrewSkillLogicTrigger {
     /// or `None` when the trigger carries no duration field.
     pub fn duration(&self) -> Option<f32> {
         self.duration
+    }
+
+    /// Translation key of the trigger condition sentence: `triggerDescIds`,
+    /// or `IDS_SKILL_TRIGGER_<TRIGGERTYPE>` when that is empty. Several skills
+    /// share a trigger type, so only `triggerDescIds` names the skill's own
+    /// sentence (`StateSystem.__updateAttributesForCrewPerk`).
+    pub fn trigger_desc_key(&self) -> Option<TranslationKey> {
+        if let Some(ids) = self.trigger_desc_ids.as_deref().filter(|ids| !ids.is_empty()) {
+            return Some(TranslationKey::new(ids.to_owned()));
+        }
+        let kind = self.trigger_type.as_deref().filter(|kind| !kind.is_empty())?;
+
+        Some(TranslationKey::new(format!("IDS_SKILL_TRIGGER_{}", kind.to_uppercase())))
     }
 }
 
@@ -2023,7 +2635,7 @@ impl InnateSkill {
     }
 }
 
-#[derive(Clone, Builder, Debug)]
+#[derive(Clone, Builder, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub struct CrewSkillTiers {
@@ -2073,7 +2685,7 @@ impl CrewSkillTiers {
     }
 }
 
-#[derive(Clone, Builder, Debug)]
+#[derive(Clone, Builder, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub struct CrewSkill {
@@ -2083,8 +2695,129 @@ pub struct CrewSkill {
     is_epic: bool,
     modifiers: Option<Vec<CrewSkillModifier>>,
     skill_type: CrewSkillType,
-    tier: CrewSkillTiers,
+    /// `None` when a pre-rework skill has no scalar `tier`.
+    tier: Option<CrewSkillTiers>,
     ui_treat_as_trigger: bool,
+}
+
+/// Build the gettext id pair for a skill string, choosing the key style by
+/// game version, from the internal name alone. The captain-skill rework
+/// ([`CAPTAIN_SKILL_REWORK_VERSION`]) changed both the skill data shape and
+/// the translation keys: pre-rework skills key as `<prefix>_<UPPERCASE>` (the
+/// internal name is the modifier, e.g. `PriorityTargetModifier` ->
+/// `IDS_SKILL_PRIORITYTARGETMODIFIER`), while the rework switched to
+/// `<prefix>_<UPPER_SNAKE>`. The non-matching style is returned as a fallback
+/// so a stray key from either era still resolves.
+///
+/// A free function (not a `CrewSkill` method) because a caller that only has
+/// an internal-name string (e.g. an id recovered from a modifier's source,
+/// with no `CrewSkill` to hand) still needs to build the same keys; species is
+/// not an input here (only `translated_name`'s two lookup keys are), so a bare
+/// name and version are sufficient.
+pub fn skill_translation_keys_for(name: &CrewSkillName, prefix: &str, version: &Version) -> (String, String) {
+    let stems = skill_key_stems(name.as_str());
+    let snake = format!("{prefix}_{}", stems.upper_snake);
+    let plain = format!("{prefix}_{}", stems.uppercase);
+    let rework =
+        Version::base(CAPTAIN_SKILL_REWORK_VERSION.0, CAPTAIN_SKILL_REWORK_VERSION.1, CAPTAIN_SKILL_REWORK_VERSION.2);
+    if version.is_at_least(&rework) { (snake, plain) } else { (plain, snake) }
+}
+
+/// A skill name's two key spellings, without the prefix. Named rather than a
+/// pair of strings because `skill_translation_keys_for` also handles a
+/// primary/fallback pair of the same shape, and the two orderings differ.
+#[derive(Clone)]
+struct SkillKeyStems {
+    /// The post-rework spelling, e.g. `HE_FIRE_PROBABILITY`.
+    upper_snake: String,
+    /// The pre-rework spelling, e.g. `HEFIREPROBABILITY`.
+    uppercase: String,
+}
+
+/// Both key spellings for a skill's internal name.
+///
+/// Memoized: the conversions are pure functions of the name, but
+/// `convert_case`'s boundary analysis walks the string by grapheme and
+/// allocates as it goes, and a battle report runs it once per skill per player
+/// across a whole grid. Skill names come from the build's params, a fixed table
+/// of a few dozen entries, so the map is bounded by construction and never
+/// needs eviction.
+fn skill_key_stems(name: &str) -> SkillKeyStems {
+    use convert_case::Case;
+    use convert_case::Casing;
+    use std::sync::OnceLock;
+    use std::sync::RwLock;
+
+    static STEMS: OnceLock<RwLock<std::collections::HashMap<String, SkillKeyStems>>> = OnceLock::new();
+    let cache = STEMS.get_or_init(Default::default);
+
+    // A poisoned lock still holds valid entries: the map is only ever inserted
+    // into, so a panic mid-write cannot leave it inconsistent.
+    if let Some(hit) = cache.read().unwrap_or_else(|e| e.into_inner()).get(name) {
+        return hit.clone();
+    }
+
+    let computed = SkillKeyStems { upper_snake: name.to_case(Case::UpperSnake), uppercase: name.to_uppercase() };
+    cache.write().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), computed.clone());
+    computed
+}
+
+#[cfg(test)]
+mod skill_translation_keys_for_tests {
+    use super::*;
+
+    /// Demolition Expert's internal name, the concrete case this accessor
+    /// exists for: `analysis::modifier_source` in wows-replay-insights hands
+    /// back exactly this string with no `CrewSkill` attached, and a caller
+    /// still needs to build the same two keys `translated_name` would.
+    fn demolition_expert() -> CrewSkillName {
+        CrewSkillName::from("HeFireProbability")
+    }
+
+    #[test]
+    fn post_rework_version_prefers_the_upper_snake_key() {
+        let version = Version::base(15, 0, 0);
+        let (primary, fallback) = skill_translation_keys_for(&demolition_expert(), "IDS_SKILL", &version);
+        assert_eq!(primary, "IDS_SKILL_HE_FIRE_PROBABILITY");
+        assert_eq!(fallback, "IDS_SKILL_HEFIREPROBABILITY");
+    }
+
+    #[test]
+    fn pre_rework_version_prefers_the_plain_uppercase_key() {
+        let version = Version::base(0, 9, 0);
+        let (primary, fallback) = skill_translation_keys_for(&demolition_expert(), "IDS_SKILL", &version);
+        assert_eq!(primary, "IDS_SKILL_HEFIREPROBABILITY");
+        assert_eq!(fallback, "IDS_SKILL_HE_FIRE_PROBABILITY");
+    }
+
+    /// `CrewSkill::skill_translation_keys` must delegate rather than
+    /// reimplement, so a skill built through the normal path yields the same
+    /// keys as calling the free function directly.
+    #[test]
+    fn the_crew_skill_method_delegates_to_the_free_function() {
+        let version = Version::base(15, 0, 0);
+        let skill = CrewSkill::builder()
+            .internal_name(demolition_expert())
+            .can_be_learned(true)
+            .is_epic(false)
+            .skill_type(CrewSkillType::from(0u8))
+            .tier(
+                CrewSkillTiers::builder()
+                    .aircraft_carrier(SkillPointCost::new(1))
+                    .auxiliary(SkillPointCost::new(1))
+                    .battleship(SkillPointCost::new(1))
+                    .cruiser(SkillPointCost::new(1))
+                    .destroyer(SkillPointCost::new(1))
+                    .submarine(SkillPointCost::new(1))
+                    .build(),
+            )
+            .ui_treat_as_trigger(false)
+            .build();
+        assert_eq!(
+            skill.skill_translation_keys("IDS_SKILL", &version),
+            skill_translation_keys_for(&demolition_expert(), "IDS_SKILL", &version)
+        );
+    }
 }
 
 impl CrewSkill {
@@ -2093,24 +2826,9 @@ impl CrewSkill {
     }
 
     /// Build the gettext id for a skill string, choosing the key style by game
-    /// version. The captain-skill rework ([`CAPTAIN_SKILL_REWORK_VERSION`])
-    /// changed both the skill data shape and the translation keys: pre-rework
-    /// skills key as `<prefix>_<UPPERCASE>` (the internal name is the modifier,
-    /// e.g. `PriorityTargetModifier` -> `IDS_SKILL_PRIORITYTARGETMODIFIER`),
-    /// while the rework switched to `<prefix>_<UPPER_SNAKE>`. The non-matching
-    /// style is returned as a fallback so a stray key from either era still
-    /// resolves.
+    /// version. See [`skill_translation_keys_for`] for the rule.
     fn skill_translation_keys(&self, prefix: &str, version: &Version) -> (String, String) {
-        use convert_case::Case;
-        use convert_case::Casing;
-        let snake = format!("{prefix}_{}", self.internal_name().as_str().to_case(Case::UpperSnake));
-        let plain = format!("{prefix}_{}", self.internal_name().as_str().to_uppercase());
-        let rework = Version::base(
-            CAPTAIN_SKILL_REWORK_VERSION.0,
-            CAPTAIN_SKILL_REWORK_VERSION.1,
-            CAPTAIN_SKILL_REWORK_VERSION.2,
-        );
-        if version.is_at_least(&rework) { (snake, plain) } else { (plain, snake) }
+        skill_translation_keys_for(self.internal_name(), prefix, version)
     }
 
     pub fn translated_name(&self, metadata_provider: &GameMetadataProvider, version: &Version) -> Option<String> {
@@ -2155,7 +2873,7 @@ impl CrewSkill {
             .localized_name_from_id(&TranslationKey::new(primary))
             .or_else(|| metadata.localized_name_from_id(&TranslationKey::new(fallback)));
 
-        description.and_then(|desc| if desc.is_empty() || desc == " " { None } else { Some(desc) })
+        description.filter(|desc| !(desc.is_empty() || desc == " "))
     }
 
     /// Static localized description when present, else a description generated
@@ -2184,14 +2902,10 @@ impl CrewSkill {
             ));
         }
         if let Some(trig) = self.logic_trigger() {
-            // The trigger condition sentence is keyed by trigger TYPE (e.g.
-            // activationOnDetectTrigger -> IDS_SKILL_TRIGGER_ACTIVATIONONDETECTTRIGGER);
-            // triggerDescIds is often empty.
-            let sentence = trig.trigger_type().and_then(|tt| {
-                metadata
-                    .localized_name_from_id(&TranslationKey::new(format!("IDS_SKILL_TRIGGER_{}", tt.to_uppercase())))
-                    .and_then(|s| if s.is_empty() || s == " " { None } else { Some(s) })
-            });
+            let sentence = trig
+                .trigger_desc_key()
+                .and_then(|key| metadata.localized_name_from_id(&key))
+                .filter(|s| !(s.is_empty() || s == " "));
             let has_sentence = sentence.is_some();
             if let Some(sentence) = sentence {
                 lines.push(sentence);
@@ -2236,8 +2950,8 @@ impl CrewSkill {
         self.skill_type
     }
 
-    pub fn tier(&self) -> &CrewSkillTiers {
-        &self.tier
+    pub fn tier(&self) -> Option<&CrewSkillTiers> {
+        self.tier.as_ref()
     }
 
     pub fn ui_treat_as_trigger(&self) -> bool {
@@ -2251,7 +2965,16 @@ impl CrewSkill {
 pub struct Crew {
     money_training_level: usize,
     personality: CrewPersonality,
-    skills: Option<Vec<CrewSkill>>,
+    /// Shared between the crews that learn the same list. A build ships one
+    /// `Crew` per captain and nation but only a couple of dozen distinct skill
+    /// lists, each ~28 KiB, so owning one apiece is most of what the crews cost
+    /// (see [`share_crew_skills`]).
+    skills: Option<Rc<[CrewSkill]>>,
+
+    /// `UniqueSkills`: the talents of a unique commander.
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[builder(default)]
+    talents: Vec<CrewTalent>,
 }
 
 impl Crew {
@@ -2266,6 +2989,330 @@ impl Crew {
     pub fn personality(&self) -> &CrewPersonality {
         &self.personality
     }
+
+    pub fn talents(&self) -> &[CrewTalent] {
+        &self.talents
+    }
+}
+
+/// The client's `UNIQUE_SKILLS` talent effect type (shared_constants
+/// `UNIQUE_SKILLS`), the `uniqueType` of a talent effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct TalentEffectType(u32);
+
+impl TalentEffectType {
+    pub fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+
+    pub fn known(self) -> Option<KnownTalentEffect> {
+        KnownTalentEffect::ALL.get(self.0 as usize).copied()
+    }
+}
+
+/// Talent effect types in `UNIQUE_SKILLS` order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KnownTalentEffect {
+    AdditionalConsumables,
+    Regen,
+    MainBatteryReloadBooster,
+    VisibilityBooster,
+    AdditionalCoolConsumable,
+    CrashCrew,
+    ShootShift,
+    BurnProbability,
+    ShipSpeedBooster,
+    MaxDistGm,
+    ConsumableWorkTimeCoeff,
+    TorpedoReloadBooster,
+    AirplaneReloadBooster,
+    ArtilleryReloadBooster,
+    AtbaReloadBooster,
+    SquadronSpeedBooster,
+    AaNearDamageCoeff,
+    ConsumableReloadTimeCoeff,
+    TorpedoSpeedBooster,
+    TorpedoReloaderBooster,
+    RageModeBooster,
+    AddModifiers,
+    ManualSecondariesReloadBooster,
+    AddConsumablesReloadModifiers,
+    AddBuff,
+}
+
+impl KnownTalentEffect {
+    const ALL: [Self; 25] = [
+        Self::AdditionalConsumables,
+        Self::Regen,
+        Self::MainBatteryReloadBooster,
+        Self::VisibilityBooster,
+        Self::AdditionalCoolConsumable,
+        Self::CrashCrew,
+        Self::ShootShift,
+        Self::BurnProbability,
+        Self::ShipSpeedBooster,
+        Self::MaxDistGm,
+        Self::ConsumableWorkTimeCoeff,
+        Self::TorpedoReloadBooster,
+        Self::AirplaneReloadBooster,
+        Self::ArtilleryReloadBooster,
+        Self::AtbaReloadBooster,
+        Self::SquadronSpeedBooster,
+        Self::AaNearDamageCoeff,
+        Self::ConsumableReloadTimeCoeff,
+        Self::TorpedoSpeedBooster,
+        Self::TorpedoReloaderBooster,
+        Self::RageModeBooster,
+        Self::AddModifiers,
+        Self::ManualSecondariesReloadBooster,
+        Self::AddConsumablesReloadModifiers,
+        Self::AddBuff,
+    ];
+}
+
+/// `battleGroup` of a talent: the battle types it works in (shared_constants
+/// `TALENT_GROUPS`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub enum TalentBattleGroup {
+    /// Every battle type that allows talents.
+    Every,
+    /// Random, Co-op, Ranked and Brawl battles.
+    Regular,
+    /// Operations.
+    Operations,
+    Disabled,
+    Unknown(String),
+}
+
+impl TalentBattleGroup {
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "BATTLE_GROUP_EVERY" => Self::Every,
+            "BATTLE_GROUP_REGULAR" => Self::Regular,
+            "BATTLE_GROUP_OPERATIONS" => Self::Operations,
+            "BATTLE_GROUP_DISABLED" => Self::Disabled,
+            other => Self::Unknown(other.to_owned()),
+        }
+    }
+}
+
+/// A named number of a talent activator.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct TalentValue {
+    pub name: String,
+    pub value: f32,
+}
+
+/// One condition a talent counts towards, e.g. `RibbonActivator` with the
+/// ribbons that count and how many are required at each activation.
+#[derive(Debug, Clone, PartialEq, Builder)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct TalentActivator {
+    /// `type`, e.g. `RibbonActivator`, `RemainingHealthActivator`.
+    kind: String,
+
+    /// Numeric fields, e.g. `requiredCount`, `hitsCount`, `thresholdPerMaxHealth`.
+    values: Vec<TalentValue>,
+
+    /// `level_N` overrides of `values` for the Nth activation, in order.
+    levels: Vec<Vec<TalentValue>>,
+
+    /// `damageTypes`, e.g. `MAIN`, `SHIP_TORPEDO`.
+    damage_types: Vec<String>,
+
+    /// `ribbons`: the client ribbon ids that count.
+    ribbons: Vec<i64>,
+
+    /// Sub-activators of an `AllInGroupActivator`, all of which must be met.
+    parts: Vec<TalentActivatorPart>,
+}
+
+impl TalentActivator {
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    pub fn values(&self) -> &[TalentValue] {
+        &self.values
+    }
+
+    pub fn levels(&self) -> &[Vec<TalentValue>] {
+        &self.levels
+    }
+
+    pub fn damage_types(&self) -> &[String] {
+        &self.damage_types
+    }
+
+    pub fn ribbons(&self) -> &[i64] {
+        &self.ribbons
+    }
+
+    pub fn parts(&self) -> &[TalentActivatorPart] {
+        &self.parts
+    }
+}
+
+/// A sub-activator of an `AllInGroupActivator`.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct TalentActivatorPart {
+    pub kind: String,
+    pub values: Vec<TalentValue>,
+    pub damage_types: Vec<String>,
+}
+
+/// What a talent does on activation: one talent params block with its
+/// `uniqueType`. The client applies the block of level N (the base block
+/// updated with `level_N`) on the Nth activation (`ParamsByLevel.level`).
+#[derive(Debug, Clone, PartialEq, Builder)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct TalentEffect {
+    /// Params block name, e.g. `UniqueRegen1`.
+    name: String,
+    effect_type: TalentEffectType,
+
+    /// `useShipTierAsWorkTime`: the action time in seconds is the ship's tier.
+    use_ship_tier_as_work_time: bool,
+
+    /// `scaleRegenWithShipTier`: the heal rate is multiplied by the ship's tier.
+    scale_regen_with_ship_tier: bool,
+
+    /// `buffParamsId` of an `ADD_BUFF` effect: the buff modifier applied.
+    buff: Option<String>,
+
+    /// Numeric fields, and the entries of a `modifiers` block, per class.
+    values: Vec<CrewSkillModifier>,
+
+    /// `level_N` overrides of `values`, in order.
+    levels: Vec<Vec<CrewSkillModifier>>,
+}
+
+impl TalentEffect {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn effect_type(&self) -> TalentEffectType {
+        self.effect_type
+    }
+
+    pub fn use_ship_tier_as_work_time(&self) -> bool {
+        self.use_ship_tier_as_work_time
+    }
+
+    pub fn scale_regen_with_ship_tier(&self) -> bool {
+        self.scale_regen_with_ship_tier
+    }
+
+    pub fn buff(&self) -> Option<&str> {
+        self.buff.as_deref()
+    }
+
+    pub fn values(&self) -> &[CrewSkillModifier] {
+        &self.values
+    }
+
+    pub fn levels(&self) -> &[Vec<CrewSkillModifier>] {
+        &self.levels
+    }
+
+    /// The values the Nth activation (1-based) applies: the base values
+    /// with that level's overrides, or the base values when the effect has
+    /// no such level.
+    pub fn activation(&self, activation: u32) -> Vec<CrewSkillModifier> {
+        let Some(overrides) = (activation as usize).checked_sub(1).and_then(|index| self.levels.get(index)) else {
+            return self.values.clone();
+        };
+
+        let mut values = self.values.clone();
+        for value in overrides {
+            match values.iter_mut().find(|base| base.name() == value.name()) {
+                Some(base) => *base = value.clone(),
+                None => values.push(value.clone()),
+            }
+        }
+
+        values
+    }
+}
+
+/// One talent of a unique commander (a `UniqueSkills` entry): what activates
+/// it and what it does.
+#[derive(Debug, Clone, PartialEq, Builder)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct CrewTalent {
+    /// Entry name, e.g. `UniqueSkillTriggerKills1`.
+    id: String,
+    battle_group: TalentBattleGroup,
+
+    /// `sortIndex`: the talent's position, shared by its per-battle-group variants.
+    sort_index: u32,
+
+    /// `maxTriggerNum`: activations per battle; `None` when `isUnlimited`.
+    max_activations: Option<u32>,
+
+    /// `triggerAllowedShips`: ship classes the talent works on.
+    allowed_classes: Vec<Species>,
+
+    activators: Vec<TalentActivator>,
+    effects: Vec<TalentEffect>,
+}
+
+impl CrewTalent {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn battle_group(&self) -> &TalentBattleGroup {
+        &self.battle_group
+    }
+
+    pub fn sort_index(&self) -> u32 {
+        self.sort_index
+    }
+
+    /// Activations per battle; `None` when unlimited.
+    pub fn max_activations(&self) -> Option<u32> {
+        self.max_activations
+    }
+
+    pub fn allowed_classes(&self) -> &[Species] {
+        &self.allowed_classes
+    }
+
+    pub fn activators(&self) -> &[TalentActivator] {
+        &self.activators
+    }
+
+    pub fn effects(&self) -> &[TalentEffect] {
+        &self.effects
+    }
+
+    /// The client's talent key, `<crew index>_<sortIndex>_<effect types>`,
+    /// behind `IDS_TALENT_<key>` (StateSystem `__onCrewUniqueTalentsActivate`).
+    pub fn translation_key(&self, crew_index: &str) -> String {
+        let mut types: Vec<u32> = self.effects.iter().map(|effect| effect.effect_type.raw()).collect();
+        types.sort_unstable();
+        let types: Vec<String> = types.iter().map(u32::to_string).collect();
+
+        format!("{crew_index}_{}_{}", self.sort_index, types.join("_"))
+    }
 }
 
 #[derive(Clone, Builder, Debug)]
@@ -2274,8 +3321,9 @@ impl Crew {
 pub struct Achievement {
     is_group: bool,
     one_per_battle: bool,
-    ui_type: String,
-    ui_name: String,
+    ui_type: Option<String>,
+    /// Key for the achievement's translations and icon.
+    ui_name: Option<String>,
 }
 
 impl Achievement {
@@ -2287,12 +3335,12 @@ impl Achievement {
         self.one_per_battle
     }
 
-    pub fn ui_type(&self) -> &str {
-        &self.ui_type
+    pub fn ui_type(&self) -> Option<&str> {
+        self.ui_type.as_deref()
     }
 
-    pub fn ui_name(&self) -> &str {
-        &self.ui_name
+    pub fn ui_name(&self) -> Option<&str> {
+        self.ui_name.as_deref()
     }
 }
 
@@ -2316,8 +3364,46 @@ pub enum PlaneCategory {
 pub struct Aircraft {
     #[cfg_attr(feature = "serde", serde(default))]
     category: PlaneCategory,
+    /// `ammoType` of the `bombName` projectile. `None` for planes without
+    /// ordnance.
     #[cfg_attr(feature = "serde", serde(default))]
-    ammo_type: String,
+    ammo_type: Option<String>,
+    /// Raw `planeSubtype` entries, e.g. "airsupport", "turboprop", "jet".
+    #[cfg_attr(feature = "serde", serde(default))]
+    subtypes: Vec<String>,
+    /// `numPlanesInSquadron`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    squadron_size: Option<u32>,
+    /// `attackerSize`: planes that attack together.
+    #[cfg_attr(feature = "serde", serde(default))]
+    attack_flight_size: Option<u32>,
+    /// `attackCount`: attacks each attacking plane makes.
+    #[cfg_attr(feature = "serde", serde(default))]
+    attack_count: Option<u32>,
+    /// `projectilesPerAttack`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    projectiles_per_attack: Option<u32>,
+    /// `bombName`: the ordnance projectile param.
+    #[cfg_attr(feature = "serde", serde(default))]
+    ordnance: Option<String>,
+    /// `angleOfDive`, negative when diving.
+    #[cfg_attr(feature = "serde", serde(default))]
+    angle_of_dive: Option<Degrees>,
+    /// `speedMoveWithBomb`, the cruise speed while carrying ordnance
+    /// (AirplaneUtils.py:442 converts it from knots).
+    #[cfg_attr(feature = "serde", serde(default))]
+    speed_with_ordnance: Option<crate::game_params::ttx::model::Knots>,
+    /// `attackCooldown`: the shortest time between two attacks of one squadron.
+    #[cfg_attr(feature = "serde", serde(default))]
+    attack_cooldown: Option<Seconds>,
+    /// `hangarSettings`: how the hangar restores planes.
+    #[cfg_attr(feature = "serde", serde(default))]
+    hangar_restore: Option<HangarRestore>,
+
+    /// `PlaneAbilities`: per slot, the `(ability, category)` choices.
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[builder(default)]
+    abilities: Vec<Vec<(String, String)>>,
 }
 
 impl Aircraft {
@@ -2325,8 +3411,62 @@ impl Aircraft {
         &self.category
     }
 
-    pub fn ammo_type(&self) -> &str {
-        &self.ammo_type
+    pub fn ammo_type(&self) -> Option<&str> {
+        self.ammo_type.as_deref()
+    }
+
+    pub fn subtypes(&self) -> &[String] {
+        &self.subtypes
+    }
+
+    pub fn squadron_size(&self) -> Option<u32> {
+        self.squadron_size
+    }
+
+    pub fn attack_flight_size(&self) -> Option<u32> {
+        self.attack_flight_size
+    }
+
+    /// Ordnance one attacking plane drops or fires per sortie:
+    /// `attackCount * projectilesPerAttack` (PreprocessedPlanes.py:36).
+    pub fn payload_per_plane(&self) -> Option<u32> {
+        Some(self.attack_count? * self.projectiles_per_attack?)
+    }
+
+    pub fn ordnance(&self) -> Option<&str> {
+        self.ordnance.as_deref()
+    }
+
+    pub fn angle_of_dive(&self) -> Option<Degrees> {
+        self.angle_of_dive
+    }
+
+    pub fn speed_with_ordnance(&self) -> Option<crate::game_params::ttx::model::Knots> {
+        self.speed_with_ordnance
+    }
+
+    pub fn attack_cooldown(&self) -> Option<Seconds> {
+        self.attack_cooldown
+    }
+
+    /// Ordnance one attack of the squadron releases: `attackerSize` planes
+    /// times each plane's payload.
+    pub fn payload_per_attack(&self) -> Option<u32> {
+        Some(self.attack_flight_size? * self.payload_per_plane()?)
+    }
+
+    /// Attacks one squadron makes per sortie: `numPlanesInSquadron /
+    /// attackerSize`.
+    pub fn attacks_per_sortie(&self) -> Option<u32> {
+        self.squadron_size?.checked_div(self.attack_flight_size?)
+    }
+
+    pub fn hangar_restore(&self) -> Option<HangarRestore> {
+        self.hangar_restore
+    }
+
+    pub fn abilities(&self) -> &[Vec<(String, String)>] {
+        &self.abilities
     }
 
     /// Determine the effective plane category for display/icon purposes.
@@ -2334,18 +3474,28 @@ impl Aircraft {
     /// The raw `category` from `planeSubtype` isn't always sufficient:
     /// - Airship/Auxiliary species are event airships that always use controllable-style icons,
     ///   even though their `planeSubtype` is empty (which defaults to `Controllable`).
-    /// - Controllable CV planes always have an ammo type; if ammo is empty and the plane isn't
-    ///   an airship, it's actually a consumable (catapult fighter/spotter).
+    /// - Controllable CV planes always have an ammo type; one without it that isn't an
+    ///   airship is actually a consumable (catapult fighter/spotter).
     pub fn effective_category(&self, species: Option<&Species>) -> PlaneCategory {
         let is_airship = matches!(species, Some(Species::Airship | Species::Auxiliary));
         if is_airship {
             return PlaneCategory::Controllable;
         }
-        if matches!(self.category, PlaneCategory::Controllable) && self.ammo_type.is_empty() {
+        if matches!(self.category, PlaneCategory::Controllable) && self.ammo_type.is_none() {
             return PlaneCategory::Consumable;
         }
         self.category.clone()
     }
+}
+
+/// Planes a hangar restores at a time, and how long each restore takes
+/// (`hangarSettings.restoreAmount`, `timeToRestore`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct HangarRestore {
+    pub planes: u32,
+    pub time: Seconds,
 }
 
 /// Strongly-typed ammunition type for projectiles.
@@ -2400,7 +3550,8 @@ impl std::fmt::Display for AmmoType {
 ///
 /// A flattened, easy-to-use representation of a `Projectile`'s ballistic
 /// properties. All units are game-standard (mm for caliber/penetration,
-/// m/s for velocity, kg for mass, degrees for angles).
+/// m/s for velocity, kg for mass, degrees for angles). Built only from a
+/// projectile that lists its ammo type, caliber, damage and flight inputs.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShellInfo {
@@ -2413,13 +3564,17 @@ pub struct ShellInfo {
     pub muzzle_velocity: f32,
     pub mass_kg: f32,
     pub krupp: f32,
-    pub ricochet_angle: f32,
-    pub always_ricochet_angle: f32,
-    pub fuse_time: f32,
+    /// Strike angle in degrees past which a ricochet becomes possible.
+    pub ricochet_angle: Option<f32>,
+    /// Strike angle in degrees past which a ricochet is certain.
+    pub always_ricochet_angle: Option<f32>,
+    /// Fuse delay in seconds.
+    pub fuse_time: Option<f32>,
     /// Fuse arming threshold in mm. `None` when the projectile carries no fuse
     /// data; there is no safe numeric default (0.0 would arm on any plate).
     pub fuse_threshold: Option<f32>,
-    pub burn_prob: f32,
+    /// Raw `burnProb`, the base the client's fire chance formula adds bonuses to.
+    pub burn_prob: Option<f32>,
     pub air_drag: f32,
     /// Cap normalization angle in degrees. `None` when the projectile defines no
     /// normalization; there is no safe numeric default (0.0 changes penetration).
@@ -2430,12 +3585,47 @@ pub struct ShellInfo {
     pub cap: bool,
 }
 
+/// One point of a projectile's splash damage curve (`pointsOfDamage`): the
+/// share of the projectile's damage dealt at a distance from the burst, given
+/// as a fraction of its splash radius (`depthSplashRadius`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct SplashDamagePoint {
+    /// Distance from the burst over the splash radius, 0 to 1.
+    pub relative_distance: f32,
+    /// Share of the projectile's damage, 1 for all of it.
+    pub coefficient: f32,
+}
+
+/// Share of a projectile's damage a submarine takes in one depth state
+/// (`buoyancyToDamageCoeff`).
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct BuoyancyDamage {
+    pub state: Recognized<BuoyancyState>,
+    pub coefficient: f32,
+}
+
+/// Damage multiplier of a projectile against one ship class
+/// (`damageVulnerabilityForShipClasses`).
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct ClassVulnerability {
+    pub class: Recognized<Species>,
+    pub coefficient: f32,
+}
+
 #[derive(Clone, Builder, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub struct Projectile {
+    /// `ammoType`, e.g. "HE", "AP", "CS" or "torpedo". `None` when the
+    /// projectile lists none.
     #[cfg_attr(feature = "serde", serde(default))]
-    ammo_type: String,
+    ammo_type: Option<String>,
     /// Maximum range in BigWorld units. Present for torpedo ammo.
     #[cfg_attr(feature = "serde", serde(default))]
     max_dist: Option<BigWorldDistance>,
@@ -2463,6 +3653,30 @@ pub struct Projectile {
     /// Fuse threshold thickness in mm.
     #[cfg_attr(feature = "serde", serde(default))]
     bullet_detonator_threshold: Option<f32>,
+    /// Splash radius (`depthSplashRadius`) in the game world's meters, the
+    /// scale ship models are drawn at: depth charge blasts, and how far from
+    /// a submarine a shell bursting in the water still damages it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    depth_splash_radius: Option<Meters>,
+    /// Splash damage curve over the splash radius (`pointsOfDamage`), nearest
+    /// point first.
+    #[cfg_attr(feature = "serde", serde(default))]
+    points_of_damage: Option<Vec<SplashDamagePoint>>,
+    /// Share of damage per submarine depth state (`buoyancyToDamageCoeff`).
+    /// Empty on torpedoes that list no state.
+    #[cfg_attr(feature = "serde", serde(default))]
+    buoyancy_to_damage_coeff: Option<Vec<BuoyancyDamage>>,
+    /// Submarine depth states the projectile cannot hit
+    /// (`ignoreBuoyancyStates`, read by `VehicleUtils.canHit`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    ignore_buoyancy_states: Option<Vec<Recognized<BuoyancyState>>>,
+    /// Deepest waterline the projectile reaches, negative below the surface
+    /// (`maxDepth`, read by `VehicleUtils.canHit`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    max_depth: Option<Meters>,
+    /// Damage multiplier per target class (`damageVulnerabilityForShipClasses`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    damage_vulnerability_for_ship_classes: Option<Vec<ClassVulnerability>>,
     /// Ricochet start angle in degrees.
     #[cfg_attr(feature = "serde", serde(default))]
     bullet_ricochet_at: Option<f32>,
@@ -2478,7 +3692,9 @@ pub struct Projectile {
     /// Alpha strike damage.
     #[cfg_attr(feature = "serde", serde(default))]
     alpha_damage: Option<f32>,
-    /// Fire chance (-0.5 means N/A).
+    /// Fire chance base (`burnProb`). GameParams writes -0.5 on shells that
+    /// cannot start fires; the value stays raw because the client's fire chance
+    /// formula adds bonuses to it before clamping.
     #[cfg_attr(feature = "serde", serde(default))]
     burn_prob: Option<f32>,
     /// Flood chance (`uwCritical`). Read by `PreprocessedAmmo.floodChance`
@@ -2502,20 +3718,36 @@ pub struct Projectile {
     /// Detectability factor (km-scaled visibility coefficient).
     #[cfg_attr(feature = "serde", serde(default))]
     visibility_factor: Option<f32>,
-    /// Distance-keyed damage falloff pairs `(coeff, distBW)`. Empty on most torpedoes.
+    /// Distance-keyed damage falloff pairs `(distBW, coeff)`, counted from
+    /// the end of the arming run. Empty on most torpedoes.
     #[cfg_attr(feature = "serde", serde(default))]
     distance_of_damage: Option<Vec<(f32, f32)>>,
+    /// Torpedo arming run in BigWorld units (`maneuverDist`); 0 when the
+    /// run is `arming_time` at the torpedo's speed.
+    #[cfg_attr(feature = "serde", serde(default))]
+    maneuver_dist: Option<BigWorldDistance>,
+    /// Torpedo arming time in seconds (`armingTime`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    arming_time: Option<f32>,
     /// Torpedo type discriminant (e.g. 0 = normal, 1 = deep-water).
     #[cfg_attr(feature = "serde", serde(default))]
     torpedo_type: Option<i64>,
     /// Ship classes this torpedo passes under (deep-water torpedoes).
     #[cfg_attr(feature = "serde", serde(default))]
     ignore_classes: Option<Vec<String>>,
+    /// Aircraft ordnance kind (`planeAmmoType`): "bomb", "skip", "rocket",
+    /// "torpedo", "depthcharge" or "mine". `None` for ship ammunition.
+    #[cfg_attr(feature = "serde", serde(default))]
+    plane_ammo_type: Option<String>,
+    /// Aircraft ordnance fall time multiplier (`fallingTimeCoef`,
+    /// AirplaneUtils.py:338-357).
+    #[cfg_attr(feature = "serde", serde(default))]
+    falling_time_coef: Option<f32>,
 }
 
 impl Projectile {
-    pub fn ammo_type(&self) -> &str {
-        &self.ammo_type
+    pub fn ammo_type(&self) -> Option<&str> {
+        self.ammo_type.as_deref()
     }
 
     pub fn max_dist(&self) -> Option<BigWorldDistance> {
@@ -2552,6 +3784,30 @@ impl Projectile {
 
     pub fn bullet_detonator_threshold(&self) -> Option<f32> {
         self.bullet_detonator_threshold
+    }
+
+    pub fn depth_splash_radius(&self) -> Option<Meters> {
+        self.depth_splash_radius
+    }
+
+    pub fn points_of_damage(&self) -> Option<&[SplashDamagePoint]> {
+        self.points_of_damage.as_deref()
+    }
+
+    pub fn buoyancy_to_damage_coeff(&self) -> Option<&[BuoyancyDamage]> {
+        self.buoyancy_to_damage_coeff.as_deref()
+    }
+
+    pub fn ignore_buoyancy_states(&self) -> Option<&[Recognized<BuoyancyState>]> {
+        self.ignore_buoyancy_states.as_deref()
+    }
+
+    pub fn max_depth(&self) -> Option<Meters> {
+        self.max_depth
+    }
+
+    pub fn damage_vulnerability_for_ship_classes(&self) -> Option<&[ClassVulnerability]> {
+        self.damage_vulnerability_for_ship_classes.as_deref()
     }
 
     pub fn bullet_ricochet_at(&self) -> Option<f32> {
@@ -2610,6 +3866,14 @@ impl Projectile {
         self.distance_of_damage.as_deref()
     }
 
+    pub fn maneuver_dist(&self) -> Option<BigWorldDistance> {
+        self.maneuver_dist
+    }
+
+    pub fn arming_time(&self) -> Option<f32> {
+        self.arming_time
+    }
+
     pub fn torpedo_type(&self) -> Option<i64> {
         self.torpedo_type
     }
@@ -2618,31 +3882,39 @@ impl Projectile {
         self.ignore_classes.as_deref()
     }
 
+    pub fn plane_ammo_type(&self) -> Option<&str> {
+        self.plane_ammo_type.as_deref()
+    }
+
+    pub fn falling_time_coef(&self) -> Option<f32> {
+        self.falling_time_coef
+    }
+
     /// Convert this projectile to a [`ShellInfo`] with the given name.
     ///
     /// This is the canonical way to build a `ShellInfo` from game data,
-    /// avoiding duplication across consumers.
-    pub fn to_shell_info(&self, name: String) -> ShellInfo {
-        let caliber_mm = Millimeters::new(self.bullet_diametr.unwrap_or(0.0) * 1000.0);
-        ShellInfo {
+    /// avoiding duplication across consumers. `None` when the projectile lacks
+    /// its ammo type, caliber, damage, mass, speed, Krupp or air drag.
+    pub fn to_shell_info(&self, name: String) -> Option<ShellInfo> {
+        Some(ShellInfo {
             name,
-            ammo_type: AmmoType::from_game_str(&self.ammo_type),
-            caliber: caliber_mm,
+            ammo_type: AmmoType::from_game_str(self.ammo_type.as_deref()?),
+            caliber: Millimeters::new(self.bullet_diametr? * 1000.0),
             he_pen_mm: self.alpha_piercing_he,
             sap_pen_mm: self.alpha_piercing_cs,
-            alpha_damage: self.alpha_damage.unwrap_or(0.0),
-            muzzle_velocity: self.bullet_speed.unwrap_or(0.0),
-            mass_kg: self.bullet_mass.unwrap_or(0.0),
-            krupp: self.bullet_krupp.unwrap_or(0.0),
-            ricochet_angle: self.bullet_ricochet_at.unwrap_or(45.0),
-            always_ricochet_angle: self.bullet_always_ricochet_at.unwrap_or(60.0),
-            fuse_time: self.bullet_detonator.unwrap_or(0.033),
+            alpha_damage: self.alpha_damage?,
+            muzzle_velocity: self.bullet_speed? * self.time_factor.unwrap_or(1.0),
+            mass_kg: self.bullet_mass?,
+            krupp: self.bullet_krupp?,
+            ricochet_angle: self.bullet_ricochet_at,
+            always_ricochet_angle: self.bullet_always_ricochet_at,
+            fuse_time: self.bullet_detonator,
             fuse_threshold: self.bullet_detonator_threshold,
-            burn_prob: self.burn_prob.unwrap_or(-0.5),
-            air_drag: self.bullet_air_drag.unwrap_or(0.0),
+            burn_prob: self.burn_prob,
+            air_drag: self.bullet_air_drag?,
             normalization: self.bullet_cap_normalize_max_angle,
             cap: self.bullet_cap.unwrap_or(true),
-        }
+        })
     }
 }
 
@@ -2651,34 +3923,101 @@ impl Projectile {
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub struct BuffDrop {
     #[cfg_attr(feature = "serde", serde(default))]
-    marker_name_active: String,
+    marker_name_active: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
-    marker_name_inactive: String,
+    marker_name_inactive: Option<String>,
     #[cfg_attr(feature = "serde", serde(default))]
-    sorting: i64,
+    sorting: Option<i64>,
+
+    /// How many times the buff stacks (`maxBuffLevel`); absent when the
+    /// param does not say.
+    #[cfg_attr(feature = "serde", serde(default))]
+    max_buff_level: Option<u32>,
+
+    /// Names of the `Modifier` params the drop applies (`payload` items),
+    /// sorted by item key.
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[builder(default)]
+    buffs: Vec<String>,
 }
 
 impl BuffDrop {
-    pub fn marker_name_active(&self) -> &str {
-        &self.marker_name_active
+    pub fn marker_name_active(&self) -> Option<&str> {
+        self.marker_name_active.as_deref()
     }
 
-    pub fn marker_name_inactive(&self) -> &str {
-        &self.marker_name_inactive
+    pub fn marker_name_inactive(&self) -> Option<&str> {
+        self.marker_name_inactive.as_deref()
     }
 
-    pub fn sorting(&self) -> i64 {
+    pub fn sorting(&self) -> Option<i64> {
         self.sorting
     }
 
-    /// Returns the game asset path for the active icon.
-    pub fn active_icon_path(&self) -> String {
-        format!("gui/powerups/drops/icon_marker_{}.png", self.marker_name_active)
+    pub fn max_buff_level(&self) -> Option<u32> {
+        self.max_buff_level
     }
 
-    /// Returns the game asset path for the inactive icon.
-    pub fn inactive_icon_path(&self) -> String {
-        format!("gui/powerups/drops/icon_marker_{}.png", self.marker_name_inactive)
+    pub fn buffs(&self) -> &[String] {
+        &self.buffs
+    }
+}
+
+/// A `Modifier` param: the ship modifiers a buff applies, from a drop, a
+/// consumable's `buff`, or a game mode.
+#[derive(Clone, Debug, Builder)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct ModifierParam {
+    /// Ship classes it applies to (`restrictions.subtype`); empty for every
+    /// class.
+    #[cfg_attr(feature = "serde", serde(default))]
+    classes: Vec<Species>,
+
+    /// Modifiers per buff level, `level_1` first, or the one `modifier`
+    /// block. Entries holding the default every `Modifier` param shares are
+    /// left out.
+    #[cfg_attr(feature = "serde", serde(default))]
+    levels: Vec<Vec<CrewSkillModifier>>,
+}
+
+impl ModifierParam {
+    pub fn classes(&self) -> &[Species] {
+        &self.classes
+    }
+
+    pub fn levels(&self) -> &[Vec<CrewSkillModifier>] {
+        &self.levels
+    }
+
+    /// Whether it applies to ships of `species`.
+    pub fn applies_to(&self, species: Species) -> bool {
+        self.classes.is_empty() || self.classes.contains(&species)
+    }
+}
+
+/// GameParams modernization `type`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub enum ModernizationKind {
+    Regular,
+    /// Modifies one consumable (e.g. Engine Boost Modification 1).
+    ConsumableModification,
+    /// Unique (legendary) upgrade for one ship.
+    Unique,
+}
+
+impl ModernizationKind {
+    pub fn from_raw(raw: i64) -> crate::recognized::Recognized<Self, i64> {
+        use crate::recognized::Recognized;
+
+        match raw {
+            0 => Recognized::Known(Self::Regular),
+            1 => Recognized::Known(Self::ConsumableModification),
+            3 => Recognized::Known(Self::Unique),
+            other => Recognized::Unknown(other),
+        }
     }
 }
 
@@ -2695,6 +4034,10 @@ pub struct Modernization {
     groups: Vec<String>,
     ships: Vec<String>,
     excludes: Vec<String>,
+    /// `None` when the build carries no `type` field.
+    kind: Option<crate::recognized::Recognized<ModernizationKind, i64>>,
+    /// `None` when the upgrade has no credit price.
+    cost_credits: Option<Credits>,
 }
 
 impl Modernization {
@@ -2708,8 +4051,10 @@ impl Modernization {
         groups: Vec<String>,
         ships: Vec<String>,
         excludes: Vec<String>,
+        kind: Option<crate::recognized::Recognized<ModernizationKind, i64>>,
+        cost_credits: Option<Credits>,
     ) -> Self {
-        Self { modifiers, slot, ship_levels, ship_types, nations, groups, ships, excludes }
+        Self { modifiers, slot, ship_levels, ship_types, nations, groups, ships, excludes, kind, cost_credits }
     }
 
     pub fn modifiers(&self) -> &[CrewSkillModifier] {
@@ -2718,6 +4063,42 @@ impl Modernization {
 
     pub fn slot(&self) -> Option<u8> {
         self.slot
+    }
+
+    pub fn kind(&self) -> Option<&crate::recognized::Recognized<ModernizationKind, i64>> {
+        self.kind.as_ref()
+    }
+
+    pub fn cost_credits(&self) -> Option<Credits> {
+        self.cost_credits
+    }
+
+    /// Ship tiers the upgrade fits, together with the other criteria.
+    pub fn ship_levels(&self) -> &[u32] {
+        &self.ship_levels
+    }
+
+    /// Species names (`"Cruiser"`) the upgrade fits.
+    pub fn ship_types(&self) -> &[String] {
+        &self.ship_types
+    }
+
+    pub fn nations(&self) -> &[String] {
+        &self.nations
+    }
+
+    pub fn groups(&self) -> &[String] {
+        &self.groups
+    }
+
+    /// Ship param names the upgrade fits regardless of the other criteria.
+    pub fn ships(&self) -> &[String] {
+        &self.ships
+    }
+
+    /// Ship param names the upgrade never fits.
+    pub fn excludes(&self) -> &[String] {
+        &self.excludes
     }
 
     /// Port of the client's `isModApplicable`. An empty criterion list (e.g. empty
@@ -2773,24 +4154,24 @@ impl Unit {
 }
 
 /// Number of modernization (upgrade) slots a ship has: max applicable `slot` + 1.
-/// Returns 0 when `ship` is not a vehicle or no slotted modernization applies.
-pub fn modernization_slot_count(params: &[crate::Rc<Param>], ship: &Param) -> usize {
-    let Some(vehicle) = ship.vehicle() else { return 0 };
-    let Some(species) = ship.species().and_then(|r| r.known()) else { return 0 };
+/// `None` when `ship` is not a vehicle or its species is unknown; `Some(0)` when
+/// no slotted modernization applies.
+pub fn modernization_slot_count(params: &[crate::Rc<Param>], ship: &Param) -> Option<usize> {
+    let vehicle = ship.vehicle()?;
+    let species = ship.species().and_then(|r| r.known())?;
     let species_name = species.name();
     let ship_name = ship.name();
     let level = vehicle.level();
     let group = vehicle.group();
     let nation = ship.nation();
-    let mut max_slot: i32 = -1;
-    for p in params {
-        let Some(m) = p.modernization() else { continue };
-        let Some(slot) = m.slot() else { continue };
-        if m.applies_to(ship_name, level, species_name, nation, group) {
-            max_slot = max_slot.max(slot as i32);
-        }
-    }
-    (max_slot + 1) as usize
+    let max_slot = params
+        .iter()
+        .filter_map(|p| p.modernization())
+        .filter(|m| m.applies_to(ship_name, level, species_name, nation, group))
+        .filter_map(|m| m.slot())
+        .max();
+
+    Some(max_slot.map_or(0, |slot| usize::from(slot) + 1))
 }
 
 #[cfg(test)]
@@ -2815,6 +4196,8 @@ mod modernization_tests {
             groups.iter().map(|s| s.to_string()).collect(),
             ships.iter().map(|s| s.to_string()).collect(),
             excludes.iter().map(|s| s.to_string()).collect(),
+            None,
+            None,
         )
     }
 
@@ -2862,7 +4245,26 @@ mod modernization_tests {
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub struct Building {
     level: u32,
-    health: f32,
+    /// `None` when the param has no `hull.health`.
+    health: Option<f32>,
+    /// `hull.model`. `None` when absent or empty, as for decoy airfields.
+    #[cfg_attr(feature = "serde", serde(default))]
+    model: Option<String>,
+    /// `hull.deadModel`. `None` when absent or empty.
+    #[cfg_attr(feature = "serde", serde(default))]
+    dead_model: Option<String>,
+    /// `hull.armor`, the thickness of the building's own plates. `None` when
+    /// the param has none.
+    #[cfg_attr(feature = "serde", serde(default))]
+    armor: Option<ArmorMap>,
+    /// Every `HP_` mount across the param's components, sorted by hardpoint.
+    #[builder(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    mounts: Vec<MountPoint>,
+    /// The `deadMesh` of every mount, sorted and without duplicates.
+    #[builder(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    mount_dead_models: Vec<String>,
 }
 
 impl Building {
@@ -2870,12 +4272,32 @@ impl Building {
         self.level
     }
 
-    pub fn health(&self) -> f32 {
+    pub fn health(&self) -> Option<f32> {
         self.health
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    pub fn dead_model(&self) -> Option<&str> {
+        self.dead_model.as_deref()
+    }
+
+    pub fn armor(&self) -> Option<&ArmorMap> {
+        self.armor.as_ref()
+    }
+
+    pub fn mounts(&self) -> &[MountPoint] {
+        &self.mounts
+    }
+
+    pub fn mount_dead_models(&self) -> &[String] {
+        &self.mount_dead_models
     }
 }
 
-/// A custom player dog tag / emblem customization component.
+/// A dog tag (emblem/patch/background) customization item.
 #[derive(Builder, Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
@@ -2913,6 +4335,7 @@ pub enum ParamData {
     Projectile(Projectile),
     Drop(BuffDrop),
     Building(Building),
+    Modifier(ModifierParam),
     DogTag(DogTag),
 }
 
@@ -2928,6 +4351,7 @@ variant_accessors!(ParamData {
     tuple Drop(BuffDrop) => drop;
     tuple Building(Building) => building;
     tuple Unit(Unit) => unit;
+    tuple Modifier(ModifierParam) => modifier;
     tuple DogTag(DogTag) => dog_tag;
 });
 
@@ -2996,10 +4420,40 @@ where
     I: IntoIterator<Item = Param>,
 {
     fn from(value: I) -> Self {
-        let params: Vec<Rc<Param>> = value.into_iter().map(Rc::new).collect();
+        let mut owned: Vec<Param> = value.into_iter().collect();
+        share_crew_skills(&mut owned);
+        let value = owned;
+        // `Vec<Param>` -> `Vec<Rc<Param>>` is an in-place collect: the source
+        // buffer is reused, so the capacity it keeps is the one a 1016-byte
+        // element needed, not an 8-byte pointer. Unshrunk that is 16 MiB of
+        // slack held for the life of the provider.
+        let mut params: Vec<Rc<Param>> = value.into_iter().map(Rc::new).collect();
+        params.shrink_to_fit();
         let lookups = build_param_lookups(params.as_ref());
 
         Self { params, id_to_params: lookups.by_id, index_to_params: lookups.by_index, name_to_params: lookups.by_name }
+    }
+}
+
+/// Points every crew that learned the same skills at one shared list.
+///
+/// A build ships one `Crew` per captain and nation -- 662 of them in build
+/// 13187581 -- but only 26 distinct skill lists between them, each around
+/// 28 KiB. Run once as the params are taken in, so both a fresh parse and a
+/// load from the on-disk cache end up sharing.
+///
+/// Linear against the distinct lists found so far, which is the right shape
+/// when there are a couple of dozen of them and the first is the answer for
+/// most crews.
+fn share_crew_skills(params: &mut [Param]) {
+    let mut seen: Vec<Rc<[CrewSkill]>> = Vec::new();
+    for param in params {
+        let ParamData::Crew(crew) = &mut param.data else { continue };
+        let Some(skills) = crew.skills.as_ref() else { continue };
+        match seen.iter().find(|held| held.as_ref() == skills.as_ref()) {
+            Some(shared) => crew.skills = Some(Rc::clone(shared)),
+            None => seen.push(Rc::clone(skills)),
+        }
     }
 }
 
@@ -3054,7 +4508,7 @@ pub fn secondary_gun_ammo_param<P: GameParamProvider + ?Sized>(
 ) -> Option<GameParamId> {
     let ship_param = provider.game_param_by_id(ship)?;
     let guns = &ship_param.vehicle()?.config_data()?.secondary_guns;
-    let name = guns.get(gun.index()).filter(|n| !n.is_empty());
+    let name = guns.get(gun.index()).and_then(Option::as_deref);
     match name.and_then(|n| provider.game_param_by_name(n)) {
         Some(p) => Some(p.id()),
         None => secondary_ammo_param(provider, ship),
@@ -3064,6 +4518,24 @@ pub fn secondary_gun_ammo_param<P: GameParamProvider + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tier_roman_covers_i_through_xi_and_falls_back_for_unknown_tiers() {
+        let expected = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI"];
+        for (tier, roman) in (1..=11u32).zip(expected) {
+            assert_eq!(tier_roman(tier), roman);
+        }
+        assert_eq!(tier_roman(0), "?");
+        assert_eq!(tier_roman(12), "?");
+    }
+
+    #[test]
+    fn ship_classes_sort_destroyers_first_and_other_species_last() {
+        let mut species = Species::SHIP_CLASSES.to_vec();
+        species.push(Species::Artillery);
+        species.sort_by_key(|species| species.class_display_rank());
+        insta::assert_debug_snapshot!(species);
+    }
 
     #[test]
     fn secondary_ammo_strings_map_to_ammo_type() {
@@ -3090,7 +4562,7 @@ mod tests {
             .bullet_mass(47.6)
             .bullet_krupp(1150.0)
             .build();
-        assert_eq!(p.ammo_type(), "HE");
+        assert_eq!(p.ammo_type(), Some("HE"));
         assert_eq!(p.alpha_damage(), Some(2200.0));
         assert_eq!(p.alpha_piercing_he(), Some(30.0));
         assert_eq!(p.burn_prob(), Some(0.12));
@@ -3115,13 +4587,31 @@ mod tests {
             .bullet_mass(59.0)
             .bullet_krupp(2692.0)
             .build();
-        assert_eq!(p.ammo_type(), "AP");
+        assert_eq!(p.ammo_type(), Some("AP"));
         assert_eq!(p.alpha_damage(), Some(3200.0));
         assert_eq!(p.burn_prob(), Some(-0.5));
         assert_eq!(p.uw_critical(), Some(0.0));
         assert_eq!(p.bullet_mass(), Some(59.0));
         assert_eq!(p.bullet_krupp(), Some(2692.0));
         assert_eq!(p.bullet_speed(), Some(762.0));
+    }
+
+    #[test]
+    fn canonical_shell_info_applies_time_factor() {
+        let projectile = Projectile::builder()
+            .ammo_type("AP".to_owned())
+            .bullet_diametr(0.305)
+            .alpha_damage(8000.0)
+            .bullet_speed(762.0)
+            .time_factor(0.5)
+            .bullet_mass(470.0)
+            .bullet_krupp(2400.0)
+            .bullet_air_drag(0.3)
+            .build();
+
+        let shell = projectile.to_shell_info("test shell".to_owned()).expect("complete shell");
+
+        assert_eq!(shell.muzzle_velocity, 381.0);
     }
 
     fn shell_param(id: u32, name: &str) -> Param {
@@ -3158,6 +4648,9 @@ mod tests {
             camera_trajectories: Vec::new(),
             ttx_components: None,
             innate_skills: Vec::new(),
+            research: ShipResearch::default(),
+            origin_ship: None,
+            peculiarity: None,
         };
         let ship = Param {
             id: ship_id,
@@ -3341,11 +4834,9 @@ mod crew_skill_description_tests {
         CrewSkillLogicTrigger::builder()
             .consumable_type(String::new())
             .cooling_delay(0.0)
-            .cooling_interpolator(Interpolator::default())
             .count_to_modifier(Vec::new())
             .duration(0.0)
             .energy_coeff(0.0)
-            .heat_interpolator(Interpolator::default())
             .modifiers(modifiers)
             .trigger_desc_ids(String::new())
             .trigger_type(trigger_type.to_owned())
@@ -3404,11 +4895,9 @@ mod crew_skill_description_tests {
         let trigger = CrewSkillLogicTrigger::builder()
             .consumable_type("hydrophone".to_owned())
             .cooling_delay(0.0)
-            .cooling_interpolator(Interpolator::default())
             .count_to_modifier(Vec::new())
             .duration(15.0)
             .energy_coeff(0.0)
-            .heat_interpolator(Interpolator::default())
             .trigger_desc_ids(String::new())
             .trigger_type("activationOnConsumable".to_owned())
             .build();
@@ -3495,10 +4984,52 @@ mod interpolator_tests {
         assert!((lerp.eval(27.5) - 0.75).abs() < 1e-6, "midpoint of [10,0.5]-[45,1.0]");
         assert_eq!(lerp.eval(45.0), 1.0, "last point");
         assert_eq!(lerp.eval(100.0), 1.0, "above last x clamps to last y");
-        assert_eq!(lerp.max_x(), 45.0);
+        assert_eq!(lerp.max_x(), Some(45.0));
 
         let empty = Interpolator::from_points(Vec::new());
         assert_eq!(empty.eval(5.0), 0.0, "empty -> 0.0");
-        assert_eq!(empty.max_x(), 0.0, "empty -> 0.0");
+        assert_eq!(empty.max_x(), None, "empty has no saturation input");
+    }
+}
+
+#[cfg(test)]
+mod exterior_tests {
+    use super::Exterior;
+
+    #[test]
+    fn is_tileflage_defaults_false_and_roundtrips() {
+        assert!(!Exterior::builder().modifiers(vec![]).build().is_tileflage());
+        assert!(Exterior::builder().modifiers(vec![]).is_tileflage(true).build().is_tileflage());
+    }
+}
+
+#[cfg(test)]
+mod vehicle_test_ship_tests {
+    use super::Vehicle;
+
+    #[test]
+    fn demo_group_is_test_ship() {
+        let v = Vehicle::builder()
+            .level(10)
+            .group("demoWithoutStats".to_string())
+            .upgrades(vec![])
+            .permoflages(vec![])
+            .camera_trajectories(vec![])
+            .innate_skills(vec![])
+            .build();
+        assert!(v.is_test_ship());
+    }
+
+    #[test]
+    fn normal_group_is_not_test_ship() {
+        let v = Vehicle::builder()
+            .level(10)
+            .group("cruiser".to_string())
+            .upgrades(vec![])
+            .permoflages(vec![])
+            .camera_trajectories(vec![])
+            .innate_skills(vec![])
+            .build();
+        assert!(!v.is_test_ship());
     }
 }

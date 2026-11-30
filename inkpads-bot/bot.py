@@ -5,9 +5,12 @@ import os
 import asyncio
 import aiohttp
 import uuid
-import requests
 import json
 import re
+import ipaddress
+import socket
+import time
+from urllib.parse import urlparse
 from pathlib import Path
 from collections import Counter
 from typing import Optional, Any, Dict
@@ -40,8 +43,11 @@ RENDERER_FONT_PATH = os.getenv('RENDERER_FONT_PATH')
 FORCE_CPU = os.getenv('FORCE_CPU', 'false').lower() in ('true', '1', 'yes')
 RENDERER_CODEC = os.getenv('RENDERER_CODEC')
 ENABLE_INKPADS_LAYOUT = os.getenv('ENABLE_INKPADS_LAYOUT', 'false').lower() in ('true', '1', 'yes')
+ENABLE_INVITE_COMMAND = os.getenv('ENABLE_INVITE_COMMAND', 'true').lower() in ('true', '1', 'yes')
+BOT_INVITE_URL = os.getenv('BOT_INVITE_URL', '').strip() or None
 TOURNAMENT_LISTEN_CHANNEL_ID = os.getenv('TOURNAMENT_LISTEN_CHANNEL_ID')
 TOURNAMENT_ROSTER_PATH = os.getenv('TOURNAMENT_ROSTER_PATH')
+DEV_GUILD_IDS = {int(g.strip()) for g in os.getenv('DEV_GUILD_IDS', '').split(',') if g.strip().isdigit()}
 
 LAYOUT_CHOICES = [
     app_commands.Choice(name="A: Default (16:10)", value="A"),
@@ -94,44 +100,266 @@ if hasattr(sys.stdout, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
 logger = logging.getLogger('InkpadsBot')
 
 # Setup workspace
-TEMP_DIR = Path('temp').resolve()
+TEMP_DIR = (Path(__file__).parent / 'temp').resolve()
 TEMP_DIR.mkdir(exist_ok=True)
+
+# Security, size, and timeout guardrails
+MAX_REPLAY_DOWNLOAD_BYTES = int(os.getenv('MAX_REPLAY_DOWNLOAD_BYTES', str(25 * 1024 * 1024)))
+MAX_REPLAY_HEADER_BYTES = 10 * 1024 * 1024
+RENDERER_TIMEOUT_SEC = int(os.getenv('RENDERER_TIMEOUT_SEC', '600'))
+FFMPEG_TIMEOUT_SEC = int(os.getenv('FFMPEG_TIMEOUT_SEC', '180'))
+ALLOW_UNRESTRICTED_TOURNAMENT_LISTENER = (
+    os.getenv('ALLOW_UNRESTRICTED_TOURNAMENT_LISTENER', 'false').lower() in ('true', '1', 'yes')
+)
+TOURNAMENT_ALLOWED_HOSTS = {
+    h.strip().lower() for h in os.getenv('TOURNAMENT_ALLOWED_HOSTS', '').split(',') if h.strip()
+}
 
 # Keep strong references to background tasks to prevent garbage collection
 background_tasks = set()
 
 # Concurrency Queue
-MAX_CONCURRENT_RENDERS = int(os.getenv('MAX_CONCURRENT_RENDERS', 1))
+try:
+    MAX_CONCURRENT_RENDERS = max(1, int(os.getenv('MAX_CONCURRENT_RENDERS', 1)))
+except (ValueError, TypeError):
+    MAX_CONCURRENT_RENDERS = 1
 render_semaphore = None
 render_queue = []
+
+def cleanup_stale_temp_files(max_age_sec: int = 86400) -> int:
+    """Remove orphaned temp files older than max_age_sec on startup."""
+    removed = 0
+    cutoff = time.time() - max_age_sec
+    try:
+        for p in TEMP_DIR.iterdir():
+            if p.is_file():
+                try:
+                    if p.stat().st_mtime < cutoff:
+                        p.unlink()
+                        removed += 1
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return removed
+
+def _is_public_ip(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return not (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+def _check_host_allowlist(hostname: str) -> bool:
+    if not TOURNAMENT_ALLOWED_HOSTS:
+        return True
+    host_l = hostname.lower()
+    return any(host_l == allowed or host_l.endswith(f".{allowed}") for allowed in TOURNAMENT_ALLOWED_HOSTS)
+
+async def is_safe_external_url(url: str) -> tuple[bool, str]:
+    """Validate an external HTTP(S) URL against scheme, allowlist, and private-IP SSRF checks."""
+    if not url or not isinstance(url, str):
+        return False, "Empty or invalid URL"
+    try:
+        parsed = urlparse(url.strip())
+    except Exception as exc:
+        return False, f"Invalid URL: {exc}"
+
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False, f"Unsupported URL scheme: {parsed.scheme}"
+    hostname = parsed.hostname
+    if not hostname:
+        return False, "URL missing hostname"
+    if not _check_host_allowlist(hostname):
+        return False, f"Host '{hostname}' is not in TOURNAMENT_ALLOWED_HOSTS"
+
+    # Literal IP check
+    try:
+        ipaddress.ip_address(hostname)
+        if not _is_public_ip(hostname):
+            return False, f"Disallowed non-public IP address: {hostname}"
+        return True, ""
+    except ValueError:
+        pass
+
+    # Resolve DNS off the event loop and verify every resolved IP is public
+    try:
+        infos = await asyncio.to_thread(socket.getaddrinfo, hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError as exc:
+        return False, f"DNS resolution failed for '{hostname}': {exc}"
+
+    ips = {info[4][0] for info in infos if info and len(info) >= 5 and info[4]}
+    if not ips:
+        return False, f"No addresses resolved for '{hostname}'"
+    for ip_str in ips:
+        if not _is_public_ip(ip_str):
+            return False, f"Host '{hostname}' resolved to disallowed IP '{ip_str}'"
+    return True, ""
+
+async def _run_subprocess_with_timeout(cmd: list[str], timeout_sec: int, session_id: str, label: str) -> tuple[int, bytes, bytes]:
+    """Run an async subprocess with a hard timeout, killing it cleanly if it hangs."""
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        return proc.returncode or 0, stdout or b"", stderr or b""
+    except asyncio.TimeoutError:
+        logger.error(f"[{session_id}] {label} timed out after {timeout_sec}s; terminating process.")
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        raise TimeoutError(f"{label} timed out after {timeout_sec}s")
+
+async def _recompress_video_if_needed(output_path: Path, session_id: str, guild_limit_bytes: int) -> Path:
+    """Recompress output_path with ffmpeg if it exceeds 98% of the guild upload limit."""
+    if not output_path.exists() or output_path.stat().st_size <= int(guild_limit_bytes * 0.98):
+        return output_path
+
+    logger.info(
+        f"[{session_id}] Output size {output_path.stat().st_size} exceeds guild limit threshold "
+        f"{int(guild_limit_bytes * 0.98)}. Compressing with ffmpeg..."
+    )
+    compressed_path = TEMP_DIR / f"{session_id}_compressed.mp4"
+    c_proc = None
+    try:
+        c_proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", str(output_path),
+            "-vcodec", "libx264", "-crf", "22", "-preset", "fast",
+            str(compressed_path),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, c_stderr = await asyncio.wait_for(c_proc.communicate(), timeout=FFMPEG_TIMEOUT_SEC)
+        if c_proc.returncode == 0 and compressed_path.exists() and compressed_path.stat().st_size > 0:
+            output_path.unlink()
+            return compressed_path
+        logger.warning(
+            f"[{session_id}] ffmpeg exited with code {c_proc.returncode}: "
+            f"{(c_stderr or b'').decode('utf-8', errors='ignore')[:300]}"
+        )
+    except asyncio.TimeoutError:
+        logger.warning(f"[{session_id}] ffmpeg recompression timed out after {FFMPEG_TIMEOUT_SEC}s.")
+        if c_proc:
+            try:
+                c_proc.kill()
+            except ProcessLookupError:
+                pass
+            await c_proc.wait()
+    except FileNotFoundError:
+        logger.warning(f"[{session_id}] ffmpeg not found on system PATH; skipping secondary recompression.")
+    except Exception as ff_err:
+        logger.warning(f"[{session_id}] ffmpeg recompression failed: {ff_err}")
+
+    if compressed_path.exists():
+        try:
+            compressed_path.unlink()
+        except Exception:
+            pass
+    return output_path
 
 class InkpadsBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(command_prefix="!", intents=intents)
+        self._cached_app_info: Optional[discord.AppInfo] = None
+        self._http_session: Optional[aiohttp.ClientSession] = None
+        self._initial_sync_done: bool = False
 
     async def setup_hook(self):
         global render_semaphore
         render_semaphore = asyncio.Semaphore(MAX_CONCURRENT_RENDERS)
-        
-        # Sync slash commands
-        logger.info("Syncing slash commands...")
-        synced = await self.tree.sync()
-        logger.info(f"Synced {len(synced)} commands.")
-        
+        cleanup_stale_temp_files()
+        self._http_session = aiohttp.ClientSession()
+
+        # Sync slash commands globally unless DEV_GUILD_IDS restricts syncing to dev guilds
+        if not DEV_GUILD_IDS:
+            logger.info("Syncing slash commands globally...")
+            synced = await self.tree.sync()
+            logger.info(f"Synced {len(synced)} commands.")
+        else:
+            logger.info(f"DEV_GUILD_IDS set ({sorted(DEV_GUILD_IDS)}); skipping global slash command sync.")
+
         # Adjust session timeout to allow slow connections to upload without timing out
-        if hasattr(self.http, "_HTTPClient__session") and self.http._HTTPClient__session:
-            self.http._HTTPClient__session._timeout = aiohttp.ClientTimeout(
+        http_session = getattr(self.http, "_HTTPClient__session", None)
+        if http_session:
+            http_session._timeout = aiohttp.ClientTimeout(
                 total=900, connect=None, sock_read=None, sock_connect=60
             )
             logger.info("Adjusted HTTP client session timeout to 900 seconds.")
 
+    async def close(self):
+        if self._http_session and not self._http_session.closed:
+            await self._http_session.close()
+        await super().close()
+
 bot = InkpadsBot()
+
+def build_invite_url(client_id: int) -> str:
+    """Build a minimal-permission OAuth2 invite URL for the bot."""
+    return discord.utils.oauth_url(
+        client_id,
+        permissions=discord.Permissions.none(),
+        scopes=("bot", "applications.commands"),
+    )
+
+async def _resolve_invite_url() -> tuple[Optional[str], Optional[str]]:
+    """Return (invite_url, unavailable_reason) respecting portal settings and overrides."""
+    if BOT_INVITE_URL:
+        return BOT_INVITE_URL, None
+
+    client_id = bot.application_id or (bot.user.id if bot.user else None)
+    if not client_id:
+        return None, "Bot identity is not ready yet. Please try again in a moment."
+
+    app_info = bot._cached_app_info
+    if app_info is None:
+        try:
+            app_info = await bot.application_info()
+            if app_info.bot_public and not app_info.bot_require_code_grant:
+                bot._cached_app_info = app_info
+        except Exception as e:
+            logger.warning(f"Could not fetch application_info; falling back to generated URL: {e}")
+
+    if app_info is not None:
+        if not app_info.bot_public:
+            return None, "Public invites are currently disabled for this bot by its administrator."
+        if app_info.bot_require_code_grant:
+            return None, "This bot requires an OAuth2 code grant and cannot be invited via a direct link."
+
+    return build_invite_url(client_id), None
+
+async def _sync_guild_commands(guild: discord.Guild) -> None:
+    """Copy and sync global slash commands to a single guild."""
+    try:
+        if os.getenv('CLEAR_GUILD_COMMANDS', 'false').lower() in ('true', '1', 'yes'):
+            bot.tree.clear_commands(guild=guild)
+            await bot.tree.sync(guild=guild)
+            logger.info(f"Cleared & synced guild-level slash commands for: {guild.name} ({guild.id})")
+        else:
+            bot.tree.copy_global_to(guild=guild)
+            synced = await bot.tree.sync(guild=guild)
+            logger.info(f"Synced {len(synced)} slash commands directly to guild: {guild.name} ({guild.id})")
+    except Exception as e:
+        logger.warning(f"Could not sync commands for guild {guild.name} ({guild.id}): {e}")
 
 @bot.event
 async def on_ready():
@@ -139,20 +367,38 @@ async def on_ready():
     logger.info(f'Logged in as: {bot.user}')
     logger.info(f'Renderer EXE: {RENDERER_EXE}')
     logger.info(f'---------------------------------------')
-    
-    # Sync slash commands per guild for immediate availability in all joined servers
-    for guild in bot.guilds:
-        try:
-            if os.getenv('CLEAR_GUILD_COMMANDS', 'false').lower() in ('true', '1', 'yes'):
-                bot.tree.clear_commands(guild=guild)
-                await bot.tree.sync(guild=guild)
-                logger.info(f"Cleared & synced guild-level slash commands for: {guild.name} ({guild.id})")
-            else:
-                bot.tree.copy_global_to(guild=guild)
-                synced = await bot.tree.sync(guild=guild)
-                logger.info(f"Synced {len(synced)} slash commands directly to guild: {guild.name} ({guild.id})")
-        except Exception as e:
-            logger.warning(f"Could not sync commands for guild {guild.name} ({guild.id}): {e}")
+
+    try:
+        await bot.change_presence(
+            activity=discord.Activity(type=discord.ActivityType.listening, name="/render")
+        )
+    except Exception as e:
+        logger.warning(f"Could not set bot presence: {e}")
+
+    if ENABLE_INVITE_COMMAND:
+        invite_url, unavailable_reason = await _resolve_invite_url()
+        if unavailable_reason:
+            logger.warning(f"Invite command active, but portal restricts public invites: {unavailable_reason}")
+        else:
+            logger.info(f"Invite URL ready: {invite_url}")
+
+    # Optionally clear stale guild commands or sync only to explicit DEV_GUILD_IDS
+    if not bot._initial_sync_done:
+        bot._initial_sync_done = True
+        clear_guild = os.getenv('CLEAR_GUILD_COMMANDS', 'false').lower() in ('true', '1', 'yes')
+        if clear_guild or DEV_GUILD_IDS:
+            for guild in bot.guilds:
+                if clear_guild or guild.id in DEV_GUILD_IDS:
+                    await _sync_guild_commands(guild)
+
+    if not TOURNAMENT_LISTEN_CHANNEL_ID and not ALLOW_UNRESTRICTED_TOURNAMENT_LISTENER:
+        logger.info("TOURNAMENT_LISTEN_CHANNEL_ID is unset; tournament message listener is disabled.")
+
+@bot.event
+async def on_guild_join(guild: discord.Guild):
+    logger.info(f"Joined new guild: {guild.name} ({guild.id})")
+    if guild.id in DEV_GUILD_IDS:
+        await _sync_guild_commands(guild)
 
 @bot.event
 async def on_message(message: discord.Message):
@@ -160,7 +406,7 @@ async def on_message(message: discord.Message):
     if message.author == bot.user:
         return
 
-    # If TOURNAMENT_LISTEN_CHANNEL_ID is set, filter by channel ID (supports comma-separated list)
+    # Require TOURNAMENT_LISTEN_CHANNEL_ID unless explicitly opted in
     if TOURNAMENT_LISTEN_CHANNEL_ID:
         try:
             listen_ids = [c.strip() for c in str(TOURNAMENT_LISTEN_CHANNEL_ID).split(',') if c.strip()]
@@ -168,6 +414,8 @@ async def on_message(message: discord.Message):
                 return
         except Exception:
             return
+    elif not ALLOW_UNRESTRICTED_TOURNAMENT_LISTENER:
+        return
 
     content = message.content.strip()
 
@@ -282,7 +530,19 @@ async def process_tournament_render(message: discord.Message, callback_url: str,
         except Exception:
             pass
 
-        async with aiohttp.ClientSession() as session:
+        if callback_url:
+            cb_safe, cb_reason = await is_safe_external_url(callback_url)
+            if not cb_safe:
+                logger.warning(f"[{session_id}] Ignoring unsafe callbackUrl '{callback_url}': {cb_reason}")
+                callback_url = None
+
+        async def _get_http_session() -> tuple[aiohttp.ClientSession, bool]:
+            if bot._http_session and not bot._http_session.closed:
+                return bot._http_session, False
+            return aiohttp.ClientSession(), True
+
+        http_session, owns_session = await _get_http_session()
+        try:
             async def _download_replay(idx: int, rdata: Any) -> tuple[int, Optional[Path]]:
                 if isinstance(rdata, str):
                     url = rdata
@@ -296,22 +556,57 @@ async def process_tournament_render(message: discord.Message, callback_url: str,
                 if not url:
                     return idx, None
 
+                safe, reason = await is_safe_external_url(url)
+                if not safe:
+                    logger.error(f"[{session_id}] Rejected replay URL '{url}': {reason}")
+                    return idx, None
+
                 role = 'green' if idx == 0 else 'red'
                 dest_path = TEMP_DIR / f"{session_id}_{role}.wowsreplay"
                 logger.info(f"[{session_id}] Downloading replay [{tag or role}] from {url}...")
                 headers = {"User-Agent": "InkPads-Bot/1.0 (minimap-renderer)"}
                 try:
-                    async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=120)) as resp:
-                        if resp.status == 200:
-                            content = await resp.read()
-                            if len(content) < 1000:
-                                logger.error(f"[{session_id}] Replay payload from {url} is suspiciously small ({len(content)} bytes).")
+                    current_url = url
+                    for _redirect in range(4):
+                        async with http_session.get(
+                            current_url,
+                            headers=headers,
+                            timeout=aiohttp.ClientTimeout(total=120),
+                            allow_redirects=False,
+                        ) as resp:
+                            if resp.status in (301, 302, 303, 307, 308):
+                                loc = resp.headers.get("Location")
+                                if not loc:
+                                    return idx, None
+                                ok, r_reason = await is_safe_external_url(loc)
+                                if not ok:
+                                    logger.error(f"[{session_id}] Rejected redirect URL '{loc}': {r_reason}")
+                                    return idx, None
+                                current_url = loc
+                                continue
+                            if resp.status != 200:
+                                logger.error(f"[{session_id}] Failed to download replay from {current_url}: status {resp.status}")
                                 return idx, None
-                            dest_path.write_bytes(content)
+
+                            content_length = resp.headers.get("Content-Length")
+                            if content_length and content_length.isdigit() and int(content_length) > MAX_REPLAY_DOWNLOAD_BYTES:
+                                logger.error(f"[{session_id}] Replay Content-Length {content_length} exceeds limit {MAX_REPLAY_DOWNLOAD_BYTES}.")
+                                return idx, None
+
+                            buf = bytearray()
+                            async for chunk in resp.content.iter_chunked(65536):
+                                buf.extend(chunk)
+                                if len(buf) > MAX_REPLAY_DOWNLOAD_BYTES:
+                                    logger.error(f"[{session_id}] Replay download exceeded {MAX_REPLAY_DOWNLOAD_BYTES} bytes.")
+                                    return idx, None
+
+                            if len(buf) < 1000:
+                                logger.error(f"[{session_id}] Replay payload from {current_url} is suspiciously small ({len(buf)} bytes).")
+                                return idx, None
+                            await asyncio.to_thread(dest_path.write_bytes, bytes(buf))
                             return idx, dest_path
-                        else:
-                            logger.error(f"[{session_id}] Failed to download replay from {url}: status {resp.status}")
-                            return idx, None
+                    logger.error(f"[{session_id}] Too many redirects downloading replay from {url}")
+                    return idx, None
                 except Exception as dl_err:
                     logger.error(f"[{session_id}] Exception downloading replay from {url}: {dl_err}")
                     return idx, None
@@ -324,6 +619,9 @@ async def process_tournament_render(message: discord.Message, callback_url: str,
                     green_path = path
                 elif idx == 1:
                     red_path = path
+        finally:
+            if owns_session:
+                await http_session.close()
 
         if not green_path or not green_path.exists():
             logger.error(f"[{session_id}] Primary replay download failed or empty.")
@@ -331,14 +629,14 @@ async def process_tournament_render(message: discord.Message, callback_url: str,
             return
 
         # Pre-flight header inspection & version validation
-        header = parse_replay_header(green_path)
+        header = await asyncio.to_thread(parse_replay_header, green_path)
         if not header:
             logger.error(f"[{session_id}] Primary replay {green_path} header is corrupted or unreadable.")
             await _notify_failure("Primary replay file header is corrupted or unreadable.")
             return
 
         version_str = header.get("clientVersionFromExe", "")
-        is_supported, err_msg, is_newer = validate_replay_version(version_str)
+        is_supported, err_msg, is_newer = await asyncio.to_thread(validate_replay_version, version_str)
         if not is_supported:
             logger.warning(f"[{session_id}] Replay version unsupported: {version_str} - {err_msg}")
             await _notify_failure(err_msg or f"Replay version {version_str} is not supported.")
@@ -346,7 +644,7 @@ async def process_tournament_render(message: discord.Message, callback_url: str,
 
         # Validate secondary (red) replay if present
         if red_path and red_path.exists():
-            red_header = parse_replay_header(red_path)
+            red_header = await asyncio.to_thread(parse_replay_header, red_path)
             if not red_header:
                 logger.warning(f"[{session_id}] Red replay {red_path} is invalid/corrupt. Falling back to single perspective.")
                 try:
@@ -406,7 +704,12 @@ async def process_tournament_render(message: discord.Message, callback_url: str,
                 guild_limit_bytes = max(getattr(target_channel.guild, "filesize_limit", guild_limit_bytes), guild_limit_bytes)
             default_max_size_mib = max(8, int((guild_limit_bytes * 0.95) / (1024 * 1024)))
             custom_size_mib = data.get("max_size_mib") or data.get("maxSizeMib")
-            target_size_mib = int(custom_size_mib) if custom_size_mib else default_max_size_mib
+            target_size_mib = default_max_size_mib
+            if custom_size_mib is not None:
+                try:
+                    target_size_mib = max(1, int(custom_size_mib))
+                except (ValueError, TypeError):
+                    logger.warning(f"[{session_id}] Invalid custom max_size_mib '{custom_size_mib}'; using default {default_max_size_mib}")
 
             codec = data.get("codec") or RENDERER_CODEC
             if codec and str(codec).lower() in ("h264", "h265", "av1"):
@@ -469,12 +772,17 @@ async def process_tournament_render(message: discord.Message, callback_url: str,
                 cmd.extend(["--team1-name", str(t1_name).strip()])
 
             logger.info(f"[{session_id}] Executing renderer CLI command (layout: {layout_opt}, target: {target_size_mib} MiB)...")
-            process = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-            stdout, stderr = await process.communicate()
+            try:
+                returncode, stdout, stderr = await _run_subprocess_with_timeout(
+                    cmd, RENDERER_TIMEOUT_SEC, session_id, "Tournament renderer"
+                )
+            except TimeoutError:
+                await _notify_failure(f"Renderer timed out after {RENDERER_TIMEOUT_SEC} seconds.")
+                return
 
-            if process.returncode != 0:
+            if returncode != 0:
                 err_text = stderr.decode('utf-8', errors='ignore')
-                logger.error(f"[{session_id}] Tournament render failed with code {process.returncode}: {err_text}")
+                logger.error(f"[{session_id}] Tournament render failed with code {returncode}: {err_text}")
                 if "ArenaIdMismatch" in err_text or "arena ID mismatch" in err_text:
                     fail_msg = "Replays are not from the same match (Arena ID mismatch)."
                 elif "REPLAY_VERSION_NEWER" in err_text:
@@ -482,30 +790,12 @@ async def process_tournament_render(message: discord.Message, callback_url: str,
                 elif "REPLAY_VERSION_OLDER" in err_text:
                     fail_msg = "Replay version is older than supported by the renderer."
                 else:
-                    fail_msg = f"Renderer exited with code {process.returncode}."
+                    fail_msg = f"Renderer exited with code {returncode}."
                 await _notify_failure(fail_msg)
                 return
 
             # Safety compression check if output exceeds guild limit
-            if output_path.exists() and output_path.stat().st_size > int(guild_limit_bytes * 0.98):
-                logger.info(f"[{session_id}] Output size {output_path.stat().st_size} exceeds guild limit threshold {int(guild_limit_bytes * 0.98)}. Compressing with ffmpeg...")
-                compressed_path = TEMP_DIR / f"{session_id}_compressed.mp4"
-                try:
-                    c_proc = await asyncio.create_subprocess_exec(
-                        "ffmpeg", "-y", "-i", str(output_path),
-                        "-vcodec", "libx264", "-crf", "22", "-preset", "fast",
-                        str(compressed_path),
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL
-                    )
-                    await c_proc.communicate()
-                    if compressed_path.exists() and compressed_path.stat().st_size > 0:
-                        output_path.unlink()
-                        output_path = compressed_path
-                except FileNotFoundError:
-                    logger.warning(f"[{session_id}] ffmpeg not found on system PATH; skipping secondary recompression.")
-                except Exception as ff_err:
-                    logger.warning(f"[{session_id}] ffmpeg recompression failed: {ff_err}")
+            output_path = await _recompress_video_if_needed(output_path, session_id, guild_limit_bytes)
 
             # Format embed details
             raw_ship = header.get("playerVehicle", "")
@@ -527,10 +817,12 @@ async def process_tournament_render(message: discord.Message, callback_url: str,
             opponent_clan = get_opponent_clan(header, min_players=4)
 
             err_text = stderr.decode('utf-8', errors='ignore') if stderr else ""
+            map_name = extract_map_name(err_text) or map_name
+            ship_name = extract_ship_name(err_text) or ship_name
             outcome, winner_name, embed_color = resolve_match_outcome(header, err_text)
             team_alpha = extract_team_alpha(err_text)
             team_bravo = extract_team_bravo(err_text)
-            f_clan, e_clan = get_team_clans(header)
+            f_clan, e_clan = get_team_clans(header, min_players=2, allow_underscore_prefix=True)
 
             if not e_clan and opponent_clan and opponent_clan != "N/A":
                 e_clan = opponent_clan
@@ -605,7 +897,8 @@ async def process_tournament_render(message: discord.Message, callback_url: str,
 
             # Send callback back to wows-tournaments.com (if callback_url provided)
             if callback_url:
-                async with aiohttp.ClientSession() as session:
+                cb_session, cb_owns = await _get_http_session()
+                try:
                     cb_params = {
                         "messageId": str(posted_msg.id),
                         "channelId": str(target_channel_id),
@@ -626,18 +919,21 @@ async def process_tournament_render(message: discord.Message, callback_url: str,
                     }
                     logger.info(f"[{session_id}] Sending callback to {callback_url} with params {cb_params} and payload {payload}")
                     try:
-                        async with session.post(callback_url, params=cb_params, json=payload, timeout=aiohttp.ClientTimeout(total=30)) as cb_resp:
+                        async with cb_session.post(callback_url, params=cb_params, json=payload, timeout=aiohttp.ClientTimeout(total=30), allow_redirects=False) as cb_resp:
                             cb_text = await cb_resp.text()
                             logger.info(f"[{session_id}] Callback HTTP response status: {cb_resp.status}, body: {cb_text}")
 
                             # If POST is not supported (405 Method Not Allowed), retry with GET
                             if cb_resp.status == 405:
                                 logger.warning(f"[{session_id}] Callback POST returned 405 Method Not Allowed. Retrying with GET...")
-                                async with session.get(callback_url, params=cb_params, timeout=aiohttp.ClientTimeout(total=30)) as get_resp:
+                                async with cb_session.get(callback_url, params=cb_params, timeout=aiohttp.ClientTimeout(total=30), allow_redirects=False) as get_resp:
                                     get_text = await get_resp.text()
                                     logger.info(f"[{session_id}] GET Callback HTTP status: {get_resp.status}, body: {get_text}")
                     except Exception as cb_err:
                         logger.error(f"[{session_id}] Error sending tournament callback to {callback_url}: {cb_err}")
+                finally:
+                    if cb_owns:
+                        await cb_session.close()
 
         finally:
             render_semaphore.release()
@@ -834,7 +1130,10 @@ def parse_replay_header(file_path):
                 return {}
                 
             header_size = struct.unpack('I', header_size_bytes)[0]
-            
+            if header_size == 0 or header_size > MAX_REPLAY_HEADER_BYTES:
+                logger.warning(f"Ignoring replay header with invalid size: {header_size}")
+                return {}
+
             header_json_bytes = f.read(header_size)
             if len(header_json_bytes) < header_size:
                 return {}
@@ -859,72 +1158,74 @@ def clean_ship_name(raw_name):
         name = raw_name
     return name.replace("_", " ").replace("-", " ").title()
 
+MAP_DISPLAY_NAMES = {
+    "00_CO_ocean": "Ocean",
+    "01_solomon_islands": "Solomon Islands",
+    "03_big_race": "Big Race",
+    "04_Archipelago": "Archipelago",
+    "05_Ring": "Ring",
+    "08_Neighbors": "Neighbors",
+    "08_NE_passage": "Strait",
+    "10_NE_big_race": "Big Race",
+    "13_Border_Empire": "Empire's Border",
+    "13_OC_new_dawn": "New Dawn",
+    "14_Atlantic": "The Atlantic",
+    "15_NE_north": "North",
+    "16_OC_bees_to_honey": "Hotspot",
+    "17_NA_fault_line": "Fault Line",
+    "18_NE_ice_islands": "Islands of Ice",
+    "19_OC_prey": "Trap",
+    "20_NE_two_brothers": "Two Brothers",
+    "22_tierra_del_fuego": "Land of Fire",
+    "23_shards": "Shards",
+    "23_Shards": "Shards",
+    "25_sea_hope": "Sea of Fortune",
+    "28_naval_mission": "Tears of the Desert",
+    "33_GH_gold_harbor": "Riprap",
+    "33_new_tierra": "Polar",
+    "34_OC_guam": "Guam",
+    "34_OC_islands": "Islands",
+    "35_NE_north_winter": "Northern Lights",
+    "37_FC_mountain_range": "Mountain Range",
+    "37_Ridge": "Mountain Range",
+    "38_Canada": "Shatter",
+    "38_J_warrior": "Warrior's Path",
+    "40_Okinawa": "Okinawa",
+    "41_Conquest": "Trident",
+    "42_Neighbors": "Neighbors",
+    "44_Path_warrior": "Warrior's Path",
+    "45_Zigzag": "Loop",
+    "46_Estuary": "Estuary",
+    "47_Sleeping_Giant": "Sleeping Giant",
+    "50_Gold_harbor": "Haven",
+    "51_Greece": "Greece",
+    "52_Britain": "Crash Zone Alpha",
+    "52_crashed_harbor": "Crash Zone Alpha",
+    "53_Shoreside": "Northern Waters",
+    "53_waterline": "Waterline",
+    "54_Faroe": "The Faroe Islands",
+    "55_Seychelles": "Seychelles",
+    "56_AngleWings": "Sunset Isle",
+    "56_AngelWings": "Angel's Wings",
+    "57_RioDeJaneiro": "Raider's Bay",
+    "RioDeJaneiro": "Raider's Bay",
+    "Canada": "Shatter",
+    "Conquest": "Trident",
+    "r01_military_navigation": "Riposte",
+    "s06_Atoll": "Narai",
+}
+
 def get_map_display_name(raw_map):
     if not raw_map:
         return ""
-    
+
     key = raw_map
     if key.startswith("spaces/"):
         key = key[7:]
-    
-    mapping = {
-        "00_CO_ocean": "Ocean",
-        "01_solomon_islands": "Solomon Islands",
-        "03_big_race": "Big Race",
-        "04_Archipelago": "Archipelago",
-        "05_Ring": "Ring",
-        "08_Neighbors": "Neighbors",
-        "08_NE_passage": "Strait",
-        "10_NE_big_race": "Big Race",
-        "13_Border_Empire": "Empire's Border",
-        "13_OC_new_dawn": "New Dawn",
-        "14_Atlantic": "The Atlantic",
-        "15_NE_north": "North",
-        "16_OC_bees_to_honey": "Hotspot",
-        "17_NA_fault_line": "Fault Line",
-        "18_NE_ice_islands": "Islands of Ice",
-        "19_OC_prey": "Trap",
-        "20_NE_two_brothers": "Two Brothers",
-        "22_tierra_del_fuego": "Land of Fire",
-        "23_shards": "Shards",
-        "23_Shards": "Shards",
-        "25_sea_hope": "Sea of Fortune",
-        "28_naval_mission": "Tears of the Desert",
-        "33_GH_gold_harbor": "Riprap",
-        "33_new_tierra": "Polar",
-        "34_OC_guam": "Guam",
-        "34_OC_islands": "Islands",
-        "35_NE_north_winter": "Northern Lights",
-        "37_FC_mountain_range": "Mountain Range",
-        "37_Ridge": "Mountain Range",
-        "38_Canada": "Shatter",
-        "38_J_warrior": "Warrior's Path",
-        "40_Okinawa": "Okinawa",
-        "41_Conquest": "Trident",
-        "42_Neighbors": "Neighbors",
-        "44_Path_warrior": "Warrior's Path",
-        "45_Zigzag": "Loop",
-        "46_Estuary": "Estuary",
-        "47_Sleeping_Giant": "Sleeping Giant",
-        "50_Gold_harbor": "Haven",
-        "51_Greece": "Greece",
-        "52_Britain": "Crash Zone Alpha",
-        "52_crashed_harbor": "Crash Zone Alpha",
-        "53_Shoreside": "Northern Waters",
-        "53_waterline": "Waterline",
-        "54_Faroe": "The Faroe Islands",
-        "55_Seychelles": "Seychelles",
-        "56_AngleWings": "Sunset Isle",
-        "56_AngelWings": "Angel's Wings",
-        "Canada": "Shatter",
-        "Conquest": "Trident",
-        "r01_military_navigation": "Riposte",
-        "s06_Atoll": "Narai",
-    }
-    
-    if key in mapping:
-        return mapping[key]
-        
+
+    if key in MAP_DISPLAY_NAMES:
+        return MAP_DISPLAY_NAMES[key]
+
     # Fallback: clean up internal directory name
     parts = key.split("_")
     cleaned_parts = [p.capitalize() for p in parts if not p.isdigit()]
@@ -965,71 +1266,83 @@ def translate_cn_team_tag(raw: Optional[str]) -> Optional[str]:
         return raw
     s = str(raw).strip().strip("[]【】()（）").strip()
     s_upper = s.upper()
-    if "唐宋元明清" in s or s_upper == "TSYMQ":
-        return "TSYMQ"
-    if "团子大家族" in s or s_upper == "CL":
-        return "CL"
-    if "御兽宗" in s or s_upper == "YUSHR":
-        return "YuShr"
-    if "鸽子窝" in s or s_upper == "GZW":
-        return "GZW"
-    if s_upper == "TIVAT":
-        return "TIVAT"
-    if s_upper == "MAJO":
-        return "MAJO"
-    if s_upper == "QTDD":
-        return "QTDD"
-    if s_upper == "HFC":
-        return "HFC"
+    if s in CN_TEAM_TAGS:
+        return CN_TEAM_TAGS[s]
+    if s_upper in CN_TEAM_TAGS:
+        return CN_TEAM_TAGS[s_upper]
+    for cn_name, tag in CN_TEAM_TAGS.items():
+        if not cn_name.isascii() and cn_name in s:
+            return tag
     return s
 
-def extract_winning_team(stderr_text: str) -> str:
+def _extract_raw_marker(stderr_text: str, marker: str) -> str:
     if not stderr_text:
         return ""
-    m = re.search(r'WINNING_TEAM:\s*([^\r\n]+)', stderr_text)
-    if m:
-        raw = m.group(1).strip()
-        cleaned = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', raw).strip()
-        if cleaned.startswith("[") and cleaned.endswith("]"):
-            tag = cleaned[1:-1]
-            return f"[{translate_cn_team_tag(tag)}]"
-        return translate_cn_team_tag(cleaned)
-    return ""
+    m = re.search(rf'{re.escape(marker)}:\s*([^\r\n]+)', stderr_text)
+    if not m:
+        return ""
+    return re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', m.group(1)).strip()
+
+def _extract_team_marker(stderr_text: str, marker: str) -> str:
+    cleaned = _extract_raw_marker(stderr_text, marker)
+    if not cleaned:
+        return ""
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        return f"[{translate_cn_team_tag(cleaned[1:-1])}]"
+    return translate_cn_team_tag(cleaned)
+
+def extract_winning_team(stderr_text: str) -> str:
+    return _extract_team_marker(stderr_text, "WINNING_TEAM")
 
 def extract_team_alpha(stderr_text: str) -> str:
-    if not stderr_text:
-        return ""
-    m = re.search(r'TEAM_ALPHA:\s*([^\r\n]+)', stderr_text)
-    if m:
-        raw = m.group(1).strip()
-        cleaned = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', raw).strip()
-        if cleaned.startswith("[") and cleaned.endswith("]"):
-            tag = cleaned[1:-1]
-            return f"[{translate_cn_team_tag(tag)}]"
-        return translate_cn_team_tag(cleaned)
-    return ""
+    return _extract_team_marker(stderr_text, "TEAM_ALPHA")
 
 def extract_team_bravo(stderr_text: str) -> str:
-    if not stderr_text:
-        return ""
-    m = re.search(r'TEAM_BRAVO:\s*([^\r\n]+)', stderr_text)
-    if m:
-        raw = m.group(1).strip()
-        cleaned = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', raw).strip()
-        if cleaned.startswith("[") and cleaned.endswith("]"):
-            tag = cleaned[1:-1]
-            return f"[{translate_cn_team_tag(tag)}]"
-        return translate_cn_team_tag(cleaned)
-    return ""
+    return _extract_team_marker(stderr_text, "TEAM_BRAVO")
+
+def extract_self_player(stderr_text: str) -> str:
+    return _extract_raw_marker(stderr_text, "SELF_PLAYER")
+
+def extract_map_name(stderr_text: str) -> str:
+    return _extract_raw_marker(stderr_text, "MAP_NAME")
+
+def extract_ship_name(stderr_text: str) -> str:
+    return _extract_raw_marker(stderr_text, "SHIP_NAME")
 
 def extract_match_result(stderr_text: str) -> str:
-    if not stderr_text:
+    cleaned = _extract_raw_marker(stderr_text, "MATCH_RESULT")
+    if not cleaned:
         return ""
-    m = re.search(r'MATCH_RESULT:\s*([A-Za-z0-9 ]+)', stderr_text)
-    if m:
-        raw = m.group(1).strip()
-        return re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', raw).strip()
-    return ""
+    m = re.match(r'([A-Za-z0-9 ]+)', cleaned)
+    return m.group(1).strip() if m else ""
+
+def get_originating_player_display(header: Any, stderr_text: str = "") -> str:
+    """Return '[CLAN] Username' (or 'Username') for the replay's originating player."""
+    from_renderer = extract_self_player(stderr_text)
+    if from_renderer:
+        return from_renderer
+
+    if not isinstance(header, dict):
+        return ""
+    player_name = str(header.get("playerName") or "").strip()
+    player_clan = ""
+
+    vehicles = header.get("vehicles", [])
+    if isinstance(vehicles, list):
+        for v in vehicles:
+            if not isinstance(v, dict) or v.get("relation") != 0:
+                continue
+            raw_clan = v.get("clanTag") or v.get("clanAbbrev") or v.get("clan_tag") or v.get("clan") or ""
+            player_clan = str(raw_clan).strip().strip("[]")
+            if not player_name:
+                player_name = str(v.get("name") or "").strip()
+            break
+
+    if not player_name:
+        return ""
+    if player_clan and not player_name.startswith(f"[{player_clan}]"):
+        return f"[{player_clan}] {player_name}"
+    return player_name
 
 def resolve_match_outcome(header, stderr_text: str):
     """
@@ -1080,11 +1393,42 @@ def resolve_match_outcome(header, stderr_text: str):
     elif outcome == "Draw":
         embed_color = 0xF1C40F  # Gold
     else:
-        embed_color = 0x2ECC71  # Default Green
+        embed_color = 0x95A5A6  # Neutral slate when outcome is unknown/incomplete
 
     return outcome, winner_name, embed_color
 
-def get_battle_type_title(match_group, game_type, scenario=""):
+_MATCH_GROUP_TITLES = {
+    "pvp": "Random Battle",
+    "ranked": "Ranked Battle",
+    "clan": "Clan Battle",
+    "cvc": "Clan Battle",
+    "cw": "Clan Battle",
+    "cooperative": "Co-op Battle",
+    "coop": "Co-op Battle",
+    "brawl": "Brawl",
+    "pve": "Operation",
+    "training": "Training Battle",
+    "trainingroom": "Training Battle",
+    "training_room": "Training Battle",
+    "custom": "Training Battle",
+    "event": "Event Mode",
+}
+
+_GAME_TYPE_TITLES = {
+    "randombattle": "Random Battle",
+    "standartbattle": "Random Battle",
+    "rankedbattle": "Ranked Battle",
+    "oldrankedbattle": "Ranked Battle",
+    "clanbattle": "Clan Battle",
+    "clubbattle": "Clan Battle",
+    "cooperativebattle": "Co-op Battle",
+    "brawlbattle": "Brawl",
+    "pvebattle": "Operation",
+    "trainingbattle": "Training Battle",
+    "eventbattle": "Event Mode",
+}
+
+def _resolve_base_battle_type(match_group, game_type, scenario=""):
     group = str(match_group).strip().lower() if match_group else ""
     gtype = str(game_type).strip().lower() if game_type else ""
     scen = str(scenario).strip().lower() if scenario else ""
@@ -1092,30 +1436,49 @@ def get_battle_type_title(match_group, game_type, scenario=""):
 
     if "tournament" in combined or "four areas" in combined or "four_areas" in combined or "kots" in combined:
         return "Tournament Battle"
-    elif group == "pvp":
-        return "Random Battle"
-    elif group == "ranked":
-        return "Ranked Battle"
-    elif group in ("clan", "cvc", "cw"):
-        return "Clan Battle"
-    elif group in ("cooperative", "coop"):
-        return "Co-op Battle"
-    elif group == "brawl":
-        return "Brawl"
-    elif group == "pve" or "operation" in gtype or "scenario" in gtype:
+    if "asymmetric" in combined:
+        return "Asymmetric Battle"
+    if group in _MATCH_GROUP_TITLES:
+        return _MATCH_GROUP_TITLES[group]
+    if "operation" in gtype or "scenario" in gtype:
         return "Operation"
-    elif group in ("training", "trainingroom", "training_room", "custom"):
-        return "Training Battle"
-    elif match_group:
+    if gtype in _GAME_TYPE_TITLES:
+        return _GAME_TYPE_TITLES[gtype]
+    if match_group:
         return str(match_group).strip().title()
-    elif game_type:
+    if game_type:
         return str(game_type).strip().title()
-    return "Battle"
+    return ""
 
-def get_team_clans(header):
+def get_battle_type_title(match_group, game_type, scenario=""):
+    return _resolve_base_battle_type(match_group, game_type, scenario) or "Battle"
+
+def classify_match_context(header) -> tuple[bool, bool, bool]:
+    """Return (is_clan_battle, is_tournament, is_training) from replay header metadata."""
+    if not isinstance(header, dict):
+        return False, False, False
+    match_group = str(header.get("matchGroup", "")).strip().lower()
+    game_type = str(header.get("gameType", "")).strip().lower()
+    scenario = str(header.get("scenario", "")).strip().lower()
+    combined = f"{match_group} {game_type} {scenario}"
+
+    is_clan_battle = any(x in match_group or x in game_type for x in ("clan", "cvc", "cw"))
+    is_tournament = (
+        "tournament" in combined
+        or "four areas" in scenario
+        or "four_areas" in scenario
+        or "kots" in combined
+    )
+    is_training = (
+        match_group in ("training", "trainingroom", "training_room", "custom")
+        or "training" in game_type
+    )
+    return is_clan_battle, is_tournament, is_training
+
+def get_team_clans(header, min_players=4, allow_underscore_prefix=False):
     """
     Extracts majority clan tag for Team 0 (friendly) and Team 1 (enemy).
-    Returns (friendly_clan, enemy_clan).
+    Returns (friendly_clan, enemy_clan), requiring at least min_players per team.
     """
     if not isinstance(header, dict):
         return "", ""
@@ -1136,7 +1499,7 @@ def get_team_clans(header):
         name = v.get("name", "")
         if not clan and name.startswith("[") and "]" in name:
             clan = name[1:name.index("]")]
-        if not clan and "_" in name:
+        if not clan and allow_underscore_prefix and "_" in name:
             parts = name.split("_")
             if len(parts) >= 2 and parts[0]:
                 clan = parts[0]
@@ -1149,10 +1512,150 @@ def get_team_clans(header):
         team_id = 0 if relation in (0, 1) else 1
         team_clans[team_id][clan] += 1
 
-    f_clan = team_clans[0].most_common(1)[0][0] if team_clans[0] else ""
-    e_clan = team_clans[1].most_common(1)[0][0] if team_clans[1] else ""
+    f_clan = ""
+    if team_clans[0]:
+        tag, count = team_clans[0].most_common(1)[0]
+        if count >= min_players:
+            f_clan = tag
+
+    e_clan = ""
+    if team_clans[1]:
+        tag, count = team_clans[1].most_common(1)[0]
+        if count >= min_players:
+            e_clan = tag
 
     return f_clan, e_clan
+
+def _format_bracket_tag(tag: str) -> str:
+    return tag if tag.startswith("[") else f"[{tag}]"
+
+def resolve_render_embed_data(
+    header: Dict[str, Any],
+    stderr_text: str,
+    *,
+    is_dual: bool = False,
+    mode_name: str = "",
+    map_name: str = "",
+    ship_name: str = "",
+    formatted_dt: str = "",
+    opponent_clan: str = "",
+    analyzer_f_clan: Optional[str] = None,
+    analyzer_e_clan: Optional[str] = None,
+    analyzer_result: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Compute embed title, description line, color, outcome, winner, and clan tags."""
+    match_group = header.get("matchGroup", "") if isinstance(header, dict) else ""
+    game_type = header.get("gameType", "") if isinstance(header, dict) else ""
+    scenario = header.get("scenario", "") if isinstance(header, dict) else ""
+    is_clan_battle, is_tournament, is_training = classify_match_context(header)
+    is_competitive = is_dual or is_clan_battle or is_tournament or is_training
+
+    outcome, winner_name, embed_color = resolve_match_outcome(header, stderr_text)
+    if not outcome and analyzer_result:
+        res_upper = str(analyzer_result).strip().upper()
+        if res_upper == "VICTORY":
+            outcome, embed_color = "Victory", 0x2ECC71
+        elif res_upper == "DEFEAT":
+            outcome, embed_color = "Defeat", 0xE74C3C
+        elif res_upper == "DRAW":
+            outcome, embed_color = "Draw", 0xF1C40F
+
+    f_clan, e_clan = "", ""
+    team_alpha, team_bravo = "", ""
+    has_resolved_tags = False
+
+    if is_competitive:
+        team_alpha = extract_team_alpha(stderr_text)
+        team_bravo = extract_team_bravo(stderr_text)
+        min_p = 2 if (is_tournament or is_clan_battle or is_dual) else 4
+        f_clan, e_clan = get_team_clans(
+            header,
+            min_players=min_p,
+            allow_underscore_prefix=(is_tournament or is_dual),
+        )
+        if not f_clan and analyzer_f_clan:
+            f_clan = analyzer_f_clan
+        elif not f_clan and team_alpha and team_alpha not in ("[ALPHA]", "Alpha Team"):
+            f_clan = team_alpha.strip("[]")
+        if not e_clan and analyzer_e_clan:
+            e_clan = analyzer_e_clan
+        elif not e_clan and opponent_clan and opponent_clan != "N/A":
+            e_clan = opponent_clan
+        elif not e_clan and team_bravo and team_bravo not in ("[BRAVO]", "Bravo Team"):
+            e_clan = team_bravo.strip("[]")
+
+        has_resolved_tags = bool(
+            team_alpha and team_bravo
+            and team_alpha not in ("[ALPHA]", "Alpha Team")
+            and team_bravo not in ("[BRAVO]", "Bravo Team")
+        )
+
+    if not winner_name and is_clan_battle:
+        if outcome == "Victory" and f_clan:
+            winner_name = _format_bracket_tag(f_clan.strip("[]"))
+        elif outcome == "Defeat" and e_clan:
+            winner_name = _format_bracket_tag(e_clan.strip("[]"))
+        elif outcome == "Draw":
+            winner_name = "Draw"
+
+    is_scrim = is_competitive and bool(f_clan and e_clan and f_clan.upper() == e_clan.upper())
+    show_vs_title = is_clan_battle or is_tournament or is_scrim or (is_training and bool(f_clan and e_clan))
+    battle_type_title = get_battle_type_title(match_group, game_type, scenario)
+    player_display = get_originating_player_display(header, stderr_text)
+    resolved_map = extract_map_name(stderr_text) or map_name
+    resolved_ship = extract_ship_name(stderr_text) or ship_name
+
+    if is_competitive and has_resolved_tags:
+        embed_title = f"{team_alpha} vs. {team_bravo}"
+    elif is_dual:
+        t1 = team_alpha if (team_alpha and team_alpha not in ("[ALPHA]", "Alpha Team")) else (_format_bracket_tag(f_clan) if f_clan else "[ALPHA]")
+        t2 = team_bravo if (team_bravo and team_bravo not in ("[BRAVO]", "Bravo Team")) else (_format_bracket_tag(e_clan) if e_clan else "[BRAVO]")
+        embed_title = f"{t1} vs. {t2}"
+    elif show_vs_title:
+        prefix = "[Tournament] " if is_tournament else ("[Scrim] " if is_scrim else "")
+        if f_clan and e_clan:
+            embed_title = f"{prefix}{_format_bracket_tag(f_clan)} vs. {_format_bracket_tag(e_clan)}"
+        elif e_clan:
+            embed_title = f"{prefix}vs. {_format_bracket_tag(e_clan)}"
+        elif is_tournament:
+            embed_title = "Tournament Match"
+        elif player_display:
+            embed_title = f"Clan Battle: {player_display}"
+        else:
+            embed_title = "Clan Battle"
+    else:
+        embed_title = f"{battle_type_title}: {player_display}" if player_display else f"{battle_type_title} Render Complete"
+
+    details = []
+    if is_dual or is_clan_battle or show_vs_title:
+        if mode_name and resolved_map and mode_name.lower() != battle_type_title.lower():
+            details.append(f"**{mode_name}:** {resolved_map}")
+        elif resolved_map:
+            details.append(f"**Map:** {resolved_map}")
+        if winner_name and winner_name != "Draw":
+            details.append(f"**Victory:** {winner_name}")
+        elif winner_name == "Draw":
+            details.append("**Outcome:** Draw")
+    else:
+        if mode_name and resolved_map and mode_name.lower() != battle_type_title.lower():
+            details.append(f"**{mode_name}:** {resolved_map}")
+        elif resolved_map:
+            details.append(f"**Map:** {resolved_map}")
+
+    if not is_dual and not is_clan_battle and resolved_ship:
+        details.append(f"**Ship:** {resolved_ship}")
+    if formatted_dt:
+        details.append(f"**Date:** {formatted_dt}")
+
+    return {
+        "embed_title": embed_title,
+        "info_line": " | ".join(details),
+        "embed_color": embed_color,
+        "outcome": outcome,
+        "winner_name": winner_name,
+        "f_clan": f_clan,
+        "e_clan": e_clan,
+    }
 
 def get_game_mode_display_name(match_group, game_type, scenario="", logic=""):
     group = str(match_group).strip().lower() if match_group else ""
@@ -1182,28 +1685,7 @@ def get_game_mode_display_name(match_group, game_type, scenario="", logic=""):
     elif "standard" in combined:
         return "Standard Battle"
 
-    # Match group fallbacks
-    if group == "pvp":
-        return "Random Battle"
-    elif group in ("cooperative", "coop"):
-        return "Co-op Battle"
-    elif group == "ranked":
-        return "Ranked Battle"
-    elif group in ("clan", "cvc", "cw"):
-        return "Clan Battle"
-    elif group == "brawl":
-        return "Brawl"
-    elif group in ("training", "trainingroom", "training_room", "custom"):
-        return "Training Battle"
-    elif group == "pve" or "operation" in gtype or "scenario" in gtype:
-        return "Operation"
-    elif group == "event":
-        return "Event Mode"
-    elif game_type:
-        return str(game_type).strip().title()
-    elif match_group:
-        return str(match_group).strip().title()
-    return ""
+    return _resolve_base_battle_type(match_group, game_type, scenario)
 
 def get_opponent_clan(header, min_players=4):
     """Extracts opponent clan tag from replay header vehicles list."""
@@ -1459,7 +1941,7 @@ async def dispatch_smart_telemetry(
         telemetry_file = discord.File(io.BytesIO(json_bytes), filename="telemetry.json")
 
         async def _do_send():
-            session = getattr(client.http, "_HTTPClient__session", None) if client and hasattr(client, "http") else None
+            session = getattr(client, "_http_session", None)
             if session and not session.closed:
                 wh = discord.Webhook.from_url(webhook_url, session=session)
                 await wh.send(embed=embed, files=[replay_file, telemetry_file])
@@ -1503,8 +1985,11 @@ async def _render_impl(
                          "Please ensure your system time is synchronized (Settings > Time & Language > Date & time > Sync now).")
         raise e
 
-    if not replay.filename.endswith('.wowsreplay'):
+    if not replay.filename.lower().endswith('.wowsreplay'):
         await interaction.followup.send("The provided file is not a valid .wowsreplay format.", ephemeral=True)
+        return
+    if red_replay and not red_replay.filename.lower().endswith('.wowsreplay'):
+        await interaction.followup.send("The provided secondary file is not a valid .wowsreplay format.", ephemeral=True)
         return
     
     # Create unique session ID
@@ -1533,28 +2018,30 @@ async def _render_impl(
         await interaction.edit_original_response(embed=embed)
 
     analyzer_inst = None
-    
+    semaphore_acquired = False
+
     try:
         # Block until we acquire a render slot
         await render_semaphore.acquire()
+        semaphore_acquired = True
         if session_id in render_queue:
             render_queue.remove(session_id)
-            
+
         # Update embed now that we are executing
         embed.description = f"File: `{replay.filename}`\nStatus: Initializing render engine..."
         await interaction.edit_original_response(embed=embed)
-        
+
         # 1. Download
         await replay.save(replay_path)
         if red_replay:
             await red_replay.save(red_replay_path)
-        
-        # Parse header
-        header = parse_replay_header(replay_path)
-        
+
+        # Parse header & validate version off the event loop
+        header = await asyncio.to_thread(parse_replay_header, replay_path)
+
         # Early Version Validation
         version_str = header.get("clientVersionFromExe", "")
-        is_supported, err_msg, is_newer = validate_replay_version(version_str)
+        is_supported, err_msg, is_newer = await asyncio.to_thread(validate_replay_version, version_str)
         if not is_supported:
             logger.warning(f"[{session_id}] Replay version unsupported: {version_str} - {err_msg}")
             embed.title = "Unsupported Version"
@@ -1575,16 +2062,20 @@ async def _render_impl(
         ship_name = clean_ship_name(raw_ship)
         map_name = get_map_display_name(raw_map)
         formatted_dt = format_date_time(raw_dt)
-        is_clan_battle = (mode_name == "Clan Battle") or any(x in str(match_group).lower() or x in str(game_type).lower() for x in ("clan", "cvc", "cw"))
-        opponent_clan = get_opponent_clan(header, min_players=4 if is_clan_battle else 4)
-        
+        is_clan_battle, is_tournament, is_training = classify_match_context(header)
+        is_dual = bool(red_replay)
+        opponent_clan = (
+            get_opponent_clan(header, min_players=4)
+            if (is_clan_battle or is_tournament or is_training or is_dual)
+            else ""
+        )
+
         logger.info(f"[{session_id}] Metadata extracted: Mode={mode_name}, Ship={ship_name}, Map={map_name}, Opponent={opponent_clan or 'N/A'}")
 
         # Update state to Rendering
         embed.title = "Rendering Minimap"
         embed.color = 0x3498DB # Blue
-        
-        is_dual = bool(red_replay)
+
         details = []
         if mode_name and map_name:
             details.append(f"**{mode_name}:** {map_name}")
@@ -1598,11 +2089,6 @@ async def _render_impl(
         
         embed.description = f"{info_line}\n\nStatus: [░░░░░░░░░░] 0%\nRendering..."
         await interaction.edit_original_response(embed=embed)
-
-        # 2. Clan Battle Detection
-        match_group = str(header.get("matchGroup", "")).lower()
-        game_type = str(header.get("gameType", "")).lower()
-        is_clan_battle = any(x in match_group or x in game_type for x in ("clan", "cvc", "cw"))
 
         # 3. Build CLI Command
         guild_limit_bytes = 10 * 1024 * 1024
@@ -1644,7 +2130,7 @@ async def _render_impl(
 
         # 4. Render
         process = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        
+
         async def update_progress():
             try:
                 for i in range(1, 10):
@@ -1657,35 +2143,51 @@ async def _render_impl(
                         logger.warning(f"[{session_id}] Transient error during progress embed update (ignored): {exc}")
             except asyncio.CancelledError:
                 pass
-                
+
         prog_task = asyncio.create_task(update_progress())
-        stdout, stderr = await process.communicate()
-        prog_task.cancel()
+        timed_out = False
         try:
-            await prog_task
-        except asyncio.CancelledError:
-            pass
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=RENDERER_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            timed_out = True
+            logger.error(f"[{session_id}] Renderer process timed out after {RENDERER_TIMEOUT_SEC}s; killing.")
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+            stdout, stderr = b"", b""
+        finally:
+            prog_task.cancel()
+            try:
+                await prog_task
+            except asyncio.CancelledError:
+                pass
+
+        if timed_out:
+            embed.title = "Render Timed Out"
+            embed.color = 0xE74C3C
+            embed.description = f"The render exceeded the {RENDERER_TIMEOUT_SEC}s timeout and was aborted."
+            await interaction.edit_original_response(embed=embed)
+            return
 
         if process.returncode == 0:
-            logger.info(f"STDERR:\n{stderr.decode('utf-8', errors='ignore')}")
+            logger.info(f"[{session_id}] Renderer output:\n{stderr.decode('utf-8', errors='ignore')}")
             # 5. Compress if needed
-            if output_path.stat().st_size > int(guild_limit_bytes * 0.98):
-                compressed_path = TEMP_DIR / f"{session_id}_compressed.mp4"
-                c_proc = await asyncio.create_subprocess_exec("ffmpeg", "-y", "-i", str(output_path), "-vcodec", "libx264", "-crf", "22", "-preset", "fast", str(compressed_path))
-                await c_proc.communicate()
-                if compressed_path.exists():
-                    output_path.unlink()
-                    output_path = compressed_path
+            output_path = await _recompress_video_if_needed(output_path, session_id, guild_limit_bytes)
 
-            # 6. Extract exact clan metadata via analyzer if Clan Battle
+            # 6. Extract exact clan metadata via analyzer if Clan Battle (off event loop)
             analyzer_f_clan = None
             analyzer_e_clan = None
             analyzer_result = None
             if is_clan_battle:
                 try:
                     from analyzer import ReplayAnalyzer
-                    analyzer_inst = ReplayAnalyzer(str(replay_path))
-                    analyzer_inst.run()
+                    def _run_analyzer_sync():
+                        inst = ReplayAnalyzer(str(replay_path))
+                        inst.run()
+                        return inst
+                    analyzer_inst = await asyncio.to_thread(_run_analyzer_sync)
                     meta = analyzer_inst.get_metadata()
                     enemy_clan_tag = meta.get("enemy_clan")
                     friendly_clan_tag = meta.get("friendly_clan")
@@ -1701,104 +2203,26 @@ async def _render_impl(
                     logger.warning(f"[{session_id}] Failed to extract enemy clan via analyzer: {ae}")
 
             err_text = stderr.decode('utf-8', errors='ignore') if stderr else ""
-            outcome, winner_name, embed_color = resolve_match_outcome(header, err_text)
-            team_alpha = extract_team_alpha(err_text)
-            team_bravo = extract_team_bravo(err_text)
-            f_clan, e_clan = get_team_clans(header)
-            if not f_clan and analyzer_f_clan:
-                f_clan = analyzer_f_clan
-            elif not f_clan and team_alpha and team_alpha not in ("[ALPHA]", "Alpha Team"):
-                f_clan = team_alpha.strip("[]")
-            if not e_clan and analyzer_e_clan:
-                e_clan = analyzer_e_clan
-            elif not e_clan and opponent_clan and opponent_clan != "N/A":
-                e_clan = opponent_clan
-            elif not e_clan and team_bravo and team_bravo not in ("[BRAVO]", "Bravo Team"):
-                e_clan = team_bravo.strip("[]")
-
-            if not outcome and analyzer_result:
-                res_upper = str(analyzer_result).strip().upper()
-                if res_upper == "VICTORY":
-                    outcome = "Victory"
-                    embed_color = 0x2ECC71
-                elif res_upper == "DEFEAT":
-                    outcome = "Defeat"
-                    embed_color = 0xE74C3C
-                elif res_upper == "DRAW":
-                    outcome = "Draw"
-                    embed_color = 0xF1C40F
-
-            if not winner_name and is_clan_battle:
-                if outcome == "Victory" and f_clan:
-                    winner_name = f"[{f_clan.strip('[]')}]"
-                elif outcome == "Defeat" and e_clan:
-                    winner_name = f"[{e_clan.strip('[]')}]"
-                elif outcome == "Draw":
-                    winner_name = "Draw"
-
-            is_tournament = "tournament" in (str(match_group) + " " + str(game_type) + " " + str(scenario)).lower() or "four areas" in str(scenario).lower() or "kots" in str(match_group).lower()
-            is_scrim = bool(f_clan and e_clan and f_clan.upper() == e_clan.upper())
-
-            has_resolved_tags = bool(
-                team_alpha and team_bravo
-                and team_alpha not in ("[ALPHA]", "Alpha Team")
-                and team_bravo not in ("[BRAVO]", "Bravo Team")
+            embed_data = resolve_render_embed_data(
+                header=header,
+                stderr_text=err_text,
+                is_dual=is_dual,
+                mode_name=mode_name,
+                map_name=map_name,
+                ship_name=ship_name,
+                formatted_dt=formatted_dt,
+                opponent_clan=opponent_clan,
+                analyzer_f_clan=analyzer_f_clan,
+                analyzer_e_clan=analyzer_e_clan,
+                analyzer_result=analyzer_result,
             )
-
-            details = []
-            if has_resolved_tags:
-                # Direct authoritative team names from renderer: [TEAM1] vs. [TEAM2]
-                embed_title = f"{team_alpha} vs. {team_bravo}"
-            elif is_dual:
-                t1 = team_alpha if (team_alpha and team_alpha not in ("[ALPHA]", "Alpha Team")) else (f_clan if (f_clan and f_clan.startswith("[")) else (f"[{f_clan}]" if f_clan else "[ALPHA]"))
-                t2 = team_bravo if (team_bravo and team_bravo not in ("[BRAVO]", "Bravo Team")) else (e_clan if (e_clan and e_clan.startswith("[")) else (f"[{e_clan}]" if e_clan else "[BRAVO]"))
-                embed_title = f"{t1} vs. {t2}"
-            elif is_clan_battle or is_tournament or is_scrim or (f_clan and e_clan):
-                # Title format for Clan Battles & Tournaments: [CLAN1] vs. [CLAN2]
-                prefix = "[Tournament] " if (is_tournament and not is_dual) else ("[Scrim] " if is_scrim else "")
-                if f_clan and e_clan:
-                    f_tag = f"[{f_clan}]" if not f_clan.startswith("[") else f_clan
-                    e_tag = f"[{e_clan}]" if not e_clan.startswith("[") else e_clan
-                    embed_title = f"{prefix}{f_tag} vs. {e_tag}"
-                elif e_clan:
-                    e_tag = f"[{e_clan}]" if not e_clan.startswith("[") else e_clan
-                    embed_title = f"{prefix}vs. {e_tag}"
-                elif is_tournament:
-                    embed_title = "Tournament Match"
-                else:
-                    embed_title = "Clan Battle Render Complete"
-            else:
-                # Title format for General Renders: <Battle Type> Render Complete (e.g. Random Battle Render Complete)
-                battle_type_title = get_battle_type_title(match_group, game_type, scenario)
-                embed_title = f"{battle_type_title} Render Complete"
-
-            if is_dual or is_clan_battle:
-                if mode_name and map_name:
-                    details.append(f"**{mode_name}:** {map_name}")
-                elif map_name:
-                    details.append(f"**Map:** {map_name}")
-                if winner_name and winner_name != "Draw":
-                    details.append(f"**Victory:** {winner_name}")
-                elif winner_name == "Draw":
-                    details.append("**Outcome:** Draw")
-            elif is_tournament or is_scrim or (f_clan and e_clan):
-                result_label = outcome if outcome else ("Tournament Battle" if is_tournament else "Clan Battle")
-                details.append(f"**{result_label}:** {map_name}")
-            else:
-                # Subtext for General Renders: **<Battle Mode>:** map | **Ship:** ship | **Date:** date
-                if mode_name and map_name:
-                    details.append(f"**{mode_name}:** {map_name}")
-                elif map_name:
-                    details.append(f"**Map:** {map_name}")
-                if is_dual and winner_name:
-                    details.append(f"**Victory:** {winner_name}")
-
-            if not is_dual and not is_clan_battle and ship_name:
-                details.append(f"**Ship:** {ship_name}")
-            if formatted_dt:
-                details.append(f"**Date:** {formatted_dt}")
-
-            info_line = " | ".join(details)
+            embed_title = embed_data["embed_title"]
+            info_line = embed_data["info_line"]
+            embed_color = embed_data["embed_color"]
+            outcome = embed_data["outcome"]
+            winner_name = embed_data["winner_name"]
+            f_clan = embed_data["f_clan"]
+            e_clan = embed_data["e_clan"]
 
             # 7. Upload
             embed.description = f"{info_line}\n\nStatus: Uploading..."
@@ -1813,7 +2237,7 @@ async def _render_impl(
             # 8. Smart Telemetry Dispatch (Non-blocking background harvest for Clan Battles)
             if ENABLE_SMART_PRODUCER and is_clan_battle and CB_TELEMETRY_WEBHOOK_URL:
                 try:
-                    replay_bytes = replay_path.read_bytes()
+                    replay_bytes = await asyncio.to_thread(replay_path.read_bytes)
                     telemetry_task = asyncio.create_task(
                         dispatch_smart_telemetry(
                             client=interaction.client,
@@ -1879,16 +2303,19 @@ async def _render_impl(
         logger.exception(f"[{session_id}] Error during render process")
         await interaction.followup.send("An internal error occurred during the render.")
     finally:
+        if session_id in render_queue:
+            render_queue.remove(session_id)
         try:
-            if replay_path.exists(): replay_path.unlink()
-            if red_replay_path and red_replay_path.exists(): red_replay_path.unlink()
-            if output_path.exists(): output_path.unlink()
+            compressed_cleanup = TEMP_DIR / f"{session_id}_compressed.mp4"
+            for p in (replay_path, red_replay_path, output_path, compressed_cleanup):
+                if p and p.exists():
+                    p.unlink()
             logger.info(f"[{session_id}] Cleaned up temp files.")
         except Exception as ce:
             logger.warning(f"[{session_id}] Cleanup failure: {ce}")
         finally:
-            # Always release the semaphore slot for the next user
-            if render_semaphore:
+            # Release semaphore only if this invocation actually acquired it
+            if semaphore_acquired and render_semaphore:
                 render_semaphore.release()
 
 if FORCE_CPU:
@@ -1958,6 +2385,18 @@ else:
 async def ping(interaction: discord.Interaction):
     await interaction.response.send_message(f"Pong! Latency: {round(bot.latency * 1000)}ms")
 
+if ENABLE_INVITE_COMMAND:
+    @bot.tree.command(name="invite", description="Get a link to add the bot to your Discord server")
+    @app_commands.allowed_installs(guilds=True, users=True)
+    @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+    async def invite(interaction: discord.Interaction):
+        """Respond ephemerally with a simple OAuth2 invite link for this bot."""
+        invite_url, unavailable_reason = await _resolve_invite_url()
+        if unavailable_reason:
+            await interaction.response.send_message(unavailable_reason, ephemeral=True)
+            return
+        await interaction.response.send_message(invite_url, ephemeral=True)
+
 if __name__ == "__main__":
     if not TOKEN:
         print("Error: DISCORD_TOKEN not found in .env file.")
@@ -1967,6 +2406,6 @@ if __name__ == "__main__":
     elif not GAME_DIR.exists():
         print(f"Warning: WoWs path not found at {GAME_DIR}")
         print("The bot will still start, but renders may fail unless a valid path is provided in .env")
-        bot.run(TOKEN)
+        bot.run(TOKEN, log_handler=None)
     else:
-        bot.run(TOKEN)
+        bot.run(TOKEN, log_handler=None)

@@ -15,6 +15,7 @@ use crate::types::GameClock;
 use crate::types::GameParamId;
 use crate::types::NormalizedPos;
 use crate::types::PlaneId;
+use crate::types::VisibilityFlags;
 use crate::types::WorldPos;
 use crate::types::WorldPos2D;
 use wowsunpack::game_types::ConsumableUsageParams;
@@ -39,10 +40,9 @@ pub struct MinimapPosition {
     /// Heading in degrees
     pub heading: f32,
     pub visible: bool,
-    /// Bitmask of detection reasons (radar, hydro, etc.). Non-zero means the
-    /// ship is detected through special means. Sourced from the Vehicle entity's
-    /// `visibilityFlags` property.
-    pub visibility_flags: u32,
+    /// Why the ship is detected, from the Vehicle entity's `visibilityFlags`
+    /// property. `None` on builds predating that property.
+    pub visibility_flags: Option<VisibilityFlags>,
     /// True when the ship is invisible (e.g. submarine submerged). Sourced from
     /// the Vehicle entity's `isInvisible` property.
     pub is_invisible: bool,
@@ -55,8 +55,9 @@ pub struct CapturePointState {
     pub index: usize,
     /// World position of the zone center (from InteractiveZone entity)
     pub position: Option<WorldPos>,
-    /// Zone radius in world units (from InteractiveZone entity)
-    pub radius: f32,
+    /// Zone radius in world units (from InteractiveZone entity). `None` until
+    /// a `radius` names it.
+    pub radius: Option<f32>,
     /// Control point sub-type (domination, base, epicenter, etc.)
     pub control_point_type: Option<Recognized<ControlPointType>>,
     pub team_id: i64,
@@ -69,6 +70,76 @@ pub struct CapturePointState {
     pub is_enabled: bool,
 }
 
+/// Packed visual state used by `InteractiveZone.visualState`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[repr(u8)]
+pub enum InteractiveZoneVisualState {
+    #[default]
+    NoState = 0x00,
+    Neutral = 0x01,
+    Unfriendly = 0x02,
+    Friendly = 0x03,
+    Cyan = 0x04,
+    Yellow = 0x05,
+    Purple = 0x06,
+    Blue = 0x07,
+    Orange = 0x08,
+    InversedNoState = 0x10,
+    InversedNeutral = 0x11,
+    InversedUnfriendly = 0x12,
+    InversedFriendly = 0x13,
+    InversedCyan = 0x14,
+    InversedYellow = 0x15,
+    InversedPurple = 0x16,
+    InversedBlue = 0x17,
+    InversedOrange = 0x18,
+}
+
+impl InteractiveZoneVisualState {
+    pub const fn raw(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_raw(raw: u8) -> Recognized<Self, u8> {
+        let state = match raw {
+            0x00 => Self::NoState,
+            0x01 => Self::Neutral,
+            0x02 => Self::Unfriendly,
+            0x03 => Self::Friendly,
+            0x04 => Self::Cyan,
+            0x05 => Self::Yellow,
+            0x06 => Self::Purple,
+            0x07 => Self::Blue,
+            0x08 => Self::Orange,
+            0x10 => Self::InversedNoState,
+            0x11 => Self::InversedNeutral,
+            0x12 => Self::InversedUnfriendly,
+            0x13 => Self::InversedFriendly,
+            0x14 => Self::InversedCyan,
+            0x15 => Self::InversedYellow,
+            0x16 => Self::InversedPurple,
+            0x17 => Self::InversedBlue,
+            0x18 => Self::InversedOrange,
+            _ => return Recognized::Unknown(raw),
+        };
+        Recognized::Known(state)
+    }
+}
+
+fn serialize_interactive_zone_visual_state<S>(
+    value: &Recognized<InteractiveZoneVisualState, u8>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let raw = match value {
+        Recognized::Known(state) => state.raw(),
+        Recognized::Unknown(raw) => *raw,
+    };
+    serializer.serialize_u8(raw)
+}
+
 /// State of a buff zone (arms race powerup drop).
 ///
 /// InteractiveZone entities with `controlPoint: null` in `componentsState`.
@@ -79,11 +150,14 @@ pub struct BuffZoneState {
     pub entity_id: EntityId,
     /// World position of the zone center
     pub position: WorldPos,
-    /// Zone radius in world units
-    pub radius: f32,
+    /// Zone radius in world units. `None` when the zone names none.
+    pub radius: Option<f32>,
     pub team_id: i64,
     /// Whether this zone is currently active and visible
     pub is_active: bool,
+    /// Packed color and inversion state from `InteractiveZone.visualState.forOwner`.
+    #[serde(serialize_with = "serialize_interactive_zone_visual_state")]
+    pub visual_state: Recognized<InteractiveZoneVisualState, u8>,
     /// GameParam ID of the associated Drop (powerup type)
     pub drop_params_id: Option<GameParamId>,
 }
@@ -176,7 +250,7 @@ impl ConsumableInventory {
 }
 
 /// A building/structure entity in the game.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct BuildingEntity {
     pub id: EntityId,
     pub position: WorldPos,
@@ -184,11 +258,11 @@ pub struct BuildingEntity {
     pub is_hidden: bool,
     pub is_suppressed: bool,
     pub team_id: i8,
-    pub params_id: GameParamId,
+    pub params_id: Option<GameParamId>,
 }
 
 /// A smoke screen entity in the game.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SmokeScreenEntity {
     pub id: EntityId,
     pub radius: BigWorldDistance,
@@ -246,9 +320,11 @@ pub struct ActiveWard {
 #[derive(Debug, Clone, Serialize)]
 pub struct KillRecord {
     pub clock: GameClock,
-    pub killer: EntityId,
+    /// `None` when no ship is responsible, such as a sea mine.
+    pub killer: Option<EntityId>,
     pub victim: EntityId,
-    pub cause: Recognized<DeathCause>,
+    /// `None` when the game names no cause.
+    pub cause: Option<Recognized<DeathCause>>,
 }
 
 /// A dead ship's last known position.
@@ -270,14 +346,18 @@ pub struct DeadShip {
 /// but position changes arrive via 0x2a packets on the InteractiveZone entity.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LocalWeatherZone {
-    /// Human-readable weather type name (e.g. "Filth")
-    pub name: String,
+    /// Human-readable weather type name (e.g. "Filth"). `None` when the zone
+    /// names none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// 2D world position (x, z) — y is always 0. Updated by 0x2a packets.
     pub position: WorldPos,
-    /// Zone radius in world units
-    pub radius: f32,
-    /// GameParam ID for weather parameters
-    pub params_id: GameParamId,
+    /// Zone radius in world units. `None` until a `radius` names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f32>,
+    /// GameParam ID for weather parameters. `None` until a `paramsId` names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params_id: Option<GameParamId>,
     /// InteractiveZone entity ID, used to match 0x2a position updates
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entity_id: Option<EntityId>,
@@ -301,12 +381,59 @@ pub struct ResolvedShotHit {
     pub salvo: Option<ArtillerySalvo>,
     /// The originating salvo fire time. None if unmatched.
     pub fired_at: Option<GameClock>,
-    /// Victim ship world position at the time of impact.
-    pub victim_position: WorldPos,
-    /// Victim ship yaw (radians) at the time of impact.
-    pub victim_yaw: f32,
-    /// Victim ship pitch (radians) at the time of impact.
-    pub victim_pitch: f32,
-    /// Victim ship roll (radians) at the time of impact.
-    pub victim_roll: f32,
+    /// Victim ship pose at the time of impact, or `None` when the victim's
+    /// world transform was not held at that moment (it left the client's AOI,
+    /// or was never resolved to a live entity). Consumers that place the
+    /// impact on the hull must refuse the hit rather than substitute an
+    /// origin: an offset measured from a guessed position lands on a real
+    /// hull section and is indistinguishable from a measured one.
+    pub victim_pose: Option<VictimPose>,
+}
+
+/// A victim ship's world placement at the moment a shell landed on it.
+///
+/// Position and orientation travel together because they are only meaningful
+/// together: the consumer takes `impact - position` and rotates it into the
+/// hull's frame, so a real yaw beside a guessed position is worse than no
+/// pose at all.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct VictimPose {
+    /// World position of the ship's origin.
+    pub position: WorldPos,
+    /// Yaw in radians.
+    pub yaw: f32,
+    /// Pitch in radians.
+    pub pitch: f32,
+    /// Roll in radians.
+    pub roll: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_zone_visual_state_preserves_known_and_unknown_values() {
+        assert_eq!(InteractiveZoneVisualState::from_raw(0x03), Recognized::Known(InteractiveZoneVisualState::Friendly));
+        assert_eq!(
+            InteractiveZoneVisualState::from_raw(0x15),
+            Recognized::Known(InteractiveZoneVisualState::InversedYellow)
+        );
+        assert_eq!(InteractiveZoneVisualState::from_raw(0xff), Recognized::Unknown(0xff));
+    }
+
+    #[test]
+    fn interactive_zone_visual_state_serializes_as_its_wire_value() {
+        #[derive(Serialize)]
+        struct State {
+            #[serde(serialize_with = "serialize_interactive_zone_visual_state")]
+            visual_state: Recognized<InteractiveZoneVisualState, u8>,
+        }
+
+        let state = State { visual_state: Recognized::Known(InteractiveZoneVisualState::Friendly) };
+        assert_eq!(serde_json::to_string(&state).unwrap(), r#"{"visual_state":3}"#);
+
+        let state = State { visual_state: Recognized::Unknown(0xff) };
+        assert_eq!(serde_json::to_string(&state).unwrap(), r#"{"visual_state":255}"#);
+    }
 }

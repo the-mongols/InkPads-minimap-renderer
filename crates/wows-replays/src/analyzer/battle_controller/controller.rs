@@ -13,6 +13,7 @@ use wowsunpack::data::ship_config::parse_ship_config_value;
 use wowsunpack::game_params::types::CAPTAIN_SKILL_REWORK_VERSION;
 use wowsunpack::game_params::types::CrewSkill;
 use wowsunpack::game_params::types::Param;
+use wowsunpack::game_params::types::Seconds;
 use wowsunpack::game_params::types::Species;
 use wowsunpack::rpc::typedefs::ArgValue;
 
@@ -26,11 +27,13 @@ use crate::analyzer::decoder::PlayerStateData;
 use crate::analyzer::decoder::Recognized;
 use crate::analyzer::decoder::WeaponType;
 use crate::game_constants::GameConstants;
-use crate::types::AccountId;
+use crate::types::BurningFlags;
 use crate::types::EntityId;
 use crate::types::GameClock;
 use crate::types::GameParamId;
+use crate::types::PlayerId;
 use crate::types::Relation;
+use crate::types::VisibilityFlags;
 
 use super::state::BuildingEntity;
 use super::state::KillRecord;
@@ -47,6 +50,15 @@ pub struct Skills {
 }
 
 impl Skills {
+    fn is_empty(&self) -> bool {
+        self.aircraft_carrier.is_empty()
+            && self.battleship.is_empty()
+            && self.cruiser.is_empty()
+            && self.destroyer.is_empty()
+            && self.auxiliary.is_empty()
+            && self.submarine.is_empty()
+    }
+
     pub fn submarine(&self) -> &[u8] {
         self.submarine.as_ref()
     }
@@ -323,14 +335,14 @@ impl Player {
 #[derive(Debug)]
 /// Players that were parsed from just the replay metadata
 pub struct MetadataPlayer {
-    id: AccountId,
+    id: PlayerId,
     name: String,
     relation: Relation,
     vehicle: Rc<Param>,
 }
 
 impl MetadataPlayer {
-    pub fn new(id: AccountId, name: String, relation: Relation, vehicle: Rc<Param>) -> Self {
+    pub fn new(id: PlayerId, name: String, relation: Relation, vehicle: Rc<Param>) -> Self {
         Self { id, name, relation, vehicle }
     }
 
@@ -346,7 +358,7 @@ impl MetadataPlayer {
         self.vehicle.as_ref()
     }
 
-    pub fn id(&self) -> AccountId {
+    pub fn id(&self) -> PlayerId {
         self.id
     }
 }
@@ -380,7 +392,7 @@ impl std::str::FromStr for EntityType {
     }
 }
 
-#[derive(Copy, Clone, Serialize)]
+#[derive(Copy, Clone, Debug, Serialize)]
 #[serde(tag = "type", content = "team_id")]
 pub enum BattleResult {
     /// A win, and which team won (inferred to be the team of the player)
@@ -428,155 +440,223 @@ pub struct VehicleState {
     /// TODO
     buffs: Option<()>,
     vehicle_visual_state: u8,
-    /// TODO
-    battery: Option<()>,
+    battery: Option<BatteryState>,
+}
+
+impl VehicleState {
+    fn from_arg(value: &ArgValue<'_>) -> Option<Self> {
+        let fields = value.fixed_dict_ref()?;
+        let battery = fields.get("battery").and_then(BatteryState::from_arg);
+        let vehicle_visual_state =
+            fields.get("vehicleVisualState").and_then(ArgValue::as_u32).unwrap_or_default() as u8;
+        Some(Self { buffs: None, vehicle_visual_state, battery })
+    }
+
+    pub fn battery(&self) -> Option<&BatteryState> {
+        self.battery.as_ref()
+    }
+}
+
+#[derive(Debug, Serialize, Clone, Copy)]
+pub struct BatteryState {
+    energy: Seconds,
+}
+
+impl BatteryState {
+    fn from_arg(value: &ArgValue<'_>) -> Option<Self> {
+        let fields = value.nullable_fixed_dict_ref()?.as_ref()?;
+        Self::new(Seconds::new(fields.get("energy")?.as_f32()?))
+    }
+
+    fn new(energy: Seconds) -> Option<Self> {
+        (energy.value().is_finite() && energy.value() >= 0.0).then_some(Self { energy })
+    }
+
+    pub fn energy(&self) -> Seconds {
+        self.energy
+    }
 }
 
 #[derive(Debug, Default, Serialize, Clone)]
 pub struct CrewModifiersCompactParams {
-    params_id: GameParamId,
-    is_in_adaption: bool,
+    /// `None` until a `paramsId` names the commander.
+    params_id: Option<GameParamId>,
+    is_in_adaptation: Option<bool>,
     learned_skills: Skills,
 }
 
 impl CrewModifiersCompactParams {
-    pub fn params_id(&self) -> GameParamId {
+    pub fn params_id(&self) -> Option<GameParamId> {
         self.params_id
     }
 
     pub fn learned_skills(&self) -> &Skills {
         &self.learned_skills
     }
+
+    pub fn is_in_adaptation(&self) -> Option<bool> {
+        self.is_in_adaptation
+    }
+
+    pub fn set_params_id(&mut self, params_id: GameParamId) {
+        self.params_id = Some(params_id);
+    }
+
+    pub fn has_learned_skills(&self) -> bool {
+        !self.learned_skills.is_empty()
+    }
+
+    pub fn merge_from(&mut self, source: &Self) {
+        if self.params_id.is_none() && source.params_id.is_some() {
+            self.params_id = source.params_id;
+        }
+        if !source.learned_skills.is_empty() {
+            self.learned_skills = source.learned_skills.clone();
+        }
+        if let Some(is_in_adaptation) = source.is_in_adaptation {
+            self.is_in_adaptation = Some(is_in_adaptation);
+        }
+    }
+}
+
+/// The id of an effect a model plays, as the game's `ENTITY_CLIENT_ACTION_STATE` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ClientActionId(i16);
+
+impl ClientActionId {
+    pub fn raw(self) -> i16 {
+        self.0
+    }
+}
+
+/// One entry of a model's `effects` property: an `ENTITY_CLIENT_ACTION_STATE`
+/// FIXED_DICT naming an effect and the model node it plays at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ModelEffect {
+    id: ClientActionId,
+    name: String,
+    node: String,
+}
+
+impl ModelEffect {
+    /// `None` when `value` is not an `ENTITY_CLIENT_ACTION_STATE`.
+    fn from_arg(value: &ArgValue<'_>) -> Option<Self> {
+        let fields = value.fixed_dict_ref()?;
+        let id = ClientActionId(*fields.get("id")?.int_16_ref()?);
+        let text = |key: &str| -> Option<String> {
+            let bytes = fields.get(key)?.string_ref()?;
+            String::from_utf8(bytes.to_vec()).ok()
+        };
+
+        Some(Self { id, name: text("name")?, node: text("node")? })
+    }
+
+    pub fn id(&self) -> ClientActionId {
+        self.id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+}
+
+/// A property update's arguments: either the decoded `props` map an entity
+/// create carries, or the single named value an entity property packet carries.
+///
+/// The single case exists because it is the overwhelmingly common one: an
+/// `update_from_args` body probes every key it knows about (around fifty for
+/// `VehicleProps`) to find the one that is present. Holding that one value in a
+/// map made each probe hash a string, and getting it into the map cost an
+/// allocation and a deep clone of a value that can be a nested tree. Answering
+/// from the pair directly makes a probe a string comparison against a borrow.
+#[derive(Clone, Copy)]
+enum PropertyArgs<'a, 'argtype> {
+    Map(&'a HashMap<&'argtype str, ArgValue<'argtype>>),
+    Single { name: &'a str, value: &'a ArgValue<'argtype> },
+}
+
+impl<'a, 'argtype> PropertyArgs<'a, 'argtype> {
+    fn get(&self, key: &str) -> Option<&'a ArgValue<'argtype>> {
+        match *self {
+            Self::Map(map) => map.get(key),
+            Self::Single { name, value } => (name == key).then_some(value),
+        }
+    }
 }
 
 trait UpdateFromReplayArgs {
     fn update_by_name(&mut self, name: &str, value: &ArgValue<'_>, version: Version, constants: &GameConstants) {
-        // This is far from optimal, but is an easy solution for now
-        let mut dict = HashMap::with_capacity(1);
-        dict.insert(name, value.clone());
-        self.update_from_args(&dict, version, constants);
+        self.update_from_args(PropertyArgs::Single { name, value }, version, constants);
     }
 
-    fn update_from_args(&mut self, args: &HashMap<&str, ArgValue<'_>>, version: Version, constants: &GameConstants);
+    fn update_from_args(&mut self, args: PropertyArgs<'_, '_>, version: Version, constants: &GameConstants);
 }
 
-macro_rules! set_arg_value {
-    ($set_var:expr, $args:ident, $key:expr, String) => {
-        $set_var = (*value.string_ref().unwrap_or_else(|| panic!("{} is not a string", $key))).clone()
+/// Lenient typed setter for a property value already matched by name: a
+/// field present with an unexpected type (common across game versions) is
+/// left at its default instead of panicking.
+macro_rules! apply_prop_value {
+    ($set_var:expr, $value:ident, bool) => {
+        if let Some(b) = $value.uint_8_ref() {
+            $set_var = (*b) != 0
+        }
     };
-    ($set_var:expr, $args:ident, $key:expr, i8) => {
-        set_arg_value!($set_var, $args, $key, int_8_ref, i8)
-    };
-    ($set_var:expr, $args:ident, $key:expr, i16) => {
-        set_arg_value!($set_var, $args, $key, int_16_ref, i16)
-    };
-    ($set_var:expr, $args:ident, $key:expr, i32) => {
-        set_arg_value!($set_var, $args, $key, int_32_ref, i32)
-    };
-    ($set_var:expr, $args:ident, $key:expr, u8) => {
-        set_arg_value!($set_var, $args, $key, uint_8_ref, u8)
-    };
-    ($set_var:expr, $args:ident, $key:expr, u16) => {
-        set_arg_value!($set_var, $args, $key, uint_16_ref, u16)
-    };
-    ($set_var:expr, $args:ident, $key:expr, u32) => {
-        set_arg_value!($set_var, $args, $key, uint_32_ref, u32)
-    };
-    ($set_var:expr, $args:ident, $key:expr, f32) => {
+    ($set_var:expr, $value:ident, f32) => {
         // Accept Float32, Float64, or integer encodings. Older clients vary the
         // wire type (e.g. 0.9.10 sends `health` as Float64); a strict
         // `float_32_ref()` would silently drop those, freezing the value (HP bars
         // never moved). `as_f32()` converts any numeric variant.
-        if let Some(value) = $args.get($key)
-            && let Some(converted) = value.as_f32()
-        {
+        if let Some(converted) = $value.as_f32() {
             $set_var = converted
         }
     };
-    ($set_var:expr, $args:ident, $key:expr, bool) => {
-        // Skip rather than panic if an older version encodes this field with a
-        // different type than expected.
-        if let Some(value) = $args.get($key)
-            && let Some(b) = value.uint_8_ref()
-        {
-            $set_var = (*b) != 0
+    ($set_var:expr, $value:ident, Vec<u8>) => {
+        if let Some(blob) = $value.blob_ref() {
+            $set_var = blob.to_vec()
         }
     };
-    ($set_var:expr, $args:ident, $key:expr, Vec<u8>) => {
-        if let Some(value) = $args.get($key)
-            && let Some(blob) = value.blob_ref()
-        {
-            $set_var = blob.clone()
-        }
+    ($set_var:expr, $value:ident, i8) => {
+        apply_prop_value!($set_var, $value, int_8_ref)
     };
-    ($set_var:expr, $args:ident, $key:expr, &[()]) => {
-        set_arg_value!($set_var, $args, $key, array_ref, &[()])
+    ($set_var:expr, $value:ident, u8) => {
+        apply_prop_value!($set_var, $value, uint_8_ref)
     };
-    ($set_var:expr, $args:ident, $key:expr, $conversion_func:ident, $ty:ty) => {
-        // A field present with an unexpected type (common across game versions)
-        // is left at its default instead of panicking.
-        if let Some(value) = $args.get($key)
-            && let Some(converted) = value.$conversion_func()
-        {
+    ($set_var:expr, $value:ident, u16) => {
+        apply_prop_value!($set_var, $value, uint_16_ref)
+    };
+    ($set_var:expr, $value:ident, u32) => {
+        apply_prop_value!($set_var, $value, uint_32_ref)
+    };
+    ($set_var:expr, $value:ident, $conversion_func:ident) => {
+        if let Some(converted) = $value.$conversion_func() {
             $set_var = converted.clone()
         }
     };
 }
 
-macro_rules! arg_value_to_type {
-    ($args:ident, $key:expr, String) => {
-        arg_value_to_type!($args, $key, string_ref, String).clone()
-    };
-    ($args:ident, $key:expr, i8) => {
-        *arg_value_to_type!($args, $key, int_8_ref, i8)
-    };
-    ($args:ident, $key:expr, i16) => {
-        *arg_value_to_type!($args, $key, int_16_ref, i16)
-    };
-    ($args:ident, $key:expr, i32) => {
-        *arg_value_to_type!($args, $key, int_32_ref, i32)
-    };
-    ($args:ident, $key:expr, u8) => {
-        *arg_value_to_type!($args, $key, uint_8_ref, u8)
-    };
-    ($args:ident, $key:expr, u16) => {
-        *arg_value_to_type!($args, $key, uint_16_ref, u16)
-    };
-    ($args:ident, $key:expr, u32) => {
-        *arg_value_to_type!($args, $key, uint_32_ref, u32)
-    };
-    ($args:ident, $key:expr, bool) => {
-        (*arg_value_to_type!($args, $key, uint_8_ref, u8)) != 0
-    };
-    ($args:ident, $key:expr, &[()]) => {
-        arg_value_to_type!($args, $key, array_ref, &[()])
-    };
-    ($args:ident, $key:expr, &[u8]) => {
-        arg_value_to_type!($args, $key, blob_ref, &[()]).as_ref()
-    };
-    ($args:ident, $key:expr, HashMap<(), ()>) => {
-        arg_value_to_type!($args, $key, fixed_dict_ref, HashMap<(), ()>)
-    };
-    ($args:ident, $key:expr, $conversion_func:ident, $ty:ty) => {
-        $args
-            .get($key)
-            .unwrap_or_else(|| panic!("could not get {}", $key))
-            .$conversion_func()
-            .unwrap_or_else(|| panic!("{} is not a {}", $key, stringify!($ty)))
-    };
-}
-
 impl UpdateFromReplayArgs for CrewModifiersCompactParams {
-    fn update_from_args(&mut self, args: &HashMap<&str, ArgValue<'_>>, version: Version, _constants: &GameConstants) {
+    fn update_from_args(&mut self, args: PropertyArgs<'_, '_>, version: Version, _constants: &GameConstants) {
         const PARAMS_ID_KEY: &str = "paramsId";
-        const IS_IN_ADAPTION_KEY: &str = "isInAdaption";
+        const IS_IN_ADAPTATION_KEY: &str = "isInAdaptation";
         const LEARNED_SKILLS_KEY: &str = "learnedSkills";
 
-        if args.contains_key(PARAMS_ID_KEY) {
-            self.params_id = GameParamId::from(arg_value_to_type!(args, PARAMS_ID_KEY, u32));
+        if let Some(value) = args.get(PARAMS_ID_KEY) {
+            match value.as_u32() {
+                // The game writes 0 before a commander is assigned (e.g. the
+                // recording player before the server sends the crew).
+                Some(raw) => self.params_id = (raw != 0).then(|| GameParamId::from(raw)),
+                None => skip_property(PARAMS_ID_KEY, value),
+            }
         }
-        if args.contains_key(IS_IN_ADAPTION_KEY) {
-            self.is_in_adaption = arg_value_to_type!(args, IS_IN_ADAPTION_KEY, bool);
+        if let Some(value) = args.get(IS_IN_ADAPTATION_KEY) {
+            match value.uint_8_ref() {
+                Some(flag) => self.is_in_adaptation = Some(*flag != 0),
+                None => skip_property(IS_IN_ADAPTATION_KEY, value),
+            }
         }
 
         // The captain-skill rework changed the `learnedSkills` shape. Gate on the
@@ -636,11 +716,12 @@ pub struct VehicleProps {
     death_settings: Vec<u8>,
     owner: u32,
     atba_targets: Vec<u32>,
-    effects: Vec<String>,
+    effects: Vec<ModelEffect>,
     crew_modifiers_compact_params: CrewModifiersCompactParams,
     laser_target_local_pos: u16,
     anti_air_auras: Vec<AAAura>,
-    selected_weapon: Recognized<WeaponType>,
+    /// `None` before the `selectedWeapon` property arrives and for `NONE`.
+    selected_weapon: Option<Recognized<WeaponType>>,
     regeneration_health: f32,
     is_on_forsage: bool,
     is_in_rage_mode: bool,
@@ -649,7 +730,10 @@ pub struct VehicleProps {
     /// TODO
     air_defense_target_ids: Vec<()>,
     buoyancy: f32,
-    max_health: f32,
+    /// `None` until a positive `maxHealth`, or on clients that never send one,
+    /// a positive `health`, names it.
+    max_health: Option<f32>,
+    /// Whether the cell sent `maxHealth`, which stops `health` from raising it.
     max_health_explicit: bool,
     rudders_angle: f32,
     draught: f32,
@@ -666,7 +750,10 @@ pub struct VehicleProps {
     buoyancy_current_waterline: f32,
     is_alive: bool,
     is_bot: bool,
-    visibility_flags: u32,
+    /// `None` until a `visibilityFlags` value is seen. The property first
+    /// appears on the Vehicle entity in build 4462593 (10.8.0), so on older
+    /// replays it stays `None`, which is not the same as "never detected".
+    visibility_flags: Option<VisibilityFlags>,
     heat_infos: Vec<()>,
     buoyancy_rudder_index: u8,
     is_anti_air_mode: bool,
@@ -690,7 +777,7 @@ pub struct VehicleProps {
     respawn_time: u16,
     engine_power: u8,
     max_server_speed_raw: u32,
-    burning_flags: u16,
+    burning_flags: BurningFlags,
 }
 
 impl Default for VehicleProps {
@@ -705,7 +792,7 @@ impl Default for VehicleProps {
             crew_modifiers_compact_params: CrewModifiersCompactParams::default(),
             laser_target_local_pos: 0,
             anti_air_auras: Vec::new(),
-            selected_weapon: Recognized::Known(WeaponType::Artillery),
+            selected_weapon: None,
             regeneration_health: 0.0,
             is_on_forsage: false,
             is_in_rage_mode: false,
@@ -713,7 +800,7 @@ impl Default for VehicleProps {
             torpedo_local_pos: 0,
             air_defense_target_ids: Vec::new(),
             buoyancy: 0.0,
-            max_health: 0.0,
+            max_health: None,
             max_health_explicit: false,
             rudders_angle: 0.0,
             draught: 0.0,
@@ -729,7 +816,7 @@ impl Default for VehicleProps {
             buoyancy_current_waterline: 0.0,
             is_alive: false,
             is_bot: false,
-            visibility_flags: 0,
+            visibility_flags: None,
             heat_infos: Vec::new(),
             buoyancy_rudder_index: 0,
             is_anti_air_mode: false,
@@ -751,7 +838,7 @@ impl Default for VehicleProps {
             respawn_time: 0,
             engine_power: 0,
             max_server_speed_raw: 0,
-            burning_flags: 0,
+            burning_flags: BurningFlags::default(),
         }
     }
 }
@@ -786,7 +873,7 @@ impl VehicleProps {
         self.atba_targets.as_ref()
     }
 
-    pub fn effects(&self) -> &[String] {
+    pub fn effects(&self) -> &[ModelEffect] {
         self.effects.as_ref()
     }
 
@@ -802,8 +889,8 @@ impl VehicleProps {
         self.anti_air_auras.as_ref()
     }
 
-    pub fn selected_weapon(&self) -> &Recognized<WeaponType> {
-        &self.selected_weapon
+    pub fn selected_weapon(&self) -> Option<&Recognized<WeaponType>> {
+        self.selected_weapon.as_ref()
     }
 
     pub fn regeneration_health(&self) -> f32 {
@@ -834,7 +921,7 @@ impl VehicleProps {
         self.buoyancy
     }
 
-    pub fn max_health(&self) -> f32 {
+    pub fn max_health(&self) -> Option<f32> {
         self.max_health
     }
 
@@ -894,7 +981,7 @@ impl VehicleProps {
         self.is_bot
     }
 
-    pub fn visibility_flags(&self) -> u32 {
+    pub fn visibility_flags(&self) -> Option<VisibilityFlags> {
         self.visibility_flags
     }
 
@@ -924,6 +1011,14 @@ impl VehicleProps {
 
     pub fn ship_config(&self) -> &ShipConfig {
         &self.ship_config
+    }
+
+    pub fn set_ship_params_id(&mut self, ship_params_id: GameParamId) {
+        self.ship_config.set_ship_params_id(ship_params_id);
+    }
+
+    pub fn set_crew_params_id(&mut self, params_id: GameParamId) {
+        self.crew_modifiers_compact_params.set_params_id(params_id);
     }
 
     pub fn wave_local_pos(&self) -> u16 {
@@ -982,13 +1077,17 @@ impl VehicleProps {
         self.max_server_speed_raw
     }
 
-    pub fn burning_flags(&self) -> u16 {
+    pub fn burning_flags(&self) -> BurningFlags {
         self.burning_flags
     }
 
     /// Apply a single named property update (mirrors `UpdateFromReplayArgs::update_by_name`).
     pub fn update_by_name(&mut self, name: &str, value: &ArgValue<'_>, version: Version, constants: &GameConstants) {
         <Self as UpdateFromReplayArgs>::update_by_name(self, name, value, version, constants);
+    }
+
+    pub fn set_battery_energy(&mut self, energy: Seconds) {
+        self.state.battery = BatteryState::new(energy);
     }
 
     /// Apply a batch of named property updates (mirrors `UpdateFromReplayArgs::update_from_args`).
@@ -998,223 +1097,170 @@ impl VehicleProps {
         version: Version,
         constants: &GameConstants,
     ) {
-        <Self as UpdateFromReplayArgs>::update_from_args(self, args, version, constants);
+        <Self as UpdateFromReplayArgs>::update_from_args(self, PropertyArgs::Map(args), version, constants);
     }
 
     /// Seed health from max_health when arena state omits a live health value.
     pub fn seed_initial_health(&mut self) {
-        if self.health == 0.0 && self.max_health > 0.0 {
-            self.health = self.max_health;
+        if self.health == 0.0
+            && let Some(max_health) = self.max_health
+        {
+            self.health = max_health;
+        }
+    }
+}
+
+impl VehicleProps {
+    /// Apply one named property. Dispatching on the name once (instead of
+    /// probing every known key against the incoming one, as the old
+    /// `update_from_args` body did) makes a single-property update one string
+    /// match rather than ~fifty comparisons.
+    fn apply_prop(&mut self, name: &str, value: &ArgValue<'_>, version: Version, constants: &GameConstants) {
+        match name {
+            "ignoreMapBorders" => apply_prop_value!(self.ignore_map_borders, value, bool),
+            "airDefenseDispRadius" => apply_prop_value!(self.air_defense_dispersion_radius, value, f32),
+            "deathSettings" => apply_prop_value!(self.death_settings, value, Vec<u8>),
+            "owner" => match value.as_i32() {
+                Some(owner) => self.owner = owner as u32,
+                None => skip_property(name, value),
+            },
+            // ENTITY_ID elements, which are INT32.
+            "atbaTargets" => {
+                if let Some(targets) = decode_array(name, value, |target| target.as_u32()) {
+                    self.atba_targets = targets;
+                }
+            }
+            "effects" => {
+                if let Some(effects) = decode_array(name, value, ModelEffect::from_arg) {
+                    self.effects = effects;
+                }
+            }
+            "crewModifiersCompactParams" => match value.fixed_dict_ref() {
+                Some(dict) => {
+                    self.crew_modifiers_compact_params.update_from_args(PropertyArgs::Map(dict), version, constants);
+                }
+                None => skip_property(name, value),
+            },
+            "laserTargetLocalPos" => apply_prop_value!(self.laser_target_local_pos, value, u16),
+            // TODO: AntiAirAuras
+            "selectedWeapon" => match value.as_i32() {
+                Some(id) => self.selected_weapon = WeaponType::from_id(id, constants.ships(), version),
+                None => skip_property(name, value),
+            },
+            "isOnForsage" => apply_prop_value!(self.is_on_forsage, value, bool),
+            "isInRageMode" => apply_prop_value!(self.is_in_rage_mode, value, bool),
+            "hasAirTargetsInRange" => apply_prop_value!(self.has_air_targets_in_range, value, bool),
+            "torpedoLocalPos" => apply_prop_value!(self.torpedo_local_pos, value, u16),
+            // TODO: airDefenseTargetIds
+            "buoyancy" => apply_prop_value!(self.buoyancy, value, f32),
+            "maxHealth" => {
+                if let Some(max_health) = value.as_f32() {
+                    // Every consumer divides by this; a non-positive value names no maximum.
+                    self.max_health = Some(max_health).filter(|max| *max > 0.0);
+                }
+                self.max_health_explicit = true;
+            }
+            "draught" => apply_prop_value!(self.draught, value, f32),
+            "ruddersAngle" => apply_prop_value!(self.rudders_angle, value, f32),
+            "targetLocalPos" => apply_prop_value!(self.target_local_pos, value, u16),
+            "triggeredSkillsData" => apply_prop_value!(self.triggered_skills_data, value, Vec<u8>),
+            "regeneratedHealth" => apply_prop_value!(self.regenerated_health, value, f32),
+            "regenerationHealth" => apply_prop_value!(self.regeneration_health, value, f32),
+            "blockedControls" => apply_prop_value!(self.blocked_controls, value, u8),
+            "isInvisible" => apply_prop_value!(self.is_invisible, value, bool),
+            "isFogHornOn" => apply_prop_value!(self.is_fog_horn_on, value, bool),
+            "serverSpeedRaw" => apply_prop_value!(self.server_speed_raw, value, u16),
+            "regenCrewHpLimit" => apply_prop_value!(self.regen_crew_hp_limit, value, f32),
+            // TODO: miscs_presets_status
+            "buoyancyCurrentWaterline" => apply_prop_value!(self.buoyancy_current_waterline, value, f32),
+            "isAlive" => apply_prop_value!(self.is_alive, value, bool),
+            "isBot" => apply_prop_value!(self.is_bot, value, bool),
+            // Read leniently: a field present with an unexpected width across game
+            // versions leaves the flags untouched rather than aborting the parse.
+            "visibilityFlags" => {
+                if let Some(flags) = value.as_u32() {
+                    self.visibility_flags = Some(VisibilityFlags::new(flags));
+                }
+            }
+            // TODO: heatInfos
+            "buoyancyRudderIndex" => apply_prop_value!(self.buoyancy_rudder_index, value, u8),
+            "isAntiAirMode" => apply_prop_value!(self.is_anti_air_mode, value, bool),
+            "speedSignDir" => apply_prop_value!(self.speed_sign_dir, value, i8),
+            "oilLeakState" => apply_prop_value!(self.oil_leak_state, value, u8),
+            // TODO: sounds
+            // Modern builds encode the ship config as a top-level blob; <=0.11.x wrap it
+            // in a FIXED_DICT { shipId, cd }. `parse_ship_config_value` handles both.
+            // Skip rather than panic if absent or unparseable.
+            "shipConfig" => {
+                if let Some(ship_config) = parse_ship_config_value(value, &version) {
+                    self.ship_config = ship_config;
+                }
+            }
+            "waveLocalPos" => apply_prop_value!(self.wave_local_pos, value, u16),
+            "hasActiveMainSquadron" => apply_prop_value!(self.has_active_main_squadron, value, bool),
+            "weaponLockFlags" => apply_prop_value!(self.weapon_lock_flags, value, u16),
+            "deepRuddersAngle" => apply_prop_value!(self.deep_rudders_angle, value, f32),
+            // TODO: debugText
+            "health" => {
+                apply_prop_value!(self.health, value, f32);
+                // Old clients never broadcast maxHealth; treat the highest observed
+                // health as the max so the HP-bar fraction stays valid. Gated on
+                // never having seen an explicit maxHealth so a legitimate mid-match
+                // decrease is not overridden.
+                if !self.max_health_explicit
+                    && self.health > 0.0
+                    && self.max_health.is_none_or(|max_health| self.health > max_health)
+                {
+                    self.max_health = Some(self.health);
+                }
+            }
+            "engineDir" => apply_prop_value!(self.engine_dir, value, i8),
+            "state" => match VehicleState::from_arg(value) {
+                Some(state) => self.state = state,
+                None => skip_property(name, value),
+            },
+            "teamId" => apply_prop_value!(self.team_id, value, i8),
+            "buoyancyCurrentState" => match value.as_i32() {
+                Some(id) => {
+                    if let Some(ds) = BuoyancyState::from_id(id, constants.battle(), version) {
+                        self.buoyancy_current_state = ds;
+                    }
+                }
+                None => skip_property(name, value),
+            },
+            "uiEnabled" => apply_prop_value!(self.ui_enabled, value, bool),
+            "respawnTime" => apply_prop_value!(self.respawn_time, value, u16),
+            "enginePower" => apply_prop_value!(self.engine_power, value, u8),
+            "maxServerSpeedRaw" => apply_prop_value!(self.max_server_speed_raw, value, u32),
+            // Read leniently, matching visibilityFlags: a strict u16 read drops the
+            // field on any build that encodes it at another width, and a burn mask
+            // stuck at 0 reads downstream as "nothing ever burned" rather than
+            // "unknown". Bits 0-9 are all that is defined, so narrowing to u16
+            // keeps every meaningful bit.
+            "burningFlags" => {
+                if let Some(flags) = value.as_u32() {
+                    self.burning_flags = BurningFlags::new(flags as u16);
+                }
+            }
+            _ => {}
         }
     }
 }
 
 impl UpdateFromReplayArgs for VehicleProps {
-    fn update_from_args(&mut self, args: &HashMap<&str, ArgValue<'_>>, version: Version, constants: &GameConstants) {
-        const IGNORE_MAP_BORDERS_KEY: &str = "ignoreMapBorders";
-        const AIR_DEFENSE_DISPERSION_RADIUS_KEY: &str = "airDefenseDispRadius";
-        const DEATH_SETTINGS_KEY: &str = "deathSettings";
-        const OWNER_KEY: &str = "owner";
-        const ATBA_TARGETS_KEY: &str = "atbaTargets";
-        const EFFECTS_KEY: &str = "effects";
-        const CREW_MODIFIERS_COMPACT_PARAMS_KEY: &str = "crewModifiersCompactParams";
-        const LASER_TARGET_LOCAL_POS_KEY: &str = "laserTargetLocalPos";
+    fn update_by_name(&mut self, name: &str, value: &ArgValue<'_>, version: Version, constants: &GameConstants) {
+        self.apply_prop(name, value, version, constants);
+    }
 
-        const SELECTED_WEAPON_KEY: &str = "selectedWeapon";
-
-        const IS_ON_FORSAGE_KEY: &str = "isOnForsage";
-        const IS_IN_RAGE_MODE_KEY: &str = "isInRageMode";
-        const HAS_AIR_TARGETS_IN_RANGE_KEY: &str = "hasAirTargetsInRange";
-        const TORPEDO_LOCAL_POS_KEY: &str = "torpedoLocalPos";
-
-        const BUOYANCY_KEY: &str = "buoyancy";
-        const MAX_HEALTH_KEY: &str = "maxHealth";
-        const DRAUGHT_KEY: &str = "draught";
-        const RUDDERS_ANGLE_KEY: &str = "ruddersAngle";
-        const TARGET_LOCAL_POSITION_KEY: &str = "targetLocalPos";
-        const TRIGGERED_SKILLS_DATA_KEY: &str = "triggeredSkillsData";
-        const REGENERATED_HEALTH_KEY: &str = "regeneratedHealth";
-        const REGENERATION_HEALTH_KEY: &str = "regenerationHealth";
-        const BLOCKED_CONTROLS_KEY: &str = "blockedControls";
-        const IS_INVISIBLE_KEY: &str = "isInvisible";
-        const IS_FOG_HORN_ON_KEY: &str = "isFogHornOn";
-        const SERVER_SPEED_RAW_KEY: &str = "serverSpeedRaw";
-        const REGEN_CREW_HP_LIMIT_KEY: &str = "regenCrewHpLimit";
-
-        const BUOYANCY_CURRENT_WATERLINE_KEY: &str = "buoyancyCurrentWaterline";
-        const IS_ALIVE_KEY: &str = "isAlive";
-        const IS_BOT_KEY: &str = "isBot";
-        const VISIBILITY_FLAGS_KEY: &str = "visibilityFlags";
-
-        const BUOYANCY_RUDDER_INDEX_KEY: &str = "buoyancyRudderIndex";
-        const IS_ANTI_AIR_MODE_KEY: &str = "isAntiAirMode";
-        const SPEED_SIGN_DIR_KEY: &str = "speedSignDir";
-        const OIL_LEAK_STATE_KEY: &str = "oilLeakState";
-
-        const SHIP_CONFIG_KEY: &str = "shipConfig";
-        const WAVE_LOCAL_POS_KEY: &str = "waveLocalPos";
-        const HAS_ACTIVE_MAIN_SQUADRON_KEY: &str = "hasActiveMainSquadron";
-        const WEAPON_LOCK_FLAGS_KEY: &str = "weaponLockFlags";
-        const DEEP_RUDDERS_ANGLE_KEY: &str = "deepRuddersAngle";
-
-        const HEALTH_KEY: &str = "health";
-        const ENGINE_DIR_KEY: &str = "engineDir";
-
-        const TEAM_ID_KEY: &str = "teamId";
-        const BUOYANCY_CURRENT_STATE_KEY: &str = "buoyancyCurrentState";
-        const UI_ENABLED_KEY: &str = "uiEnabled";
-        const RESPAWN_TIME_KEY: &str = "respawnTime";
-        const ENGINE_POWER_KEY: &str = "enginePower";
-        const MAX_SERVER_SPEED_RAW_KEY: &str = "maxServerSpeedRaw";
-        const BURNING_FLAGS_KEY: &str = "burningFlags";
-
-        set_arg_value!(self.ignore_map_borders, args, IGNORE_MAP_BORDERS_KEY, bool);
-        set_arg_value!(self.air_defense_dispersion_radius, args, AIR_DEFENSE_DISPERSION_RADIUS_KEY, f32);
-
-        set_arg_value!(self.death_settings, args, DEATH_SETTINGS_KEY, Vec<u8>);
-        if args.contains_key(OWNER_KEY) {
-            let value: u32 = arg_value_to_type!(args, OWNER_KEY, i32) as u32;
-            self.owner = value;
+    fn update_from_args(&mut self, args: PropertyArgs<'_, '_>, version: Version, constants: &GameConstants) {
+        match args {
+            PropertyArgs::Single { name, value } => self.apply_prop(name, value, version, constants),
+            PropertyArgs::Map(map) => {
+                for (name, value) in map.iter() {
+                    self.apply_prop(name, value, version, constants);
+                }
+            }
         }
-
-        if args.contains_key(ATBA_TARGETS_KEY) {
-            let value: Vec<u32> = arg_value_to_type!(args, ATBA_TARGETS_KEY, &[()])
-                .iter()
-                .map(|elem| *elem.uint_32_ref().expect("atbaTargets elem is not a u32"))
-                .collect();
-            self.atba_targets = value;
-        }
-
-        if args.contains_key(EFFECTS_KEY) {
-            let value: Vec<String> = arg_value_to_type!(args, EFFECTS_KEY, &[()])
-                .iter()
-                .map(|elem| {
-                    String::from_utf8(elem.string_ref().expect("effects elem is not a string").clone())
-                        .expect("could not convert effects elem to string")
-                })
-                .collect();
-            self.effects = value;
-        }
-
-        if args.contains_key(CREW_MODIFIERS_COMPACT_PARAMS_KEY) {
-            self.crew_modifiers_compact_params.update_from_args(
-                arg_value_to_type!(args, CREW_MODIFIERS_COMPACT_PARAMS_KEY, HashMap<(), ()>),
-                version,
-                constants,
-            );
-        }
-
-        set_arg_value!(self.laser_target_local_pos, args, LASER_TARGET_LOCAL_POS_KEY, u16);
-
-        // TODO: AntiAirAuras
-        if args.contains_key(SELECTED_WEAPON_KEY)
-            && let Some(wt) = WeaponType::from_id(
-                arg_value_to_type!(args, SELECTED_WEAPON_KEY, u32) as i32,
-                constants.ships(),
-                version,
-            )
-        {
-            self.selected_weapon = wt;
-        }
-
-        set_arg_value!(self.is_on_forsage, args, IS_ON_FORSAGE_KEY, bool);
-
-        set_arg_value!(self.is_in_rage_mode, args, IS_IN_RAGE_MODE_KEY, bool);
-
-        set_arg_value!(self.has_air_targets_in_range, args, HAS_AIR_TARGETS_IN_RANGE_KEY, bool);
-
-        set_arg_value!(self.torpedo_local_pos, args, TORPEDO_LOCAL_POS_KEY, u16);
-
-        // TODO: airDefenseTargetIds
-
-        set_arg_value!(self.buoyancy, args, BUOYANCY_KEY, f32);
-
-        set_arg_value!(self.max_health, args, MAX_HEALTH_KEY, f32);
-        if args.contains_key(MAX_HEALTH_KEY) {
-            self.max_health_explicit = true;
-        }
-
-        set_arg_value!(self.draught, args, DRAUGHT_KEY, f32);
-
-        set_arg_value!(self.rudders_angle, args, RUDDERS_ANGLE_KEY, f32);
-
-        set_arg_value!(self.target_local_pos, args, TARGET_LOCAL_POSITION_KEY, u16);
-
-        set_arg_value!(self.triggered_skills_data, args, TRIGGERED_SKILLS_DATA_KEY, Vec<u8>);
-
-        set_arg_value!(self.regenerated_health, args, REGENERATED_HEALTH_KEY, f32);
-
-        set_arg_value!(self.regeneration_health, args, REGENERATION_HEALTH_KEY, f32);
-
-        set_arg_value!(self.blocked_controls, args, BLOCKED_CONTROLS_KEY, u8);
-
-        set_arg_value!(self.is_invisible, args, IS_INVISIBLE_KEY, bool);
-
-        set_arg_value!(self.is_fog_horn_on, args, IS_FOG_HORN_ON_KEY, bool);
-
-        set_arg_value!(self.server_speed_raw, args, SERVER_SPEED_RAW_KEY, u16);
-
-        set_arg_value!(self.regen_crew_hp_limit, args, REGEN_CREW_HP_LIMIT_KEY, f32);
-
-        // TODO: miscs_presets_status
-
-        set_arg_value!(self.buoyancy_current_waterline, args, BUOYANCY_CURRENT_WATERLINE_KEY, f32);
-        set_arg_value!(self.is_alive, args, IS_ALIVE_KEY, bool);
-        set_arg_value!(self.is_bot, args, IS_BOT_KEY, bool);
-        set_arg_value!(self.visibility_flags, args, VISIBILITY_FLAGS_KEY, u32);
-
-        // TODO: heatInfos
-
-        set_arg_value!(self.buoyancy_rudder_index, args, BUOYANCY_RUDDER_INDEX_KEY, u8);
-        set_arg_value!(self.is_anti_air_mode, args, IS_ANTI_AIR_MODE_KEY, bool);
-        set_arg_value!(self.speed_sign_dir, args, SPEED_SIGN_DIR_KEY, i8);
-        set_arg_value!(self.oil_leak_state, args, OIL_LEAK_STATE_KEY, u8);
-
-        // TODO: sounds
-
-        // Modern builds encode the ship config as a top-level blob; <=0.11.x wrap it
-        // in a FIXED_DICT { shipId, cd }. `parse_ship_config_value` handles both.
-        // Skip rather than panic if absent or unparseable.
-        if let Some(value) = args.get(SHIP_CONFIG_KEY)
-            && let Some(ship_config) = parse_ship_config_value(value, &version)
-        {
-            self.ship_config = ship_config;
-        }
-
-        set_arg_value!(self.wave_local_pos, args, WAVE_LOCAL_POS_KEY, u16);
-        set_arg_value!(self.has_active_main_squadron, args, HAS_ACTIVE_MAIN_SQUADRON_KEY, bool);
-        set_arg_value!(self.weapon_lock_flags, args, WEAPON_LOCK_FLAGS_KEY, u16);
-        set_arg_value!(self.deep_rudders_angle, args, DEEP_RUDDERS_ANGLE_KEY, f32);
-
-        // TODO: debugText
-
-        set_arg_value!(self.health, args, HEALTH_KEY, f32);
-        // Old clients never broadcast maxHealth; treat the highest observed health
-        // as the max so the HP-bar fraction stays valid. Gated on never having
-        // seen an explicit maxHealth so a legitimate mid-match decrease is not
-        // overridden.
-        if !self.max_health_explicit && self.health > self.max_health {
-            self.max_health = self.health;
-        }
-        set_arg_value!(self.engine_dir, args, ENGINE_DIR_KEY, i8);
-
-        // TODO: state
-
-        set_arg_value!(self.team_id, args, TEAM_ID_KEY, i8);
-        if args.contains_key(BUOYANCY_CURRENT_STATE_KEY)
-            && let Some(ds) = BuoyancyState::from_id(
-                arg_value_to_type!(args, BUOYANCY_CURRENT_STATE_KEY, u8) as i32,
-                constants.battle(),
-                version,
-            )
-        {
-            self.buoyancy_current_state = ds;
-        }
-        set_arg_value!(self.ui_enabled, args, UI_ENABLED_KEY, bool);
-        set_arg_value!(self.respawn_time, args, RESPAWN_TIME_KEY, u16);
-        set_arg_value!(self.engine_power, args, ENGINE_POWER_KEY, u8);
-        set_arg_value!(self.max_server_speed_raw, args, MAX_SERVER_SPEED_RAW_KEY, u32);
-        set_arg_value!(self.burning_flags, args, BURNING_FLAGS_KEY, u16);
     }
 }
 
@@ -1223,8 +1269,10 @@ pub struct DeathInfo {
     /// Time lived in the game. This may not be accurate if a game rejoin occurs
     /// as there's no known way to detect this event.
     time_lived: Duration,
-    killer: EntityId,
-    cause: Recognized<DeathCause>,
+    /// `None` when no ship is responsible, such as a sea mine.
+    killer: Option<EntityId>,
+    /// `None` when the game names no cause.
+    cause: Option<Recognized<DeathCause>>,
 }
 
 impl DeathInfo {
@@ -1232,12 +1280,12 @@ impl DeathInfo {
         self.time_lived
     }
 
-    pub fn killer(&self) -> EntityId {
+    pub fn killer(&self) -> Option<EntityId> {
         self.killer
     }
 
-    pub fn cause(&self) -> &Recognized<DeathCause> {
-        &self.cause
+    pub fn cause(&self) -> Option<&Recognized<DeathCause>> {
+        self.cause.as_ref()
     }
 }
 
@@ -1288,7 +1336,7 @@ impl VehicleEntity {
         &self.props
     }
 
-    pub fn commander_id(&self) -> GameParamId {
+    pub fn commander_id(&self) -> Option<GameParamId> {
         self.props.crew_modifiers_compact_params.params_id
     }
 
@@ -1312,7 +1360,7 @@ impl VehicleEntity {
                 if skill.is_none() {
                     tracing::warn!(
                         skill_type,
-                        captain_id = %self.commander_id(),
+                        captain_id = ?self.commander_id(),
                         "captain definition is missing learned skill type"
                     );
                 }
@@ -1401,6 +1449,61 @@ impl Entity {
     }
 }
 
+/// The wire type of `value`, for a log line about a value of an unexpected type.
+fn arg_kind(value: &ArgValue<'_>) -> &'static str {
+    match value {
+        ArgValue::Uint8(_) => "UINT8",
+        ArgValue::Uint16(_) => "UINT16",
+        ArgValue::Uint32(_) => "UINT32",
+        ArgValue::Uint64(_) => "UINT64",
+        ArgValue::Int8(_) => "INT8",
+        ArgValue::Int16(_) => "INT16",
+        ArgValue::Int32(_) => "INT32",
+        ArgValue::Int64(_) => "INT64",
+        ArgValue::Float32(_) => "FLOAT32",
+        ArgValue::Float64(_) => "FLOAT64",
+        ArgValue::Vector2(_) => "VECTOR2",
+        ArgValue::Vector3(_) => "VECTOR3",
+        ArgValue::String(_) => "STRING",
+        ArgValue::UnicodeString(_) => "UNICODE_STRING",
+        ArgValue::Blob(_) => "BLOB",
+        ArgValue::Array(_) => "ARRAY",
+        ArgValue::FixedDict(_) => "FIXED_DICT",
+        ArgValue::NullableFixedDict(_) => "nullable FIXED_DICT",
+        ArgValue::Tuple(_) => "TUPLE",
+    }
+}
+
+/// Logs a property left as it was because `found`, its value or an element of it, has a type
+/// this decode does not expect.
+fn skip_property(property: &str, found: &ArgValue<'_>) {
+    warn!(property, found = arg_kind(found), "skipping a property of an unexpected type");
+}
+
+/// Decodes every element of the array `value` with `decode`. `None`, after logging the value or
+/// element that did not decode, when `value` is not an array or an element does not decode.
+fn decode_array<T>(
+    property: &str,
+    value: &ArgValue<'_>,
+    decode: impl Fn(&ArgValue<'_>) -> Option<T>,
+) -> Option<Vec<T>> {
+    let Some(elements) = value.array_ref() else {
+        skip_property(property, value);
+        return None;
+    };
+
+    let mut decoded = Vec::with_capacity(elements.len());
+    for element in elements {
+        let Some(item) = decode(element) else {
+            skip_property(property, element);
+            return None;
+        };
+        decoded.push(item);
+    }
+
+    Some(decoded)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1409,8 +1512,101 @@ mod tests {
     use wowsunpack::rpc::typedefs::ArgValue;
 
     use crate::game_constants::GameConstants;
+    use crate::types::BurningFlags;
+    use crate::types::GameParamId;
 
+    use super::ClientActionId;
+    use super::ModelEffect;
     use super::VehicleProps;
+
+    fn action_state<'a>(id: i16, name: &'a str, node: &'a str) -> ArgValue<'a> {
+        ArgValue::FixedDict(HashMap::from([
+            ("id", ArgValue::Int16(id)),
+            ("name", ArgValue::String(name.as_bytes())),
+            ("node", ArgValue::String(node.as_bytes())),
+        ]))
+    }
+
+    /// `effects` is `ARRAY<of>ENTITY_CLIENT_ACTION_STATE</of>` (ModelOwner.def), as event ships
+    /// such as the Bermuda Triangle Siegfried send it.
+    #[test]
+    fn effects_decode_entity_client_action_states() {
+        let version = Version::from_client_exe("15,10,0,13533378");
+        let constants = GameConstants::defaults();
+        let mut props = VehicleProps::default();
+        let effects = ArgValue::Array(vec![action_state(3, "smoke", "HP_Funnel_1"), action_state(-1, "glow", "")]);
+        props.update_by_name("effects", &effects, version, &constants);
+
+        assert_eq!(
+            props.effects(),
+            [
+                ModelEffect { id: ClientActionId(3), name: "smoke".to_owned(), node: "HP_Funnel_1".to_owned() },
+                ModelEffect { id: ClientActionId(-1), name: "glow".to_owned(), node: String::new() },
+            ]
+        );
+    }
+
+    #[test]
+    fn vehicle_state_decodes_submarine_battery_energy() {
+        let version = Version::from_client_exe("15,10,0,13533378");
+        let constants = GameConstants::defaults();
+        let mut props = VehicleProps::default();
+        let battery = ArgValue::NullableFixedDict(Some(HashMap::from([("energy", ArgValue::Float32(95.5))])));
+        let state =
+            ArgValue::FixedDict(HashMap::from([("battery", battery), ("vehicleVisualState", ArgValue::Uint8(2))]));
+        props.update_by_name("state", &state, version, &constants);
+
+        assert_eq!(props.state().battery().map(|battery| battery.energy().value()), Some(95.5));
+    }
+
+    /// A property whose value has a type its def does not give it is skipped, leaving what was
+    /// there, rather than ending the parse.
+    #[test]
+    fn wrong_typed_properties_are_skipped() {
+        let version = Version::from_client_exe("15,10,0,13533378");
+        let constants = GameConstants::defaults();
+        let mut props = VehicleProps::default();
+        let good: HashMap<&str, ArgValue<'_>> = [
+            ("owner", ArgValue::Int32(7)),
+            ("atbaTargets", ArgValue::Array(vec![ArgValue::Int32(11), ArgValue::Int32(12)])),
+            ("effects", ArgValue::Array(vec![action_state(3, "smoke", "HP_Funnel_1")])),
+            (
+                "crewModifiersCompactParams",
+                ArgValue::FixedDict(HashMap::from([
+                    ("paramsId", ArgValue::Uint32(123)),
+                    ("isInAdaptation", ArgValue::Uint8(1)),
+                ])),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        props.update_from_args(&good, version, &constants);
+        let before = format!("{props:?}");
+
+        let wrong = [
+            ("owner", ArgValue::String(b"seven")),
+            ("atbaTargets", ArgValue::Uint8(1)),
+            ("atbaTargets", ArgValue::Array(vec![ArgValue::Int32(13), ArgValue::Float32(1.0)])),
+            ("effects", ArgValue::Uint8(1)),
+            ("effects", ArgValue::Array(vec![ArgValue::String(b"smoke")])),
+            ("effects", ArgValue::Array(vec![ArgValue::FixedDict(HashMap::from([("id", ArgValue::Int16(3))]))])),
+            ("crewModifiersCompactParams", ArgValue::Uint8(1)),
+            (
+                "crewModifiersCompactParams",
+                ArgValue::FixedDict(HashMap::from([
+                    ("paramsId", ArgValue::Float32(1.0)),
+                    ("isInAdaptation", ArgValue::Float32(1.0)),
+                ])),
+            ),
+            ("selectedWeapon", ArgValue::Float32(1.0)),
+            ("buoyancyCurrentState", ArgValue::Blob(&[1])),
+        ];
+        for (name, value) in &wrong {
+            props.update_by_name(name, value, version, &constants);
+        }
+
+        assert_eq!(format!("{props:?}"), before, "a wrong-typed value changed the props");
+    }
 
     #[test]
     fn update_from_args_sets_regeneration_health() {
@@ -1421,5 +1617,70 @@ mod tests {
             [("regenerationHealth", ArgValue::Float32(2295.0))].into_iter().collect();
         props.update_from_args(&args, version, &constants);
         assert_eq!(props.regeneration_health(), 2295.0);
+    }
+
+    #[test]
+    fn crew_params_reads_adaptation_field_name_from_protocol() {
+        let version = Version::from_client_exe("15,9,0,13357625");
+        let constants = GameConstants::defaults();
+        let mut fields = HashMap::new();
+        fields.insert("isInAdaptation", ArgValue::Uint8(1));
+        let mut crew = VehicleProps::default();
+        let args: HashMap<&str, ArgValue<'_>> =
+            [("crewModifiersCompactParams", ArgValue::FixedDict(fields))].into_iter().collect();
+        crew.update_from_args(&args, version, &constants);
+        assert_eq!(crew.crew_modifiers_compact_params().is_in_adaptation(), Some(true));
+    }
+
+    #[test]
+    fn crew_skill_update_merges_after_roster_captain_id() {
+        let version = Version::from_client_exe("15,9,0,13357625");
+        let constants = GameConstants::defaults();
+        let skills = ArgValue::Array(vec![
+            ArgValue::Array(vec![]),
+            ArgValue::Array(vec![ArgValue::Uint8(2), ArgValue::Uint8(9)]),
+            ArgValue::Array(vec![]),
+            ArgValue::Array(vec![]),
+            ArgValue::Array(vec![]),
+            ArgValue::Array(vec![]),
+        ]);
+        let mut fields = HashMap::new();
+        fields.insert("learnedSkills", skills);
+        fields.insert("paramsId", ArgValue::Uint32(123));
+        let mut vehicle_props = VehicleProps::default();
+        let args: HashMap<&str, ArgValue<'_>> =
+            [("crewModifiersCompactParams", ArgValue::FixedDict(fields))].into_iter().collect();
+        vehicle_props.update_from_args(&args, version, &constants);
+
+        let mut initial_props = VehicleProps::default();
+        let initial_fields = HashMap::from([("isInAdaptation", ArgValue::Uint8(1))]);
+        let initial_args: HashMap<&str, ArgValue<'_>> =
+            [("crewModifiersCompactParams", ArgValue::FixedDict(initial_fields))].into_iter().collect();
+        initial_props.update_from_args(&initial_args, version, &constants);
+        let mut roster_crew = initial_props.crew_modifiers_compact_params().clone();
+        roster_crew.set_params_id(GameParamId::from(456u32));
+        roster_crew.merge_from(vehicle_props.crew_modifiers_compact_params());
+
+        assert_eq!(roster_crew.params_id(), Some(GameParamId::from(456u32)));
+        assert_eq!(roster_crew.learned_skills().battleship(), &[2, 9]);
+        assert_eq!(roster_crew.is_in_adaptation(), Some(true));
+    }
+
+    /// `burningFlags` must be read leniently across builds. A strict `Uint16`
+    /// read leaves the mask at 0 on any other integer width, and a zero burn
+    /// mask does not read as "unknown" downstream, it reads as "nothing was
+    /// ever burning" and biases the fire statistic instead of emptying it.
+    #[test]
+    fn burning_flags_accepts_every_integer_width() {
+        let version = Version::default();
+        let constants = GameConstants::defaults();
+        for value in
+            [ArgValue::Uint8(0b0101), ArgValue::Uint16(0b0101), ArgValue::Uint32(0b0101), ArgValue::Int32(0b0101)]
+        {
+            let mut props = VehicleProps::default();
+            let args: HashMap<&str, ArgValue<'_>> = [("burningFlags", value.clone())].into_iter().collect();
+            props.update_from_args(&args, version, &constants);
+            assert_eq!(props.burning_flags(), BurningFlags::new(0b0101), "burningFlags dropped for {value:?}");
+        }
     }
 }

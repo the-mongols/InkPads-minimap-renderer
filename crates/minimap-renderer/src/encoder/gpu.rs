@@ -148,8 +148,8 @@ impl GpuEncoder {
         let (_instance, device, _name) = open_device().context(VideoError::EncoderInit)?;
 
         let input_parameters = VideoParameters {
-            width: NonZeroU32::new(width).expect("non-zero width"),
-            height: NonZeroU32::new(height).expect("non-zero height"),
+            width: NonZeroU32::new(width).ok_or_else(|| report!(VideoError::EncoderInit).attach("width must be non-zero"))?,
+            height: NonZeroU32::new(height).ok_or_else(|| report!(VideoError::EncoderInit).attach("height must be non-zero"))?,
             target_framerate: Rational::from(FPS as u32),
         };
 

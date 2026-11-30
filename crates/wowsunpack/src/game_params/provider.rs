@@ -11,29 +11,10 @@ use itertools::Itertools;
 
 use pickled::HashableValue;
 use pickled::Value;
-use pickled::object::DictObject;
 use pickled::value::Shared;
 #[cfg(feature = "vfs")]
 use tracing::debug;
-
-/// Extension trait that provides dict extraction for both `Value::Dict` and `Value::Object`.
-trait ValueDictExt {
-    fn dict_or_object_dict(&self) -> Option<Shared<pickled::Dict>>;
-}
-
-impl ValueDictExt for Value {
-    fn dict_or_object_dict(&self) -> Option<Shared<pickled::Dict>> {
-        match self {
-            Value::Dict(d) => Some(d.clone()),
-            Value::Object(o) => {
-                let inner = o.inner();
-                let dict_obj = inner.as_any().downcast_ref::<DictObject>()?;
-                Some(Shared::new(dict_obj.state().clone()))
-            }
-            _ => None,
-        }
-    }
-}
+use wows_core::units::DamagePerSecond;
 
 use crate::Rc;
 #[cfg(feature = "vfs")]
@@ -41,7 +22,36 @@ use crate::data::DataFileWithCallback;
 use crate::data::ResourceLoader;
 use crate::data::TranslationKey;
 use crate::error::GameDataError;
+use crate::game_params::convert::ValueDictExt;
+use crate::game_params::convert::base_params_dict;
 use crate::game_params::convert::game_params_to_pickle;
+use crate::game_params::ttx::anti_air::AntiAirAura;
+use crate::game_params::ttx::anti_air::AntiAirComponent;
+use crate::game_params::ttx::anti_air::AntiAirMount;
+use crate::game_params::ttx::anti_air::AuraBand;
+use crate::game_params::ttx::anti_air::FlakBurstCount;
+use crate::game_params::ttx::anti_air::FlakFields;
+use crate::game_params::ttx::anti_air::HitChance;
+use crate::game_params::ttx::anti_air::PrioritySectorPhase;
+use crate::game_params::ttx::components::LauncherDirection;
+use crate::game_params::ttx::components::LauncherDirectionGroup;
+use crate::game_params::ttx::components::LoaderCount;
+use crate::game_params::ttx::components::TorpedoLoaderGroup;
+use crate::game_params::ttx::components::TorpedoLoading;
+use crate::game_params::ttx::model::AmmoCount;
+use crate::game_params::ttx::model::Hp;
+use crate::game_params::ttx::model::Seconds;
+use crate::game_params::ttx::special_abilities::Activation;
+use crate::game_params::ttx::special_abilities::AlternativeAmmo;
+use crate::game_params::ttx::special_abilities::AlternativeFireMode;
+use crate::game_params::ttx::special_abilities::BurstShots;
+use crate::game_params::ttx::special_abilities::CombatInstructions;
+use crate::game_params::ttx::special_abilities::ProgressDecay;
+use crate::game_params::ttx::special_abilities::ProgressEvent;
+use crate::game_params::ttx::special_abilities::ProgressPercent;
+use crate::game_params::ttx::special_abilities::ProgressTrigger;
+use crate::game_types::BuoyancyState;
+use crate::game_types::ChargeCount;
 use crate::game_types::GameParamId;
 use crate::game_types::Vec2;
 use crate::game_types::Vec3;
@@ -56,6 +66,9 @@ pub struct GameMetadataProvider {
     params: GameParams,
     param_id_to_translation_id: HashMap<GameParamId, String>,
     translations: RwLock<Option<Catalog>>,
+    /// Advanced by every [`Self::set_translations`]. Callers caching localized
+    /// strings key on this so an in-place catalog swap invalidates them.
+    translation_epoch: std::sync::atomic::AtomicU64,
     specs: Arc<Vec<EntitySpec>>,
 }
 
@@ -211,7 +224,11 @@ fn build_skill_modifiers(modifiers: &pickled::Dict) -> Vec<CrewSkillModifier> {
     modifiers
         .iter()
         .filter_map(|(modifier_name, modifier_data)| {
-            let modifier_name = modifier_name.string_ref().expect("modifier name is not a string").to_owned();
+            let Some(modifier_name) = modifier_name.string_ref() else {
+                tracing::warn!(?modifier_name, "skipping non-string skill modifier key");
+                return None;
+            };
+            let modifier_name = modifier_name.to_owned();
             let modifier_name = modifier_name.inner();
 
             // Sibling control key, consumed above and not a modifier itself.
@@ -241,6 +258,8 @@ fn build_skill_modifiers(modifiers: &pickled::Dict) -> Vec<CrewSkillModifier> {
                 // Skip dicts that aren't per-species modifier dicts.
                 modifier_data.get(&HashableValue::String("AirCarrier".to_owned().into()))?;
 
+                // Builds that predate a class (e.g. Submarine) omit its key, and no
+                // ship of that class exists there to read the value.
                 let read_species = |key: &str| -> f32 {
                     modifier_data
                         .get(&HashableValue::String(key.to_owned().into()))
@@ -330,23 +349,21 @@ fn build_crew_skills(skills: &pickled::Dict) -> Vec<CrewSkill> {
                     })
                     .unwrap_or_default();
 
-                let heat_interpolator = logic_trigger_data
-                    .get(&pk("heatInterpolator"))
-                    .and_then(|v| v.list_ref())
-                    .map(|list| {
-                        let points = list.inner().iter().filter_map(read_pair_both).map(|[x, y]| (x, y)).collect();
-                        Interpolator::from_points(points)
-                    })
-                    .unwrap_or_default();
-
-                let cooling_interpolator = logic_trigger_data
-                    .get(&pk("coolingInterpolator"))
-                    .and_then(|v| v.list_ref())
-                    .map(|list| {
-                        let points = list.inner().iter().filter_map(read_pair_both).map(|[x, y]| (x, y)).collect();
-                        Interpolator::from_points(points)
-                    })
-                    .unwrap_or_default();
+                // The pairs arrive as a tuple or a list.
+                let read_interpolator = |key: &str| {
+                    let points: Vec<(f32, f32)> = match logic_trigger_data.get(&pk(key))? {
+                        Value::List(list) => {
+                            list.inner().iter().filter_map(read_pair_both).map(|[x, y]| (x, y)).collect()
+                        }
+                        Value::Tuple(tuple) => {
+                            tuple.inner().iter().filter_map(read_pair_both).map(|[x, y]| (x, y)).collect()
+                        }
+                        _ => return None,
+                    };
+                    (!points.is_empty()).then(|| Interpolator::from_points(points))
+                };
+                let heat_interpolator = read_interpolator("heatInterpolator");
+                let cooling_interpolator = read_interpolator("coolingInterpolator");
 
                 CrewSkillLogicTrigger::builder()
                     .maybe_burn_count(game_param_to_type!(logic_trigger_data, "burnCount", Option<usize>))
@@ -360,7 +377,7 @@ fn build_crew_skills(skills: &pickled::Dict) -> Vec<CrewSkill> {
                     // so absence stays None instead of becoming a fake default.
                     .maybe_consumable_type(game_param_to_type!(logic_trigger_data, "consumableType", Option<String>))
                     .maybe_cooling_delay(game_param_to_type!(logic_trigger_data, "coolingDelay", Option<f32>))
-                    .cooling_interpolator(cooling_interpolator)
+                    .maybe_cooling_interpolator(cooling_interpolator)
                     .count_to_modifier(count_to_modifier)
                     .maybe_damage_value(damage_value)
                     .maybe_divider_type(game_param_to_type!(logic_trigger_data, "dividerType", Option<String>))
@@ -369,7 +386,7 @@ fn build_crew_skills(skills: &pickled::Dict) -> Vec<CrewSkill> {
                     .maybe_energy_coeff(game_param_to_type!(logic_trigger_data, "energyCoeff", Option<f32>))
                     .maybe_flood_count(game_param_to_type!(logic_trigger_data, "floodCount", Option<usize>))
                     .maybe_health_factor(game_param_to_type!(logic_trigger_data, "healthFactor", Option<f32>))
-                    .heat_interpolator(heat_interpolator)
+                    .maybe_heat_interpolator(heat_interpolator)
                     .maybe_modifiers(trigger_modifiers)
                     .maybe_trigger_desc_ids(game_param_to_type!(logic_trigger_data, "triggerDescIds", Option<String>))
                     .maybe_trigger_type(game_param_to_type!(logic_trigger_data, "triggerType", Option<String>))
@@ -398,44 +415,54 @@ fn build_crew_skills(skills: &pickled::Dict) -> Vec<CrewSkill> {
             let tier = match skill_data.get(&pk("tier")).and_then(|v| v.dict_or_object_dict()) {
                 Some(tier_data) => {
                     let tier_data = tier_data.inner();
-                    CrewSkillTiers::builder()
-                        .aircraft_carrier(
-                            SkillPointCost::new(game_param_to_type!(tier_data, "AirCarrier", usize) as u8),
+                    let cost = |species: &str| {
+                        u8::try_from(game_param_to_type!(tier_data, species, i64)).ok().map(SkillPointCost::new)
+                    };
+                    (|| {
+                        Some(
+                            CrewSkillTiers::builder()
+                                .aircraft_carrier(cost("AirCarrier")?)
+                                .auxiliary(cost("Auxiliary")?)
+                                .battleship(cost("Battleship")?)
+                                .cruiser(cost("Cruiser")?)
+                                .destroyer(cost("Destroyer")?)
+                                .submarine(cost("Submarine")?)
+                                .build(),
                         )
-                        .auxiliary(SkillPointCost::new(game_param_to_type!(tier_data, "Auxiliary", usize) as u8))
-                        .battleship(SkillPointCost::new(game_param_to_type!(tier_data, "Battleship", usize) as u8))
-                        .cruiser(SkillPointCost::new(game_param_to_type!(tier_data, "Cruiser", usize) as u8))
-                        .destroyer(SkillPointCost::new(game_param_to_type!(tier_data, "Destroyer", usize) as u8))
-                        .submarine(SkillPointCost::new(game_param_to_type!(tier_data, "Submarine", usize) as u8))
-                        .build()
+                    })()
                 }
-                None => {
-                    let t =
-                        skill_data.get(&pk("tier")).and_then(|v| v.i64_ref()).map(|&v| v as usize).unwrap_or_default();
-                    let cost = SkillPointCost::new(t as u8);
-                    CrewSkillTiers::builder()
-                        .aircraft_carrier(cost)
-                        .auxiliary(cost)
-                        .battleship(cost)
-                        .cruiser(cost)
-                        .destroyer(cost)
-                        .submarine(cost)
-                        .build()
-                }
+                None => skill_data
+                    .get(&pk("tier"))
+                    .and_then(|v| v.i64_ref())
+                    .and_then(|&v| u8::try_from(v).ok())
+                    .map(SkillPointCost::new)
+                    .map(|cost| {
+                        CrewSkillTiers::builder()
+                            .aircraft_carrier(cost)
+                            .auxiliary(cost)
+                            .battleship(cost)
+                            .cruiser(cost)
+                            .destroyer(cost)
+                            .submarine(cost)
+                            .build()
+                    }),
             };
+
+            // skillType is the identity learned-skill lists refer to; a skill
+            // without one cannot be matched, so it is not modeled.
+            let skill_type = skill_data.get(&pk("skillType")).and_then(|v| v.i64_ref())?;
+            let skill_type = CrewSkillType::new(u32::try_from(*skill_type).ok()?);
 
             Some(
                 CrewSkill::builder()
                     .internal_name(CrewSkillName::from(skill_name.to_owned()))
                     .can_be_learned(game_param_to_type!(skill_data, "canBeLearned", Option<bool>).unwrap_or_default())
                     .is_epic(game_param_to_type!(skill_data, "isEpic", Option<bool>).unwrap_or_default())
-                    .skill_type(CrewSkillType::new(
-                        game_param_to_type!(skill_data, "skillType", Option<usize>).unwrap_or_default() as u32,
-                    ))
+                    .skill_type(skill_type)
                     .ui_treat_as_trigger(
                         game_param_to_type!(skill_data, "uiTreatAsTrigger", Option<bool>).unwrap_or_default(),
                     )
-                    .tier(tier)
+                    .maybe_tier(tier)
                     .maybe_modifiers(modifiers)
                     .maybe_logic_trigger(logic_trigger)
                     .build(),
@@ -444,13 +471,11 @@ fn build_crew_skills(skills: &pickled::Dict) -> Vec<CrewSkill> {
         .collect()
 }
 
-/// Extract a list-of-strings field, returning empty when the field is absent or
-/// not a string list. Older builds omit some of these list fields entirely.
+/// Extract a list-of-strings field (a list or tuple), returning empty when the
+/// field is absent or not a string sequence. Older builds omit some of these
+/// list fields entirely.
 fn string_list_field(dict: &pickled::Dict, key: &str) -> Vec<String> {
-    dict.get(&HashableValue::String(key.to_owned().into()))
-        .and_then(|value| value.list_ref())
-        .map(|list| list.inner().iter().filter_map(|v| v.string_ref().map(|s| s.inner().to_owned())).collect())
-        .unwrap_or_default()
+    dict.get(&HashableValue::String(key.to_owned().into())).map(read_string_sequence).unwrap_or_default()
 }
 
 fn build_crew_personality(personality: &pickled::Dict) -> CrewPersonality {
@@ -467,10 +492,6 @@ fn build_crew_personality(personality: &pickled::Dict) -> CrewPersonality {
         .can_reset_skills_for_free(
             game_param_to_type!(personality, "canResetSkillsForFree", Option<bool>).unwrap_or_default(),
         )
-        .cost_credits(game_param_to_type!(personality, "costCR", Option<usize>).unwrap_or_default())
-        .cost_elite_xp(game_param_to_type!(personality, "costELXP", Option<usize>).unwrap_or_default())
-        .cost_gold(game_param_to_type!(personality, "costGold", Option<usize>).unwrap_or_default())
-        .cost_xp(game_param_to_type!(personality, "costXP", Option<usize>).unwrap_or_default())
         .maybe_has_custom_background(personality.get(&pk("hasCustomBackground")).and_then(|v| v.bool_ref().copied()))
         .maybe_has_overlay(personality.get(&pk("hasOverlay")).and_then(|v| v.bool_ref().copied()))
         .maybe_has_rank(personality.get(&pk("hasRank")).and_then(|v| v.bool_ref().copied()))
@@ -483,7 +504,10 @@ fn build_crew_personality(personality: &pickled::Dict) -> CrewPersonality {
             personality.get(&pk("peculiarity")).and_then(|v| v.string_ref()).map(|s| s.inner().to_string()),
         )
         .maybe_permissions(personality.get(&pk("permissions")).and_then(|v| v.i64_ref()).map(|&v| v as u32))
-        .person_name(game_param_to_type!(personality, "personName", Option<String>).unwrap_or_default())
+        // An empty personName names no person.
+        .maybe_person_name(
+            game_param_to_type!(personality, "personName", Option<String>).filter(|name| !name.is_empty()),
+        )
         .maybe_subnation(personality.get(&pk("subnation")).and_then(|v| v.string_ref()).map(|s| s.inner().to_string()))
         .tags(
             personality
@@ -498,27 +522,281 @@ fn build_crew_personality(personality: &pickled::Dict) -> CrewPersonality {
         .build()
 }
 
-fn build_ability_category(category_data: &pickled::Dict) -> AbilityCategory {
-    let reload_time =
-        if let Some(reload_time) = category_data.get(&HashableValue::String("reloadTime".to_owned().into())) {
-            if let Some(reload_time) = reload_time.i64_ref() {
-                *reload_time as f32
-            } else {
-                *reload_time.f64_ref().expect("workTime is not a f64") as f32
-            }
-        } else {
-            panic!("could not get reloadTime");
-        };
+/// The string-keyed entries of a dict, sorted by key for a stable order.
+fn sorted_entries(dict: &pickled::Dict) -> Vec<(String, &Value)> {
+    dict.iter()
+        .filter_map(|(key, value)| Some((key.string_ref()?.inner().to_owned(), value)))
+        .sorted_by(|left, right| left.0.cmp(&right.0))
+        .collect()
+}
 
-    let work_time = if let Some(work_time) = category_data.get(&HashableValue::String("workTime".to_owned().into())) {
-        if let Some(work_time) = work_time.i64_ref() {
-            *work_time as f32
-        } else {
-            *work_time.f64_ref().expect("workTime is not a f64") as f32
+/// The `N` of a `level_N` key.
+fn level_number(key: &str) -> Option<u32> {
+    key.strip_prefix("level_")?.parse().ok()
+}
+
+/// `UniqueSkills` of a crew: each talent is an `EventTrigger` holding a
+/// `GameLogicTrigger*` block with its `Activator*` conditions, and the talent
+/// params blocks it applies (Components/UniqueSkills.py `getTalentParams`
+/// takes every params block not named with the trigger prefix).
+fn build_crew_talents(unique_skills: &pickled::Dict) -> Vec<CrewTalent> {
+    sorted_entries(unique_skills)
+        .into_iter()
+        .filter_map(|(id, talent)| {
+            let talent = talent.dict_or_object_dict()?;
+            let talent = talent.inner();
+            // Older builds define talents without isUnlimited, battleGroup or sortIndex.
+            talent.contains_key(&pk("isUnlimited")).then(|| build_crew_talent(id, &talent))
+        })
+        .sorted_by(|left, right| left.sort_index().cmp(&right.sort_index()).then_with(|| left.id().cmp(right.id())))
+        .collect()
+}
+
+fn build_crew_talent(id: String, talent: &pickled::Dict) -> CrewTalent {
+    let mut activators = Vec::new();
+    let mut effects = Vec::new();
+    for (key, value) in sorted_entries(talent) {
+        let Some(block) = value.dict_or_object_dict() else {
+            continue;
+        };
+        let block = block.inner();
+
+        if key.starts_with("GameLogic") {
+            for (part_key, part) in sorted_entries(&block) {
+                if let Some(activator) = part.dict_or_object_dict().filter(|_| part_key.starts_with("Activator")) {
+                    activators.push(build_talent_activator(&activator.inner()));
+                }
+            }
+            continue;
         }
-    } else {
-        panic!("could not get reloadTime");
+
+        if let Some(effect) = build_talent_effect(key, &block) {
+            effects.push(effect);
+        }
+    }
+
+    let allowed_classes = talent
+        .get(&pk("triggerAllowedShips"))
+        .map(read_string_sequence)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|name| Species::from_name(name).known().copied())
+        .collect();
+    // Missing or negative counts are malformed; the panic skips the param
+    // like any other missing required field.
+    let count = |key: &str| -> u32 {
+        let value =
+            talent.get(&pk(key)).and_then(|v| v.i64_ref()).copied().unwrap_or_else(|| panic!("talent has no {key}"));
+        u32::try_from(value).unwrap_or_else(|_| panic!("talent {key} is {value}"))
     };
+    let is_unlimited =
+        talent.get(&pk("isUnlimited")).and_then(|v| v.bool_ref().copied()).expect("talent has no isUnlimited");
+
+    CrewTalent::builder()
+        .id(id)
+        .battle_group(TalentBattleGroup::from_name(&game_param_to_type!(talent, "battleGroup", String)))
+        .sort_index(count("sortIndex"))
+        .maybe_max_activations((!is_unlimited).then(|| count("maxTriggerNum")))
+        .allowed_classes(allowed_classes)
+        .activators(activators)
+        .effects(effects)
+        .build()
+}
+
+fn build_talent_activator(activator: &pickled::Dict) -> TalentActivator {
+    let mut values = Vec::new();
+    let mut levels = Vec::new();
+    let mut parts = Vec::new();
+    for (key, value) in sorted_entries(activator) {
+        if let Some(level) = level_number(&key) {
+            if let Some(overrides) = value.dict_or_object_dict() {
+                levels.push((level, talent_values(&overrides.inner())));
+            }
+            continue;
+        }
+
+        if key.starts_with("ActivatorSub") {
+            if let Some(part) = value.dict_or_object_dict() {
+                let part = part.inner();
+                parts.push(TalentActivatorPart {
+                    kind: game_param_to_type!(part, "type", String),
+                    values: talent_values(&part),
+                    damage_types: string_list_field(&part, "damageTypes"),
+                });
+            }
+            continue;
+        }
+
+        // The talent's `maxTriggerNum` bounds activations.
+        if key == "maxActivations" {
+            continue;
+        }
+
+        if let Some(number) = value_f32(value) {
+            values.push(TalentValue { name: key, value: number });
+        }
+    }
+    levels.sort_by_key(|(level, _)| *level);
+
+    let ribbons = activator
+        .get(&pk("ribbons"))
+        .map(|value| read_sequence(value).iter().filter_map(|value| value.i64_ref().copied()).collect())
+        .unwrap_or_default();
+
+    TalentActivator::builder()
+        .kind(game_param_to_type!(activator, "type", String))
+        .values(values)
+        .levels(levels.into_iter().map(|(_, values)| values).collect())
+        .damage_types(string_list_field(activator, "damageTypes"))
+        .ribbons(ribbons)
+        .parts(parts)
+        .build()
+}
+
+/// The numeric entries of a dict.
+fn talent_values(dict: &pickled::Dict) -> Vec<TalentValue> {
+    sorted_entries(dict)
+        .into_iter()
+        .filter_map(|(name, value)| Some(TalentValue { name, value: value_f32(value)? }))
+        .collect()
+}
+
+/// A talent params block, `None` when it has no integer `uniqueType`.
+fn build_talent_effect(name: String, block: &pickled::Dict) -> Option<TalentEffect> {
+    let effect_type =
+        block.get(&pk("uniqueType")).and_then(|v| v.i64_ref()).and_then(|kind| u32::try_from(*kind).ok())?;
+    let levels = sorted_entries(block)
+        .into_iter()
+        .filter_map(|(key, value)| Some((level_number(&key)?, value.dict_or_object_dict()?)))
+        .sorted_by_key(|(level, _)| *level)
+        .map(|(_, overrides)| talent_effect_values(&overrides.inner()))
+        .collect();
+    let flag = |key: &str| block.get(&pk(key)).and_then(|v| v.bool_ref().copied()).unwrap_or(false);
+
+    Some(
+        TalentEffect::builder()
+            .name(name)
+            .effect_type(TalentEffectType::new(effect_type))
+            .use_ship_tier_as_work_time(flag("useShipTierAsWorkTime"))
+            .scale_regen_with_ship_tier(flag("scaleRegenWithShipTier"))
+            .maybe_buff(game_param_to_type!(block, "buffParamsId", Option<String>).filter(|buff| !buff.is_empty()))
+            .values(talent_effect_values(block))
+            .levels(levels)
+            .build(),
+    )
+}
+
+/// Numeric fields and `modifiers` entries of a talent params block.
+/// `uniqueType` is the block's kind, and the `...UI` copies hold the totals
+/// the client displays, which follow from the levels.
+fn talent_effect_values(block: &pickled::Dict) -> Vec<CrewSkillModifier> {
+    let fields: pickled::Dict = block
+        .iter()
+        .filter(|(key, _)| {
+            key.string_ref().is_some_and(|key| {
+                let key = key.inner();
+                key.as_str() != "uniqueType" && !key.ends_with("UI") && level_number(key).is_none()
+            })
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let mut values = build_skill_modifiers(&fields);
+    if let Some(modifiers) = block.get(&pk("modifiers")).and_then(|v| v.dict_or_object_dict()) {
+        values.extend(build_skill_modifiers(&modifiers.inner()));
+    }
+    values.sort_by(|left, right| left.name().cmp(right.name()));
+
+    values
+}
+
+fn build_buff_drop(param_data: &pickled::Dict) -> BuffDrop {
+    let string = |key: &str| param_data.get(&pk(key)).and_then(|v| v.string_ref()).map(|s| s.inner().to_string());
+    let buffs = param_data
+        .get(&pk("payload"))
+        .and_then(|v| v.dict_or_object_dict())
+        .map(|payload| {
+            sorted_entries(&payload.inner())
+                .into_iter()
+                .filter_map(|(_, item)| {
+                    let item = item.dict_or_object_dict()?;
+                    let name = item.inner().get(&pk("params"))?.string_ref()?.inner().to_string();
+                    Some(name)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    BuffDrop::builder()
+        .maybe_marker_name_active(string("markerNameActive"))
+        .maybe_marker_name_inactive(string("markerNameInactive"))
+        .maybe_sorting(param_data.get(&pk("sorting")).and_then(|v| v.i64_ref()).copied())
+        .maybe_max_buff_level(
+            param_data.get(&pk("maxBuffLevel")).and_then(|v| v.i64_ref()).and_then(|level| u32::try_from(*level).ok()),
+        )
+        .buffs(buffs)
+        .build()
+}
+
+/// The `level` block of a `Modifier` param: every one holds the same full
+/// table of default values, which its level blocks override.
+fn modifier_defaults(params: &pickled::Dict) -> Option<pickled::Dict> {
+    params.values().find_map(|param| {
+        let param = param.dict_or_object_dict()?;
+        let param = param.inner();
+        let species = param.get(&pk(keys::TYPEINFO))?.dict_or_object_dict()?;
+        if species.inner().get(&pk(keys::TYPEINFO_SPECIES))?.string_ref()?.inner().as_str() != "Modifier" {
+            return None;
+        }
+        let defaults = param.get(&pk("level"))?.dict_or_object_dict()?;
+
+        Some(defaults.inner().clone())
+    })
+}
+
+/// A `Modifier` param's blocks, each without the entries equal to
+/// `defaults`. Without defaults every entry is kept.
+fn build_modifier_param(param_data: &pickled::Dict, defaults: Option<&pickled::Dict>) -> ModifierParam {
+    let changed = |block: &pickled::Dict| -> Vec<CrewSkillModifier> {
+        let changed: pickled::Dict = block
+            .iter()
+            .filter(|(key, value)| defaults.and_then(|defaults| defaults.get(key)) != Some(*value))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let mut modifiers = build_skill_modifiers(&changed);
+        modifiers.sort_by(|left, right| left.name().cmp(right.name()));
+
+        modifiers
+    };
+
+    let mut levels: Vec<(u32, Vec<CrewSkillModifier>)> = sorted_entries(param_data)
+        .into_iter()
+        .filter_map(|(key, value)| Some((level_number(&key)?, changed(&value.dict_or_object_dict()?.inner()))))
+        .collect();
+    levels.sort_by_key(|(level, _)| *level);
+    let mut levels: Vec<Vec<CrewSkillModifier>> = levels.into_iter().map(|(_, modifiers)| modifiers).collect();
+    if levels.is_empty()
+        && let Some(block) = param_data.get(&pk("modifier")).and_then(|v| v.dict_or_object_dict())
+    {
+        levels.push(changed(&block.inner()));
+    }
+
+    let classes = param_data
+        .get(&pk("restrictions"))
+        .and_then(|v| v.dict_or_object_dict())
+        .map(|restrictions| string_list_field(&restrictions.inner(), "subtype"))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|name| Species::from_name(name).known().copied())
+        .collect();
+
+    ModifierParam::builder().classes(classes).levels(levels).build()
+}
+
+/// `None` when the category lacks `consumableType` or `reloadTime`, carries a
+/// `lifeCycleType` or `maxCapacity` the client does not define, or is
+/// COUNT_BASED without a valid `numConsumables` and a `workTime`.
+fn build_ability_category(category_data: &pickled::Dict) -> Option<AbilityCategory> {
+    let reload_time = read_float(category_data, "reloadTime")?;
 
     // Detection radius fields. Newer clients nest these under a "logic" sub-object;
     // older ones (e.g. 0.9.x) put them directly on the category. Read from "logic"
@@ -576,28 +854,83 @@ fn build_ability_category(category_data: &pickled::Dict) -> AbilityCategory {
         ability_modifiers = build_skill_modifiers(&modifiers_dict.inner());
     }
 
-    AbilityCategory::builder()
-        .effect_fields(effect_fields)
-        .modifiers(ability_modifiers)
-        .maybe_special_sound_id(game_param_to_type!(category_data, "SpecialSoundID", Option<String>))
-        .consumable_type(game_param_to_type!(category_data, "consumableType", Option<String>).unwrap_or_default())
-        .group(game_param_to_type!(category_data, "group", Option<String>).unwrap_or_default())
-        .icon_id(game_param_to_type!(category_data, "iconIDs", Option<String>).unwrap_or_default())
-        .num_consumables(game_param_to_type!(category_data, "numConsumables", Option<isize>).unwrap_or_default())
-        .preparation_time(game_param_to_type!(category_data, "preparationTime", Option<f32>).unwrap_or_default())
-        .reload_time(reload_time)
-        .work_time(work_time)
-        .maybe_dist_ship(dist_ship)
-        .maybe_dist_torpedo(dist_torpedo)
-        .maybe_hydrophone_wave_radius(hydrophone_wave_radius)
-        .maybe_patrol_radius(patrol_radius)
-        .maybe_regeneration_hp_speed(read_f32("regenerationHPSpeed"))
-        .maybe_regeneration_hp_speed_units(read_f32("regenerationHPSpeedUnits"))
-        .build()
+    // Empty strings mean the field is unused.
+    let logic_string = |key: &str| {
+        logic
+            .as_ref()
+            .and_then(|logic| logic.inner().get(&pk(key)).and_then(|v| v.string_ref()).map(|s| s.inner().to_owned()))
+            .filter(|value| !value.is_empty())
+    };
+    let target_team = tactical
+        .as_ref()
+        .and_then(|tactical| {
+            tactical.inner().get(&pk("targetTeam")).and_then(|v| v.string_ref()).map(|s| s.inner().to_owned())
+        })
+        .filter(|team| !team.is_empty());
+
+    let consumable_type = game_param_to_type!(category_data, "consumableType", Option<String>)?;
+    // The client's ConsumableLifeCycleType default is COUNT_BASED when the
+    // category omits lifeCycleType.
+    let lifecycle = match read_f32("lifeCycleType") {
+        None => count_based_lifecycle(category_data)?,
+        Some(0.0) => count_based_lifecycle(category_data)?,
+        Some(1.0) => time_based_lifecycle(category_data)?,
+        Some(_) => return None,
+    };
+    let group = game_param_to_type!(category_data, "group", Option<String>)
+        .and_then(|group| ConsumableGroup::from_game_str(&group));
+    let icon_id = game_param_to_type!(category_data, "iconIDs", Option<String>).filter(|icon| !icon.is_empty());
+
+    Some(
+        AbilityCategory::builder()
+            .maybe_buff(logic_string("buff"))
+            .maybe_buff_on_self(logic_string("buffOnSelf"))
+            .maybe_target_team(target_team)
+            .effect_fields(effect_fields)
+            .modifiers(ability_modifiers)
+            .maybe_special_sound_id(game_param_to_type!(category_data, "SpecialSoundID", Option<String>))
+            .consumable_type(consumable_type)
+            .maybe_group(group)
+            .maybe_icon_id(icon_id)
+            .lifecycle(lifecycle)
+            .maybe_preparation_time(read_float(category_data, "preparationTime"))
+            .reload_time(reload_time)
+            .maybe_dist_ship(dist_ship)
+            .maybe_dist_torpedo(dist_torpedo)
+            .maybe_hydrophone_wave_radius(hydrophone_wave_radius)
+            .maybe_patrol_radius(patrol_radius)
+            .maybe_regeneration_hp_speed(read_f32("regenerationHPSpeed"))
+            .maybe_regeneration_hp_speed_units(read_f32("regenerationHPSpeedUnits"))
+            .build(),
+    )
+}
+
+/// `None` without a `numConsumables` the client defines or a `workTime`.
+fn count_based_lifecycle(category_data: &pickled::Dict) -> Option<ConsumableLifecycle> {
+    let charges = ChargeCount::from_game_params(game_param_to_type!(category_data, "numConsumables", Option<i64>)?)?;
+    let work_time = read_float(category_data, "workTime")?;
+
+    Some(ConsumableLifecycle::CountBased { charges, work_time })
+}
+
+/// Absent fields take the defaults of the client's `TimeBasedConsumable`
+/// schema class: an unlimited pool, a 10 s shortest activation and no
+/// refill. `None` for a `maxCapacity` the client does not define.
+fn time_based_lifecycle(category_data: &pickled::Dict) -> Option<ConsumableLifecycle> {
+    let capacity = match read_float(category_data, "maxCapacity") {
+        Some(value) => ConsumableCapacity::from_game_params(value)?,
+        None => ConsumableCapacity::Unlimited,
+    };
+
+    Some(ConsumableLifecycle::TimeBased {
+        capacity,
+        min_work_time: read_float(category_data, "minWorkTime").unwrap_or(10.0),
+        capacity_regen_coeff: read_float(category_data, "capacityRegenCoeff").unwrap_or(0.0),
+    })
 }
 
 fn build_ability(ability_data: &pickled::Dict) -> Ability {
-    let test_key = HashableValue::String("numConsumables".to_string().into());
+    let test_key = HashableValue::String("consumableType".to_string().into());
     let categories: HashMap<String, AbilityCategory> =
         HashMap::from_iter(ability_data.iter().filter_map(|(key, value)| {
             // GameParams pickled categories arrive as either Value::Dict or
@@ -605,17 +938,19 @@ fn build_ability(ability_data: &pickled::Dict) -> Ability {
             // and was dropping every Ability variant on the floor.
             let dict = value.dict_or_object_dict()?;
             let inner = dict.inner();
-            if inner.contains_key(&test_key) {
-                Some((key.string_ref().unwrap().inner().to_owned(), build_ability_category(&inner)))
-            } else {
-                None
+            if !inner.contains_key(&test_key) {
+                return None;
             }
+            let name = key.string_ref().unwrap().inner().to_owned();
+            let Some(category) = build_ability_category(&inner) else {
+                tracing::warn!(category = %name, "ability category lacks a valid reloadTime, lifeCycleType or charge pool");
+                return None;
+            };
+            Some((name, category))
         }));
 
     Ability::builder()
         .can_buy(game_param_to_type!(ability_data, "canBuy", bool))
-        .cost_credits(game_param_to_type!(ability_data, "costCR", isize))
-        .cost_gold(game_param_to_type!(ability_data, "costGold", isize))
         .is_free(game_param_to_type!(ability_data, "freeOfCharge", bool))
         .categories(categories)
         .build()
@@ -629,6 +964,407 @@ fn pk(key: &str) -> HashableValue {
 /// Helper: read a float from a pickled dict, accepting both f64 and i64.
 fn read_float(dict: &pickled::Dict, key: &str) -> Option<f32> {
     dict.get(&pk(key)).and_then(|v| v.f64_ref().map(|f| *f as f32).or_else(|| v.i64_ref().map(|i| *i as f32)))
+}
+
+/// Helper: read a nonzero price. GameParams writes `0` for "not sold for this
+/// currency", which is absence rather than a free item.
+fn read_price(dict: &pickled::Dict, key: &str) -> Option<u64> {
+    let value = dict.get(&pk(key))?;
+    let price = value.i64_ref().copied().or_else(|| value.f64_ref().map(|f| *f as i64))?;
+
+    u64::try_from(price).ok().filter(|price| *price > 0)
+}
+
+/// Helper: read every string from a pickled list or tuple value.
+fn read_string_sequence(val: &Value) -> Vec<String> {
+    let strings = |items: &[Value]| -> Vec<String> {
+        items.iter().filter_map(|v| v.string_ref().map(|s| s.inner().clone())).collect()
+    };
+
+    if let Some(list) = val.list_ref() {
+        strings(&list.inner())
+    } else if let Some(tuple) = val.tuple_ref() {
+        strings(tuple.inner())
+    } else {
+        Vec::new()
+    }
+}
+
+/// Helper: the items of a pickled list or tuple value.
+fn read_sequence(val: &Value) -> Vec<Value> {
+    if let Some(list) = val.list_ref() {
+        list.inner().to_vec()
+    } else if let Some(tuple) = val.tuple_ref() {
+        tuple.inner().to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Launcher groups of a torpedo component (`groups`, `loaders`,
+/// `groupsDirection`), `None` when it groups no launchers. The client picks
+/// its loader-limited reload by `groups` alone (`TorpedoesReloadManagers`).
+fn read_torpedo_loading(component: &pickled::Dict) -> Option<TorpedoLoading> {
+    // `[[groupId, [hardpoint, ...]], ...]`, `[[count, [groupId, ...]], ...]`
+    // and `[[direction, [groupId, ...]], ...]`.
+    let pairs = |key: &str| -> Vec<(Value, Value)> {
+        component
+            .get(&pk(key))
+            .map(read_sequence)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|entry| {
+                let pair = read_sequence(entry);
+                Some((pair.first()?.clone(), pair.get(1)?.clone()))
+            })
+            .collect()
+    };
+
+    let groups: HashMap<i64, Vec<String>> = pairs("groups")
+        .iter()
+        .filter_map(|(id, hardpoints)| Some((*id.i64_ref()?, read_string_sequence(hardpoints))))
+        .collect();
+    if groups.is_empty() {
+        return None;
+    }
+
+    let hardpoints = |ids: &Value| -> Vec<String> {
+        read_sequence(ids).iter().filter_map(|id| groups.get(id.i64_ref()?)).flatten().cloned().collect()
+    };
+    let loader_groups = pairs("loaders")
+        .iter()
+        .filter_map(|(count, ids)| {
+            let loaders = LoaderCount(u32::try_from(*count.i64_ref()?).ok()?);
+            Some(TorpedoLoaderGroup { loaders, hardpoints: hardpoints(ids) })
+        })
+        .collect();
+    let directions = pairs("groupsDirection")
+        .iter()
+        .filter_map(|(direction, ids)| {
+            let direction = LauncherDirection::from_game_str(direction.string_ref()?.inner());
+            Some(LauncherDirectionGroup { direction, hardpoints: hardpoints(ids) })
+        })
+        .collect();
+
+    Some(TorpedoLoading { loader_groups, directions })
+}
+
+/// Combat Instructions of a `specials` component (its `RageMode` section),
+/// `None` when it has none.
+fn read_combat_instructions(specials: &pickled::Dict) -> Option<CombatInstructions> {
+    let section = specials.get(&pk(keys::RAGE_MODE))?.dict_or_object_dict()?;
+    let section = section.inner();
+
+    // The `RageMode` class default for an absent isAutoUsage is false.
+    let activation = match section.get(&pk("isAutoUsage")).and_then(|value| value.bool_ref().copied()) {
+        Some(true) => Activation::Automatic,
+        Some(false) | None => Activation::Manual,
+    };
+    // A zero boostPreparation readies the ability as the meter fills.
+    let preparation = read_float(&section, "boostPreparation").filter(|time| *time > 0.0).map(Seconds::from);
+    let decay = match (
+        read_float(&section, "decrementDelay"),
+        read_float(&section, "decrementCount"),
+        read_float(&section, "decrementPeriod"),
+    ) {
+        (Some(delay), Some(loss), Some(period)) if loss > 0.0 => Some(ProgressDecay {
+            delay: Seconds::from(delay),
+            loss: ProgressPercent(loss),
+            period: Seconds::from(period),
+        }),
+        _ => None,
+    };
+    let modifiers = section
+        .get(&pk("modifiers"))
+        .and_then(|value| value.dict_or_object_dict())
+        .map(|modifiers| build_skill_modifiers(&modifiers.inner()))
+        .unwrap_or_default();
+
+    // The client reads every `GameLogicTrigger*` child, in name order
+    // (Components/GameLogicTriggers.py).
+    let mut trigger_names: Vec<String> = section
+        .keys()
+        .filter_map(|key| key.string_ref().map(|name| name.inner().clone()))
+        .filter(|name| name.starts_with("GameLogicTrigger"))
+        .collect();
+    trigger_names.sort();
+    let triggers = trigger_names
+        .iter()
+        .filter_map(|name| section.get(&pk(name))?.dict_or_object_dict())
+        .filter_map(|trigger| read_progress_trigger(&trigger.inner()))
+        .collect();
+
+    Some(CombatInstructions {
+        name: read_string(&section, "rageModeName").filter(|name| !name.is_empty()),
+        activation,
+        duration: read_float(&section, "boostDuration").map(Seconds::from),
+        preparation,
+        decay,
+        modifiers,
+        triggers,
+    })
+}
+
+/// One trigger of a `RageMode` section, `None` unless its first action adds
+/// meter progress, as the client lists them (`RageModeSystem.buildRageModeTrigger`).
+fn read_progress_trigger(trigger: &pickled::Dict) -> Option<ProgressTrigger> {
+    let child = |prefix: &str| -> Option<pickled::Dict> {
+        let mut names: Vec<String> = trigger
+            .keys()
+            .filter_map(|key| key.string_ref().map(|name| name.inner().clone()))
+            .filter(|name| name.to_ascii_lowercase().starts_with(prefix))
+            .collect();
+        names.sort();
+        let first = trigger.get(&pk(names.first()?))?.dict_or_object_dict()?;
+
+        Some(first.inner().clone())
+    };
+    let action = child("action")?;
+    if read_string(&action, "type").as_deref() != Some("RageModeProgressAction") {
+        return None;
+    }
+    let activator = child("activator")?;
+
+    let ids = |key: &str| -> Vec<i64> {
+        activator
+            .get(&pk(key))
+            .map(read_sequence)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|value| value.i64_ref().copied())
+            .collect()
+    };
+    let kind = read_string(&activator, "type")?;
+    let event = match kind.as_str() {
+        "RibbonActivator" => ProgressEvent::Ribbon { ribbons: ids("ribbons"), sub_ribbons: ids("subRibbons") },
+        "PotentialDamageActivator" => {
+            ProgressEvent::PotentialDamage { per: Hp::from(read_float(&activator, "potentialDamageShift")?) }
+        }
+        "TimerActivator" => ProgressEvent::Timer {
+            period: Seconds::from(read_float(&activator, "duration")?),
+            repeating: activator.get(&pk("isRepeating")).and_then(|value| value.bool_ref().copied()).unwrap_or(false),
+        },
+        "ConsumableUseActivator" => ProgressEvent::ConsumableUse {
+            consumables: activator.get(&pk("trackedConsumables")).map(read_string_sequence).unwrap_or_default(),
+        },
+        "AdjustmentShotActivator" => {
+            ProgressEvent::AdjustmentShot { radius: Meters::from(read_float(&activator, "radius")?) }
+        }
+        "VisibilityChangedActivator" => ProgressEvent::VisibilityChanged {
+            visible: activator.get(&pk("isVisible")).and_then(|value| value.bool_ref().copied())?,
+        },
+        _ => ProgressEvent::Other { activator: kind },
+    };
+
+    Some(ProgressTrigger {
+        // GameParams writes progressName "default" when the activator type names the trigger.
+        progress_name: read_string(&action, "progressName").filter(|name| !name.is_empty() && name != "default"),
+        gain: ProgressPercent(read_float(&action, "progress")?),
+        event,
+        // An activator without requiredCount advances on every event.
+        required_count: read_float(&activator, "requiredCount").map_or(1, |count| count as u32),
+        // GameParams writes a negative maxActivations, like an absent one, for no limit.
+        max_activations: read_float(&activator, "maxActivations")
+            .filter(|count| *count >= 0.0)
+            .map(|count| count as u32),
+        starts_enabled: trigger.get(&pk("startEnabled")).and_then(|value| value.bool_ref().copied()).unwrap_or(true),
+    })
+}
+
+/// The alternative fire mode of an artillery component, `None` when it has
+/// none.
+fn read_alternative_fire(artillery: &pickled::Dict) -> Option<AlternativeFireMode> {
+    let section = artillery.get(&pk(keys::SWITCHABLE_MODE_ARTILLERY))?.dict_or_object_dict()?;
+    let section = section.inner();
+
+    let pool: HashMap<String, i64> = section
+        .get(&pk("secondaryAmmoPool"))
+        .and_then(|value| value.dict_or_object_dict())
+        .map(|pool| {
+            pool.inner()
+                .iter()
+                .filter_map(|(name, count)| Some((name.string_ref()?.inner().clone(), *count.i64_ref()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    // An entry whose pool count the client does not define is dropped.
+    let ammo = section
+        .get(&pk("secondaryAmmoList"))
+        .map(read_string_sequence)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|name| {
+            // GameParams writes -1 for an unlimited pool.
+            let limit = match pool.get(&name).copied() {
+                None => None,
+                Some(-1) => Some(AmmoCount::Infinite),
+                Some(count) => Some(AmmoCount::Finite(u32::try_from(count).ok()?)),
+            };
+            Some(AlternativeAmmo { name, limit })
+        })
+        .collect();
+    let modifiers = section
+        .get(&pk("modifiers"))
+        .and_then(|value| value.dict_or_object_dict())
+        .map(|modifiers| build_skill_modifiers(&modifiers.inner()))
+        .unwrap_or_default();
+
+    Some(AlternativeFireMode {
+        shots: BurstShots(u32::try_from(*section.get(&pk("shotsCount"))?.i64_ref()?).ok()?),
+        shot_interval: Seconds::from(read_float(&section, "burstReloadTime")?),
+        full_reload: Seconds::from(read_float(&section, "fullReloadTime")?),
+        modifiers,
+        ammo,
+    })
+}
+
+/// The squadron auras and priority sector of an AA, secondary or main battery
+/// component, `None` when it has neither. An aura is a dict with a `type` of
+/// `near`, `medium` or `far` (`AirDefenseAuraType`); one aimed at missiles
+/// (`targetType` 1) is left out. An aura missing a field the client requires
+/// (`AirDefense.py:353-374`) is malformed and left out.
+fn read_anti_air(component: &pickled::Dict) -> Option<AntiAirComponent> {
+    /// `AirDefenseAuraTargetType.SQUADRON` (`m63fc2621.py:260`).
+    const SQUADRON: f32 = 0.0;
+
+    let count = |dict: &pickled::Dict, key: &str| {
+        read_float(dict, key).filter(|count| *count >= 0.0 && count.fract() == 0.0).map(|count| count as u32)
+    };
+    let mount = |hardpoint: &str| {
+        let gun = component.get(&pk(hardpoint))?.dict_or_object_dict()?;
+        let gun = gun.inner();
+
+        Some(AntiAirMount {
+            hardpoint: hardpoint.to_owned(),
+            gun: read_string(&gun, "name")?,
+            caliber: read_float(&gun, keys::BARREL_DIAMETER).map(|diameter| Meters::new(diameter).to_mm()),
+            barrels: count(&gun, keys::NUM_BARRELS),
+        })
+    };
+
+    let mut auras = Vec::new();
+    for (key, value) in component.iter() {
+        let Some(name) = key.string_ref().map(|name| name.inner().clone()) else {
+            continue;
+        };
+        let Some(aura) = value.dict_or_object_dict() else {
+            continue;
+        };
+        let aura = aura.inner();
+        let Some(band) = read_string(&aura, "type").as_deref().and_then(AuraBand::from_game_str) else {
+            continue;
+        };
+        if read_float(&aura, "targetType").is_some_and(|target| target != SQUADRON) {
+            continue;
+        }
+        let (Some(area_damage), Some(period), Some(hit_chance), Some(min_distance), Some(max_distance)) = (
+            read_float(&aura, "areaDamage"),
+            read_float(&aura, "areaDamagePeriod"),
+            read_float(&aura, "hitChance"),
+            read_float(&aura, "minDistance"),
+            read_float(&aura, "maxDistance"),
+        ) else {
+            continue;
+        };
+        let double = |key: &str| {
+            aura.get(&pk(key))
+                .and_then(|value| value.f64_ref().copied().or_else(|| value.i64_ref().map(|int| *int as f64)))
+        };
+        let Some(area_dps) = double("areaDamage")
+            .zip(double("areaDamagePeriod"))
+            .filter(|(_, period)| *period > 0.0)
+            .map(|(damage, period)| DamagePerSecond::new((damage / period).round() as f32))
+        else {
+            continue;
+        };
+
+        let flak = read_float(&aura, "bubbleDamage").filter(|damage| *damage > 0.0).and_then(|damage| {
+            Some(FlakFields {
+                damage_per_tick: Hp::from(damage),
+                inner: FlakBurstCount(count(&aura, "innerBubbleCount")?),
+                outer: FlakBurstCount(count(&aura, "outerBubbleCount")?),
+                radius: BigWorldDistance::from(read_float(&aura, "bubbleRadius")?),
+                inner_zone: BigWorldDistance::from(read_float(&aura, "innerBubbleZone")?),
+                half_outer_zone: BigWorldDistance::from(read_float(&aura, "halfOuterBubbleZone")?),
+                duration: Seconds::from(read_float(&aura, "bubbleDuration")?),
+            })
+        });
+        let mounts = aura
+            .get(&pk("guns"))
+            .map(read_string_sequence)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|hardpoint| mount(hardpoint))
+            .collect();
+
+        auras.push(AntiAirAura {
+            name,
+            band,
+            area_damage: Hp::from(area_damage),
+            area_damage_period: Seconds::from(period),
+            area_dps,
+            hit_chance: HitChance(hit_chance),
+            min_distance: Meters::new(min_distance),
+            max_distance: Meters::new(max_distance),
+            // The client's aura classes default `enableBarrage` to True
+            // (`AuraNear`, `AuraMedium`, `AuraFar`, `m65e88a3f.py:1017-1041`).
+            enable_barrage: aura.get(&pk("enableBarrage")).and_then(|value| value.bool_ref().copied()).unwrap_or(true),
+            flak,
+            mounts,
+        });
+    }
+    // By key, so the order does not depend on dict order.
+    auras.sort_by(|left, right| left.name.cmp(&right.name));
+
+    let priority_sector_phases: Vec<PrioritySectorPhase> = component
+        .get(&pk("prioritySectorPhases"))
+        .map(read_sequence)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|phase| {
+            let phase = read_sequence(phase);
+            Some(PrioritySectorPhase {
+                duration: Seconds::from(read_number(phase.first()?)?),
+                start_damage: read_number(phase.get(2)?)?,
+                strength_from: read_number(phase.get(3)?)?,
+                strength_to: read_number(phase.get(4)?)?,
+            })
+        })
+        .collect();
+    if auras.is_empty() && priority_sector_phases.is_empty() {
+        return None;
+    }
+
+    Some(AntiAirComponent {
+        auras,
+        priority_sector_cooldown: read_float(component, "prioritySectorCooldown").map(Seconds::from),
+        priority_sector_phases,
+    })
+}
+
+/// Port price and research links from a ship's `ShipUpgradeInfo` dict.
+fn read_ship_research(upgrade_info: &pickled::Dict) -> super::types::ShipResearch {
+    let mut next_ships: Vec<String> = upgrade_info
+        .values()
+        .filter_map(|module| module.dict_or_object_dict())
+        .flat_map(|module| module.inner().get(&pk(keys::NEXT_SHIPS)).map(read_string_sequence).unwrap_or_default())
+        .collect();
+    next_ships.sort();
+    next_ships.dedup();
+
+    let required_ship = upgrade_info
+        .get(&pk("requiredShip"))
+        .and_then(|v| v.string_ref())
+        .map(|s| s.inner().clone())
+        .filter(|s| !s.is_empty());
+
+    super::types::ShipResearch::builder()
+        .maybe_cost_credits(read_price(upgrade_info, "costCR").map(super::types::Credits::new))
+        .maybe_cost_doubloons(read_price(upgrade_info, "costGold").map(super::types::Doubloons::new))
+        .maybe_cost_xp(read_price(upgrade_info, "costXP").map(super::types::Experience::new))
+        .next_ships(next_ships)
+        .maybe_required_ship(required_ship)
+        .build()
 }
 
 /// Helper: extract first string from a pickled list value.
@@ -648,6 +1384,46 @@ fn read_all_strings(val: &Value) -> Vec<String> {
 /// Helper: read a string value from a pickled dict.
 fn read_string(dict: &pickled::Dict, key: &str) -> Option<String> {
     dict.get(&pk(key)).and_then(|v| v.string_ref()).map(|s| s.inner().to_string())
+}
+
+/// Read a list-or-tuple of strings into a `Vec<String>` (empty for other types).
+fn read_string_seq(val: &Value) -> Vec<String> {
+    let items = if let Some(l) = val.list_ref() {
+        l.inner().to_vec()
+    } else if let Some(t) = val.tuple_ref() {
+        t.inner().to_vec()
+    } else {
+        return Vec::new();
+    };
+    items.iter().filter_map(|v| v.string_ref().map(|s| s.inner().clone())).collect()
+}
+
+/// Parse a string-keyed dict of string lists, such as `customMiscs` (preset
+/// name -> misc names) or a `customSkeletonExtenders` preset (section ->
+/// extender paths).
+fn parse_custom_miscs(dict: &pickled::Dict) -> HashMap<String, Vec<String>> {
+    dict.iter()
+        .filter_map(|(k, v)| {
+            let key = k.string_ref()?.inner().clone();
+            Some((key, read_string_seq(v)))
+        })
+        .collect()
+}
+
+/// Parse a `peculiarityModels` dict (stock model path -> replacement model path),
+/// sorted so the result does not depend on dict order.
+fn parse_peculiarity_models(dict: &pickled::Dict) -> Vec<PeculiarityModel> {
+    let mut models: Vec<PeculiarityModel> = dict
+        .iter()
+        .filter_map(|(k, v)| {
+            let stock = k.string_ref()?.inner().clone();
+            let replacement = v.string_ref()?.inner().clone();
+            (!stock.is_empty() && !replacement.is_empty()).then_some(PeculiarityModel { stock, replacement })
+        })
+        .collect();
+    models.sort();
+
+    models
 }
 
 fn value_f32(v: &Value) -> Option<f32> {
@@ -678,29 +1454,31 @@ fn read_pair_both(v: &Value) -> Option<[f32; 2]> {
     }
 }
 
+/// Read a 3-element float triple from a list-or-tuple value.
+fn read_vec3_value(elem: &Value) -> Option<[f32; 3]> {
+    if let Some(l) = elem.list_ref() {
+        let g = l.inner();
+        if g.len() != 3 {
+            return None;
+        }
+        Some([value_f32(&g[0])?, value_f32(&g[1])?, value_f32(&g[2])?])
+    } else if let Some(t) = elem.tuple_ref() {
+        let s = t.inner();
+        if s.len() != 3 {
+            return None;
+        }
+        Some([value_f32(&s[0])?, value_f32(&s[1])?, value_f32(&s[2])?])
+    } else {
+        None
+    }
+}
+
 /// Read a 3-element float triple from the element at `idx` of a nested list-or-tuple.
 fn read_vec3_at(v: &Value, idx: usize) -> Option<[f32; 3]> {
-    fn triple(elem: &Value) -> Option<[f32; 3]> {
-        if let Some(l) = elem.list_ref() {
-            let g = l.inner();
-            if g.len() != 3 {
-                return None;
-            }
-            Some([value_f32(&g[0])?, value_f32(&g[1])?, value_f32(&g[2])?])
-        } else if let Some(t) = elem.tuple_ref() {
-            let s = t.inner();
-            if s.len() != 3 {
-                return None;
-            }
-            Some([value_f32(&s[0])?, value_f32(&s[1])?, value_f32(&s[2])?])
-        } else {
-            None
-        }
-    }
     if let Some(l) = v.list_ref() {
-        triple(l.inner().get(idx)?)
+        read_vec3_value(l.inner().get(idx)?)
     } else if let Some(t) = v.tuple_ref() {
-        triple(t.inner().get(idx)?)
+        read_vec3_value(t.inner().get(idx)?)
     } else {
         None
     }
@@ -720,6 +1498,98 @@ fn read_flood_prob(hull_data: &pickled::Dict) -> Option<f32> {
     }
 }
 
+/// Read hull `burnNodes`: a list or tuple of `(probability, damage, duration)`
+/// triples, one per fire section. Returns empty when the key is absent so callers
+/// can tell "no sections known" from "four sections"; there is no correct default.
+fn read_burn_nodes(hull_data: &pickled::Dict) -> Vec<crate::game_params::ttx::components::BurnNode> {
+    read_node_triples(hull_data, keys::BURN_NODES)
+        .into_iter()
+        .map(|t| crate::game_params::ttx::components::BurnNode {
+            probability: t[0],
+            damage_per_sec: crate::game_params::ttx::model::Percent::from(t[1]),
+            duration: crate::game_params::ttx::model::Seconds::from(t[2]),
+        })
+        .collect()
+}
+
+/// Read hull `floodNodes`: `(torpedo damage coefficient, damage, duration)`
+/// triples, one per flooding section.
+fn read_flood_nodes(hull_data: &pickled::Dict) -> Vec<crate::game_params::ttx::components::FloodNode> {
+    read_node_triples(hull_data, keys::FLOOD_NODES)
+        .into_iter()
+        .map(|t| crate::game_params::ttx::components::FloodNode {
+            torpedo_damage_coeff: t[0],
+            damage_per_sec: crate::game_params::ttx::model::Percent::from(t[1]),
+            duration: crate::game_params::ttx::model::Seconds::from(t[2]),
+        })
+        .collect()
+}
+
+/// The hull sections of a hull component: its entries whose `hlType` is a hull
+/// section type, sorted by name.
+fn read_hull_hit_locations(hull_data: &pickled::Dict) -> Vec<crate::game_params::ttx::components::HullHitLocation> {
+    use crate::game_params::ttx::components::HullHitLocation;
+    use crate::game_params::ttx::components::HullSectionType;
+
+    let mut sections: Vec<HullHitLocation> = hull_data
+        .iter()
+        .filter_map(|(key, value)| {
+            let name = key.string_ref()?.inner().to_string();
+            let section = value.dict_or_object_dict()?;
+            let section = section.inner();
+            let section_type = HullSectionType::from_hl_type(&read_string(&section, keys::HL_TYPE)?)?;
+            Some(HullHitLocation {
+                name,
+                section_type,
+                max_hp: read_float(&section, keys::MAX_HP).map(crate::game_params::ttx::model::Hp::from),
+                parent: read_string(&section, keys::PARENT_HL),
+                volume_coeff: read_float(&section, keys::VOLUME_COEFF),
+                regenerated_hp_part: read_float(&section, keys::REGENERATED_HP_PART),
+                enhanced_regenerated_hp_part: read_float(&section, keys::ENHANCED_REGENERATED_HP_PART),
+            })
+        })
+        .collect();
+    sections.sort_by(|left, right| left.name.cmp(&right.name));
+
+    sections
+}
+
+/// The float triples of a hull node list. Returns empty when the key is absent.
+fn read_node_triples(hull_data: &pickled::Dict, key: &str) -> Vec<[f32; 3]> {
+    let Some(value) = hull_data.get(&pk(key)) else {
+        return Vec::new();
+    };
+
+    if let Some(l) = value.list_ref() {
+        node_triples(l.inner().as_slice(), key)
+    } else if let Some(t) = value.tuple_ref() {
+        node_triples(t.inner().as_slice(), key)
+    } else {
+        tracing::warn!(key, "hull node list is neither a list nor a tuple");
+        Vec::new()
+    }
+}
+
+/// All or nothing: the length of the result is the hull's section count, so
+/// dropping one unreadable triple would silently turn a four-section hull into a
+/// three-section one for every consumer downstream.
+fn node_triples(entries: &[Value], key: &str) -> Vec<[f32; 3]> {
+    let mut nodes = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(t) = read_vec3_value(entry) else {
+            tracing::warn!(
+                key,
+                entries = entries.len(),
+                "hull node is not a float triple; treating the hull as having none"
+            );
+            return Vec::new();
+        };
+        nodes.push(t);
+    }
+
+    nodes
+}
+
 /// Read the submarine `SubmarineBattery` sub-object's `capacity` and `regenRate`
 /// (PreprocessedHull.py:23-30). `None` for hulls without the sub-object (non-subs).
 fn read_submarine_battery(hull_data: &pickled::Dict) -> (Option<f32>, Option<f32>) {
@@ -736,6 +1606,65 @@ fn read_visibility_by_periscope(hull_data: &pickled::Dict) -> Option<f32> {
     let dict = hull_data.get(&pk(keys::VISIBILITY_FACTORS_BY_SUBMARINE)).and_then(|v| v.dict_or_object_dict())?;
     let dict = dict.inner();
     read_float(&dict, keys::VISIBILITY_PERISCOPE)
+}
+
+/// Whether the hull can leave the surface. Every hull carries `buoyancyStates`;
+/// the port reads them only when `maxBuoyancyLevel` is nonzero
+/// (FactoryUnderwaterMobility.py:7, PreprocessedHull.py:36).
+fn can_dive(hull_data: &pickled::Dict) -> bool {
+    read_float(hull_data, keys::MAX_BUOYANCY_LEVEL).is_some_and(|level| level != 0.0)
+}
+
+/// Read `buoyancyStates`: per depth state `[[top, bottom], speed coefficient,
+/// transition time]` (BuoyancyOwner.py:94). Ordered by depth state. Empty
+/// for hulls that cannot dive.
+fn read_depth_speed_coefs(hull_data: &pickled::Dict) -> Vec<crate::game_params::ttx::components::DepthSpeedCoef> {
+    use wows_core::game_types::BuoyancyState;
+
+    if !can_dive(hull_data) {
+        return Vec::new();
+    }
+    let Some(states) = hull_data.get(&pk(keys::BUOYANCY_STATES)).and_then(|v| v.dict_or_object_dict()) else {
+        return Vec::new();
+    };
+
+    let mut coefs: Vec<crate::game_params::ttx::components::DepthSpeedCoef> = states
+        .inner()
+        .iter()
+        .filter_map(|(key, value)| {
+            let name = key.string_ref()?.inner();
+            let state = match name.as_str() {
+                "SURFACE" => BuoyancyState::Surface,
+                "PERISCOPE" => BuoyancyState::Periscope,
+                "SEMI_DEEP_WATER" => BuoyancyState::SemiDeepWater,
+                "DEEP_WATER" => BuoyancyState::DeepWater,
+                "DEEP_WATER_INVUL" => BuoyancyState::DeepWaterInvul,
+                other => {
+                    tracing::warn!(state = other, "unknown buoyancy state; its speed coefficient is ignored");
+                    return None;
+                }
+            };
+            let speed_coef = if let Some(l) = value.list_ref() {
+                value_f32(l.inner().get(1)?)
+            } else {
+                value_f32(value.tuple_ref()?.inner().get(1)?)
+            }?;
+            Some(crate::game_params::ttx::components::DepthSpeedCoef { state, speed_coef })
+        })
+        .collect();
+    coefs.sort_by_key(|coef| coef.state as u8);
+
+    coefs
+}
+
+/// Read `visibilityCoefGKInSmoke`, the in-smoke detection range.
+/// `None` when absent or at or below `MINIMAL_VALID_VALUE`.
+fn read_visibility_in_smoke(hull_data: &pickled::Dict) -> Option<f32> {
+    // GameParams writes a near-zero placeholder for hulls without an in-smoke
+    // range; the client shows it only above this gate (createVisibilityTTX@140).
+    const MINIMAL_VALID_VALUE: f32 = 0.01;
+
+    read_float(hull_data, keys::VISIBILITY_COEF_GK_IN_SMOKE).filter(|range| *range > MINIMAL_VALID_VALUE)
 }
 
 fn read_ignore_height(v: Option<&Value>) -> bool {
@@ -812,10 +1741,9 @@ fn parse_pitch_dead_zones(mount_dict: &pickled::Dict) -> Vec<[f32; 4]> {
             .filter_map(|entry| {
                 let inner: Vec<f32> = if let Some(l) = entry.list_ref() {
                     l.inner().iter().filter_map(as_f32).collect()
-                } else if let Some(t) = entry.tuple_ref() {
-                    t.inner().iter().filter_map(as_f32).collect()
                 } else {
-                    return None;
+                    let t = entry.tuple_ref()?;
+                    t.inner().iter().filter_map(as_f32).collect()
                 };
                 if inner.len() == 4 { Some([inner[0], inner[1], inner[2], inner[3]]) } else { None }
             })
@@ -831,6 +1759,64 @@ fn parse_pitch_dead_zones(mount_dict: &pickled::Dict) -> Vec<[f32; 4]> {
     } else {
         Vec::new()
     }
+}
+
+/// Reads a two-number `(start, end)` angle pair in degrees.
+fn read_yaw_sector(value: &Value) -> Option<YawSector> {
+    let numbers: Vec<f32> = match value {
+        Value::List(list) => list.inner().iter().filter_map(read_number).collect(),
+        Value::Tuple(tuple) => tuple.inner().iter().filter_map(read_number).collect(),
+        _ => return None,
+    };
+    let [start, end] = numbers.as_slice() else {
+        return None;
+    };
+
+    Some(YawSector::new(Degrees::new(*start), Degrees::new(*end)))
+}
+
+fn read_number(value: &Value) -> Option<f32> {
+    value.f64_ref().map(|float| *float as f32).or_else(|| value.i64_ref().map(|int| *int as f32))
+}
+
+/// Attaches `horizSector`, `deadZone`, `additionalAimSector`, `numBarrels`
+/// and `ammoList` of a mount dict. `horizSector` with equal ends means
+/// unlimited rotation (the client's `limitedRotation` test); a span of a
+/// full turn is unlimited as well. An `additionalAimSector` of zeros is no
+/// start maneuver (the client's `hasAdditionalAimSector`).
+fn with_aiming(mount_point: MountPoint, mount: &pickled::Dict) -> MountPoint {
+    let traverse = mount.get(&pk("horizSector")).and_then(read_yaw_sector).map(|sector| {
+        let span = (sector.end.value() - sector.start.value()).abs();
+        if sector.start == sector.end || span >= 360.0 { Traverse::Unlimited } else { Traverse::Limited(sector) }
+    });
+
+    let dead_zones = match mount.get(&pk("deadZone")) {
+        Some(Value::List(list)) => list.inner().iter().filter_map(read_yaw_sector).collect(),
+        Some(Value::Tuple(tuple)) => tuple.inner().iter().filter_map(read_yaw_sector).collect(),
+        _ => Vec::new(),
+    };
+
+    let aim_offsets = mount
+        .get(&pk("additionalAimSector"))
+        .and_then(read_yaw_sector)
+        .filter(|offsets| offsets.start.value() != 0.0 || offsets.end.value() != 0.0);
+
+    // GameParams stores the count as a float; a fractional or negative count
+    // is malformed and left absent.
+    let num_barrels = read_float(mount, keys::NUM_BARRELS)
+        .filter(|count| *count >= 0.0 && count.fract() == 0.0)
+        .map(|count| count as u32);
+
+    // ammoList can be pickled as a List or a Tuple.
+    let ammo = match mount.get(&pk(keys::AMMO_LIST)) {
+        Some(Value::Tuple(tuple)) => {
+            tuple.inner().iter().filter_map(|value| value.string_ref().map(|name| name.inner().clone())).collect()
+        }
+        Some(value) => read_all_strings(value),
+        None => Vec::new(),
+    };
+
+    mount_point.with_aiming(traverse, dead_zones, aim_offsets, num_barrels, ammo)
 }
 
 /// Parse a raw GameParams armor dict into an [`ArmorMap`].
@@ -894,65 +1880,123 @@ fn extract_mounts(ship_data: &pickled::Dict, component_name: &str) -> Vec<MountP
             // Extract pitchDeadZones: list of [yaw_min, yaw_max, pitch_min, pitch_max].
             let pitch_dead_zones: Vec<[f32; 4]> = parse_pitch_dead_zones(&mount_inner);
 
-            Some(MountPoint::with_armor(key_str.clone(), model_path, mount_armor, species, pitch_dead_zones))
+            // Misc-part selection: a whitelist of node names (`miscFilter`) plus a
+            // preset-keyed extra set (`customMiscs`). Applied when rendering the
+            // mount model's own misc nodes.
+            let misc_filter = mount_inner.get(&pk("miscFilter")).map(read_string_seq).unwrap_or_default();
+            let custom_miscs = mount_inner
+                .get(&pk("customMiscs"))
+                .and_then(|v| v.dict_or_object_dict())
+                .map(|d| parse_custom_miscs(&d.inner()))
+                .unwrap_or_default();
+
+            let mount_point =
+                MountPoint::with_armor(key_str.clone(), model_path, mount_armor, species, pitch_dead_zones)
+                    .with_miscs(misc_filter, custom_miscs)
+                    .with_param(read_mount_param(&mount_inner));
+
+            Some(with_aiming(mount_point, &mount_inner))
         })
         .collect()
 }
 
-/// Parse the trailing decimal digits of a hardpoint name as a sort key.
-/// Mounts without a trailing number sort last (u32::MAX).
-fn hardpoint_number(key: &str) -> u32 {
-    let digits: String = key.chars().rev().take_while(|c| c.is_ascii_digit()).collect::<String>();
-    if digits.is_empty() {
-        return u32::MAX;
+/// The `id`, `index` and `name` a mount carries from its own GameParams entry.
+fn read_mount_param(mount: &pickled::Dict) -> Option<MountParam> {
+    let id = *mount.get(&pk(keys::PARAM_ID))?.i64_ref()?;
+    let index = read_string(mount, keys::PARAM_INDEX)?;
+    let name = read_string(mount, keys::PARAM_NAME)?;
+
+    Some(MountParam::new(GameParamId::from(id), index, name))
+}
+
+/// Every `HP_` mount in any component of a building param, sorted by
+/// hardpoint.
+fn building_mounts(building_data: &pickled::Dict) -> Vec<MountPoint> {
+    let components: Vec<String> =
+        building_data.keys().filter_map(|key| key.string_ref().map(|key| key.inner().to_string())).collect();
+    let mut mounts: Vec<MountPoint> =
+        components.iter().flat_map(|component| extract_mounts(building_data, component)).collect();
+    mounts.sort_by(|a, b| (a.hp_name(), a.model_path()).cmp(&(b.hp_name(), b.model_path())));
+
+    mounts
+}
+
+/// The `deadMesh` of every `HP_` mount in any component of a building param,
+/// sorted and without duplicates.
+fn building_mount_dead_models(building_data: &pickled::Dict) -> Vec<String> {
+    let mut models = Vec::new();
+    for component in building_data.values() {
+        let Some(component) = component.dict_or_object_dict() else {
+            continue;
+        };
+        for (key, mount) in component.inner().iter() {
+            let is_mount = key.string_ref().is_some_and(|key| key.inner().starts_with(keys::HP_PREFIX));
+            let Some(mount) = mount.dict_or_object_dict().filter(|_| is_mount) else {
+                continue;
+            };
+            models.extend(read_string(&mount.inner(), "deadMesh").filter(|path| !path.is_empty()));
+        }
     }
-    let reversed: String = digits.chars().rev().collect();
-    reversed.parse().unwrap_or(u32::MAX)
+    models.sort();
+    models.dedup();
+
+    models
+}
+
+/// Parse the trailing decimal digits of a hardpoint name.
+fn hardpoint_number(key: &str) -> Option<u32> {
+    // ASCII digits are one byte each, so the count is a valid byte offset.
+    let digit_count = key.chars().rev().take_while(|c| c.is_ascii_digit()).count();
+    key[key.len() - digit_count..].parse().ok()
+}
+
+/// `ShipAbilities` or `PlaneAbilities`: per slot in slot order, the
+/// `(ability, category)` choices.
+fn build_ability_slots(abilities_data: &pickled::Dict) -> Vec<Vec<(String, String)>> {
+    abilities_data
+        .iter()
+        .filter_map(|(slot_name, slot_data)| {
+            let _slot_name = slot_name.string_ref().expect("ability slot name is not a string");
+            if slot_data.is_none() {
+                return None;
+            }
+
+            let slot_data = slot_data.dict_or_object_dict().expect("slot data is not a dictionary");
+            let slot_data = slot_data.inner();
+
+            let slot = game_param_to_type!(slot_data, "slot", usize);
+            let abils = game_param_to_type!(slot_data, "abils", &[()]).inner();
+            let abils: Vec<(String, String)> = abils
+                .iter()
+                .map(|abil| {
+                    let map_abil = |abil: &Vec<Value>| {
+                        (
+                            abil[0].string_ref().expect("abil[0] is not a string").inner().clone(),
+                            abil[1].string_ref().expect("abil[1] is not a string").inner().clone(),
+                        )
+                    };
+                    match abil {
+                        Value::Tuple(inner) => map_abil(inner.inner()),
+                        Value::List(inner) => map_abil(&inner.inner()),
+                        _ => panic!("abil is not a list/tuple"),
+                    }
+                })
+                .collect();
+
+            Some((slot, abils))
+        })
+        .sorted_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, abils)| abils)
+        .collect()
 }
 
 fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
     let ability_data = game_param_to_type!(ship_data, keys::SHIP_ABILITIES, Option<HashMap<(), ()>>);
-    let abilities: Option<Vec<Vec<(String, String)>>> = ability_data.map(|abilities_data| {
-        abilities_data
-            .inner()
-            .iter()
-            .filter_map(|(slot_name, slot_data)| {
-                let _slot_name = slot_name.string_ref().expect("ship ability slot name is not a string");
-                if slot_data.is_none() {
-                    return None;
-                }
-
-                let slot_data = slot_data.dict_or_object_dict().expect("slot data is not a dictionary");
-                let slot_data = slot_data.inner();
-
-                let slot = game_param_to_type!(slot_data, "slot", usize);
-                let abils = game_param_to_type!(slot_data, "abils", &[()]).inner();
-                let abils: Vec<(String, String)> = abils
-                    .iter()
-                    .map(|abil| {
-                        let map_abil = |abil: &Vec<Value>| {
-                            (
-                                abil[0].string_ref().expect("abil[0] is not a string").inner().clone(),
-                                abil[1].string_ref().expect("abil[1] is not a string").inner().clone(),
-                            )
-                        };
-                        match abil {
-                            Value::Tuple(inner) => map_abil(inner.inner()),
-                            Value::List(inner) => map_abil(&inner.inner()),
-                            _ => panic!("abil is not a list/tuple"),
-                        }
-                    })
-                    .collect();
-
-                Some((slot, abils))
-            })
-            .sorted_by(|a, b| a.0.cmp(&b.0))
-            // drop the slot
-            .map(|abil| abil.1)
-            .collect()
-    });
+    let abilities: Option<Vec<Vec<(String, String)>>> =
+        ability_data.map(|abilities_data| build_ability_slots(&abilities_data.inner()));
 
     let upgrade_data = game_param_to_type!(ship_data, keys::SHIP_UPGRADE_INFO, HashMap<(), ()>);
+    let research = read_ship_research(&upgrade_data.inner());
     let upgrades: Vec<String> = upgrade_data
         .inner()
         .keys()
@@ -961,6 +2005,9 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
 
     let level = game_param_to_type!(ship_data, "level", u32);
     let group = game_param_to_type!(ship_data, "group", String);
+    let origin_ship = read_string(ship_data, keys::ORIGIN_SHIP_NAME).filter(|name| !name.is_empty());
+    let peculiarity = read_string(ship_data, keys::PECULIARITY)
+        .filter(|peculiarity| !peculiarity.is_empty() && peculiarity != keys::PECULIARITY_DEFAULT);
 
     // Extract hull config data using ShipUpgradeInfo for proper type identification.
     // Each _Hull upgrade in ShipUpgradeInfo maps to specific hull, artillery, and ATBA
@@ -1030,6 +2077,73 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
             );
         }
 
+        // A gun or torpedo upgrade lists one component per hull it fits, in
+        // hull order; a hull mounts the listed one it names as its default or
+        // as an alternative.
+        let component_key = if uc_type == keys::UC_TYPE_TORPEDOES {
+            Some(keys::COMP_TORPEDOES)
+        } else if uc_type == keys::UC_TYPE_ARTILLERY {
+            Some(keys::COMP_ARTILLERY)
+        } else {
+            None
+        };
+        if let Some(component_key) = component_key {
+            let listed = upgrade_dict
+                .get(&pk(keys::COMPONENTS))
+                .and_then(|v| v.dict_or_object_dict())
+                .and_then(|c| c.inner().get(&pk(component_key)).map(read_all_strings))
+                .unwrap_or_default();
+            if component_key == keys::COMP_ARTILLERY {
+                for component in &listed {
+                    if ttx_components.alternative_fire.contains_key(component) {
+                        continue;
+                    }
+                    let Some(data) = ship_data.get(&pk(component)).and_then(|v| v.dict_or_object_dict()) else {
+                        continue;
+                    };
+
+                    if let Some(mode) = read_alternative_fire(&data.inner()) {
+                        ttx_components.alternative_fire.insert(component.clone(), mode);
+                    }
+                }
+            }
+            if !listed.is_empty() {
+                ttx_components.upgrade_components.insert(upgrade_name.clone(), listed);
+            }
+        }
+
+        // Combat Instructions hang off the hull's `specials` component.
+        if uc_type == keys::UC_TYPE_HULL
+            && let Some(specials) = upgrade_dict
+                .get(&pk(keys::COMPONENTS))
+                .and_then(|v| v.dict_or_object_dict())
+                .and_then(|c| c.inner().get(&pk(keys::COMP_SPECIALS)).and_then(read_first_string))
+            && let Some(specials_data) = ship_data.get(&pk(&specials)).and_then(|v| v.dict_or_object_dict())
+            && let Some(instructions) = read_combat_instructions(&specials_data.inner())
+        {
+            ttx_components.combat_instructions.insert(upgrade_name.clone(), instructions);
+        }
+
+        // AA auras sit on the AA, secondary and main battery components any
+        // upgrade lists (`Components/AirDefense.py:51-61`).
+        if let Some(listed) = upgrade_dict.get(&pk(keys::COMPONENTS)).and_then(|v| v.dict_or_object_dict()) {
+            let listed = listed.inner();
+            for key in [keys::COMP_AIR_DEFENSE, keys::COMP_ATBA, keys::COMP_ARTILLERY] {
+                for component in listed.get(&pk(key)).map(read_all_strings).unwrap_or_default() {
+                    if ttx_components.anti_air.contains_key(&component) {
+                        continue;
+                    }
+                    let Some(data) = ship_data.get(&pk(&component)).and_then(|v| v.dict_or_object_dict()) else {
+                        continue;
+                    };
+
+                    if let Some(anti_air) = read_anti_air(&data.inner()) {
+                        ttx_components.anti_air.insert(component, anti_air);
+                    }
+                }
+            }
+        }
+
         // Torpedoes are a standalone _Torpedoes upgrade naming a torpedo component
         // whose HP_AGT_* gun sub-objects are the launchers; read each launcher's
         // base stats and ammo names into the TTX torpedo map.
@@ -1071,6 +2185,25 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
             }
             if !launchers.is_empty() {
                 ttx_components.torpedoes.insert(upgrade_name.clone(), launchers);
+            }
+
+            // Every component the upgrade lists, one per hull it fits.
+            let components = upgrade_dict
+                .get(&pk(keys::COMPONENTS))
+                .and_then(|v| v.dict_or_object_dict())
+                .and_then(|c| c.inner().get(&pk(keys::COMP_TORPEDOES)).map(read_all_strings))
+                .unwrap_or_default();
+            for component in components {
+                if ttx_components.torpedo_loading.contains_key(&component) {
+                    continue;
+                }
+                let Some(data) = ship_data.get(&pk(&component)).and_then(|v| v.dict_or_object_dict()) else {
+                    continue;
+                };
+
+                if let Some(loading) = read_torpedo_loading(&data.inner()) {
+                    ttx_components.torpedo_loading.insert(component, loading);
+                }
             }
         }
 
@@ -1127,6 +2260,7 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
                     upgrade_name.clone(),
                     crate::game_params::ttx::components::ArtilleryComponentStats {
                         max_dist: read_float(&arty_data, keys::MAX_DIST).map(Meters::from),
+                        sigma_count: read_float(&arty_data, keys::SIGMA_COUNT),
                         guns,
                     },
                 );
@@ -1147,10 +2281,11 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
             let atba_data = atba_data.inner();
             let mut guns = Vec::new();
             for (key, val) in atba_data.iter() {
-                let is_gun = key.string_ref().is_some_and(|s| keys::is_secondary_gun_hardpoint(s.inner()));
-                if !is_gun {
+                let Some(hardpoint) =
+                    key.string_ref().map(|s| s.inner()).filter(|name| keys::is_secondary_gun_hardpoint(name))
+                else {
                     continue;
-                }
+                };
                 let Some(gun) = val.dict_or_object_dict() else {
                     continue;
                 };
@@ -1163,7 +2298,7 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
                     Some(val) => read_all_strings(val),
                     None => Vec::new(),
                 };
-                guns.push(crate::game_params::ttx::components::ArtilleryGunStats {
+                let stats = crate::game_params::ttx::components::ArtilleryGunStats {
                     shot_delay: read_float(&gun, keys::SHOT_DELAY).map(crate::game_params::ttx::model::Seconds::from),
                     rotation_speed: gun
                         .get(&pk(keys::ROTATION_SPEED))
@@ -1180,7 +2315,8 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
                     radius_on_max: read_float(&gun, keys::RADIUS_ON_MAX),
                     delim: read_float(&gun, keys::DISPERSION_DELIM),
                     ammo,
-                });
+                };
+                guns.push(crate::game_params::ttx::components::SecondaryGun { hardpoint: hardpoint.clone(), stats });
             }
             if !guns.is_empty() {
                 ttx_components.secondaries.insert(
@@ -1189,25 +2325,126 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
                         // maxDist is stored in KM downstream (PreprocessedATBA.py:30);
                         // keep the raw meters value here and divide at the factory.
                         max_dist: read_float(&atba_data, keys::MAX_DIST).map(Meters::from),
+                        sigma_count: read_float(&atba_data, keys::SIGMA_COUNT),
                         guns,
                     },
                 );
             }
         }
 
-        // Fire control is a standalone _Suo upgrade naming an FC component whose
-        // only displayed stat is maxDistCoef (PreprocessedFireControl.py:7); store
-        // the coef keyed by upgrade name. The artillery factory multiplies it into
-        // main-battery range.
+        // Carrier and hybrid squadrons: each plane-slot upgrade names a component
+        // whose `planes` list holds the aircraft params.
+        if let Some(slot) =
+            crate::game_params::ttx::components::PlaneSlot::ALL.into_iter().find(|slot| slot.uc_type() == uc_type)
+            && let Some(plane_comp) = upgrade_dict
+                .get(&pk(keys::COMPONENTS))
+                .and_then(|v| v.dict_or_object_dict())
+                .and_then(|c| c.inner().get(&pk(slot.component_key())).and_then(read_first_string))
+            && let Some(plane_data) = ship_data.get(&pk(&plane_comp)).and_then(|v| v.dict_or_object_dict())
+        {
+            let planes = plane_data.inner().get(&pk(keys::PLANES)).map(read_string_sequence).unwrap_or_default();
+            if !planes.is_empty() {
+                ttx_components.squadrons.insert(
+                    upgrade_name.clone(),
+                    crate::game_params::ttx::components::SquadronUpgrade { slot, planes, stock: is_stock },
+                );
+            }
+        }
+
+        // Air strikes hang off the hull: its `airSupport` component names the
+        // aircraft in `ammoList`.
+        if uc_type == keys::UC_TYPE_HULL
+            && let Some(support_comp) = upgrade_dict
+                .get(&pk(keys::COMPONENTS))
+                .and_then(|v| v.dict_or_object_dict())
+                .and_then(|c| c.inner().get(&pk(keys::COMP_AIR_SUPPORT)).and_then(read_first_string))
+            && let Some(support_data) = ship_data.get(&pk(&support_comp)).and_then(|v| v.dict_or_object_dict())
+        {
+            let support_data = support_data.inner();
+            let planes = support_data.get(&pk(keys::AMMO_LIST)).map(read_string_sequence).unwrap_or_default();
+            if !planes.is_empty() {
+                ttx_components.air_supports.insert(
+                    upgrade_name.clone(),
+                    crate::game_params::ttx::components::AirSupportStats {
+                        planes,
+                        // A negative or fractional chargesNum is not a charge count.
+                        charges: read_float(&support_data, keys::CHARGES_NUM)
+                            .filter(|charges| *charges >= 0.0 && charges.fract() == 0.0)
+                            .map(|charges| charges as u32),
+                        reload_time: read_float(&support_data, keys::RELOAD_TIME)
+                            .map(crate::game_params::ttx::model::Seconds::from),
+                        max_dist: read_float(&support_data, keys::MAX_DIST).map(Meters::from),
+                    },
+                );
+            }
+        }
+
+        // Ship-mounted depth charges hang off the hull as well: its
+        // `depthCharges` component holds the reload and charges, and one
+        // `HP_*` launcher per mount.
+        if uc_type == keys::UC_TYPE_HULL
+            && let Some(charges_comp) = upgrade_dict
+                .get(&pk(keys::COMPONENTS))
+                .and_then(|v| v.dict_or_object_dict())
+                .and_then(|c| c.inner().get(&pk(keys::COMP_DEPTH_CHARGES)).and_then(read_first_string))
+            && let Some(charges_data) = ship_data.get(&pk(&charges_comp)).and_then(|v| v.dict_or_object_dict())
+        {
+            let charges_data = charges_data.inner();
+            // A negative or fractional count is malformed and left absent.
+            let count = |dict: &pickled::Dict, key: &str| {
+                read_float(dict, key).filter(|count| *count >= 0.0 && count.fract() == 0.0).map(|count| count as u32)
+            };
+            let mut launchers: Vec<(String, crate::game_params::ttx::components::DepthChargeLauncher)> = charges_data
+                .iter()
+                .filter_map(|(key, value)| {
+                    let name = key.string_ref()?.inner();
+                    if !name.starts_with(keys::HP_PREFIX) {
+                        return None;
+                    }
+                    let launcher = value.dict_or_object_dict()?;
+                    let launcher = launcher.inner();
+                    Some((
+                        name.clone(),
+                        crate::game_params::ttx::components::DepthChargeLauncher {
+                            bombs: count(&launcher, keys::NUM_BOMBS),
+                            ammo: launcher.get(&pk(keys::AMMO_LIST)).map(read_string_sequence).unwrap_or_default(),
+                        },
+                    ))
+                })
+                .collect();
+            // By hardpoint, so the first launcher does not depend on dict order.
+            launchers.sort_by(|(left, _), (right, _)| left.cmp(right));
+            if !launchers.is_empty() {
+                ttx_components.depth_charges.insert(
+                    upgrade_name.clone(),
+                    crate::game_params::ttx::components::DepthChargeStats {
+                        charges: count(&charges_data, keys::MAX_PACKS),
+                        reload_time: read_float(&charges_data, keys::RELOAD_TIME)
+                            .map(crate::game_params::ttx::model::Seconds::from),
+                        shots_per_attack: count(&charges_data, keys::NUM_SHOTS),
+                        launchers: launchers.into_iter().map(|(_, launcher)| launcher).collect(),
+                    },
+                );
+            }
+        }
+
+        // Fire control is a standalone _Suo upgrade naming an FC component with
+        // maxDistCoef and sigmaCountCoef (PreprocessedFireControl.py:7); store both
+        // keyed by upgrade name.
         if uc_type == keys::UC_TYPE_SUO
             && let Some(fc_comp) = upgrade_dict
                 .get(&pk(keys::COMPONENTS))
                 .and_then(|v| v.dict_or_object_dict())
                 .and_then(|c| c.inner().get(&pk(keys::COMP_FIRE_CONTROL)).and_then(read_first_string))
             && let Some(fc_data) = ship_data.get(&pk(&fc_comp)).and_then(|v| v.dict_or_object_dict())
-            && let Some(coef) = read_float(&fc_data.inner(), keys::MAX_DIST_COEF)
+            && let Some(max_dist_coef) = read_float(&fc_data.inner(), keys::MAX_DIST_COEF)
         {
-            ttx_components.fire_controls.insert(upgrade_name.clone(), coef);
+            // The client's `FireControl.sigmaCountCoef` default.
+            let sigma_count_coef = read_float(&fc_data.inner(), keys::SIGMA_COUNT_COEF).unwrap_or(1.0);
+            ttx_components.fire_controls.insert(
+                upgrade_name.clone(),
+                crate::game_params::ttx::components::FireControlStats { max_dist_coef, sigma_count_coef },
+            );
         }
 
         // Only process _Hull upgrades -- they define the complete config for a hull loadout
@@ -1283,11 +2520,19 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
             && let Some(hull_data) = ship_data.get(&pk(hull_comp)).and_then(|v| v.dict_or_object_dict())
         {
             let hull_data = hull_data.inner();
-            config.detection_km = Km::from(read_float(&hull_data, keys::VISIBILITY_FACTOR).unwrap_or(0.0));
-            config.air_detection_km = Km::from(read_float(&hull_data, keys::VISIBILITY_FACTOR_BY_PLANE).unwrap_or(0.0));
+            // A zero visibilityFactor states no detection range.
+            let detection = |key: &str| read_float(&hull_data, key).filter(|km| *km > 0.0).map(Km::from);
+            config.detection_km = detection(keys::VISIBILITY_FACTOR);
+            config.air_detection_km = detection(keys::VISIBILITY_FACTOR_BY_PLANE);
             config.hull_model_path = read_string(&hull_data, keys::MODEL);
             config.draft = read_float(&hull_data, keys::DRAFT).map(Meters::from);
             config.dock_y_offset = read_float(&hull_data, keys::DOCK_Y_OFFSET);
+            config.battle_skeleton_extenders = hull_data
+                .get(&pk(keys::CUSTOM_SKELETON_EXTENDERS))
+                .and_then(|v| v.dict_or_object_dict())
+                .and_then(|presets| presets.inner().get(&pk(keys::BATTLE_PRESET)).and_then(|v| v.dict_or_object_dict()))
+                .map(|sections| parse_custom_miscs(&sections.inner()))
+                .unwrap_or_default();
 
             // TTX hull base stats from the same resolved hull component sub-object.
             let (battery_capacity, battery_regen_rate) = read_submarine_battery(&hull_data);
@@ -1305,13 +2550,23 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
                     visibility_coef_fire: read_float(&hull_data, keys::VISIBILITY_COEF_FIRE).map(Km::from),
                     visibility_coef_fire_by_plane: read_float(&hull_data, keys::VISIBILITY_COEF_FIRE_BY_PLANE)
                         .map(Km::from),
-                    visibility_coef_gk: read_float(&hull_data, keys::VISIBILITY_COEF_GK).map(Km::from),
-                    visibility_coef_gk_in_smoke: read_float(&hull_data, keys::VISIBILITY_COEF_GK_IN_SMOKE)
-                        .map(Km::from),
+                    visibility_coef_gk_in_smoke: read_visibility_in_smoke(&hull_data).map(Km::from),
                     visibility_factor_by_periscope: read_visibility_by_periscope(&hull_data).map(Km::from),
                     flood_prob: read_flood_prob(&hull_data),
                     battery_capacity,
                     battery_regen_rate,
+                    depth_speed_coefs: read_depth_speed_coefs(&hull_data),
+                    buoyancy_rudder_time: can_dive(&hull_data)
+                        .then(|| read_float(&hull_data, keys::BUOYANCY_RUDDER_TIME))
+                        .flatten()
+                        .map(crate::game_params::ttx::model::Seconds::from),
+                    max_buoyancy_speed: can_dive(&hull_data)
+                        .then(|| read_float(&hull_data, keys::MAX_BUOYANCY_SPEED))
+                        .flatten()
+                        .map(MetersPerSecond::from),
+                    burn_nodes: read_burn_nodes(&hull_data),
+                    flood_nodes: read_flood_nodes(&hull_data),
+                    hit_locations: read_hull_hit_locations(&hull_data),
                 },
             );
         }
@@ -1338,7 +2593,7 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
         }
 
         // Store if we got meaningful data (detection or mounts).
-        if config.detection_km.value() > 0.0 || !config.mounts_by_type.is_empty() {
+        if config.detection_km.is_some() || !config.mounts_by_type.is_empty() {
             hull_upgrades.insert(upgrade_name, config);
         }
     }
@@ -1350,8 +2605,8 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
     let mut secondary_battery_ammo = HashSet::new();
     let mut max_main_battery_m: Option<Meters> = None;
     let mut max_secondary_battery_m: Option<Meters> = None;
-    // (hardpoint_key, ammo_name); populated from the first atba-bearing hull only
-    let mut secondary_guns_raw: Vec<(String, String)> = Vec::new();
+    // (hardpoint_key, first ammo name); populated from the first atba-bearing hull only
+    let mut secondary_guns_raw: Vec<(String, Option<String>)> = Vec::new();
 
     for (_upgrade_name_val, upgrade_value) in upgrade_data.inner().iter() {
         let Some(upgrade_dict) = upgrade_value.dict_or_object_dict() else {
@@ -1419,29 +2674,34 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
                     continue;
                 };
                 let mount_inner = mount_dict.inner();
-                let Some(ammo_val) = mount_inner.get(&pk(keys::AMMO_LIST)) else {
-                    continue;
-                };
+                let ammo_val = mount_inner.get(&pk(keys::AMMO_LIST));
+
                 let mut insert_ammo = |item: &Value| {
                     if let Some(name) = item.string_ref() {
                         secondary_battery_ammo.insert(name.inner().clone());
                     }
                 };
                 match ammo_val {
-                    Value::Tuple(t) => t.inner().iter().for_each(&mut insert_ammo),
-                    Value::List(l) => l.inner().iter().for_each(&mut insert_ammo),
+                    Some(Value::Tuple(t)) => t.inner().iter().for_each(&mut insert_ammo),
+                    Some(Value::List(l)) => l.inner().iter().for_each(&mut insert_ammo),
                     _ => {}
                 }
-                if capture_per_gun {
+
+                // Every HP_ mount takes a slot so wire gun indices stay aligned.
+                if capture_per_gun
+                    && let Some(key_str) = mount_key.string_ref().map(|s| s.inner().clone())
+                    && key_str.starts_with(keys::HP_PREFIX)
+                {
                     let first_ammo = match ammo_val {
-                        Value::Tuple(t) => t.inner().iter().find_map(|i| i.string_ref().map(|s| s.inner().clone())),
-                        Value::List(l) => l.inner().iter().find_map(|i| i.string_ref().map(|s| s.inner().clone())),
+                        Some(Value::Tuple(t)) => {
+                            t.inner().iter().find_map(|i| i.string_ref().map(|s| s.inner().clone()))
+                        }
+                        Some(Value::List(l)) => {
+                            l.inner().iter().find_map(|i| i.string_ref().map(|s| s.inner().clone()))
+                        }
                         _ => None,
                     };
-                    if let (Some(name), Some(key_str)) = (first_ammo, mount_key.string_ref().map(|s| s.inner().clone()))
-                    {
-                        secondary_guns_raw.push((key_str, name));
-                    }
+                    secondary_guns_raw.push((key_str, first_ammo));
                 }
             }
         }
@@ -1494,8 +2754,12 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
         .and_then(|(_, config)| config.component_names.get(&keys::ComponentType::Hull).cloned());
     let hull_comp_key = first_hull_comp_name.as_deref().unwrap_or(keys::A_HULL);
 
-    secondary_guns_raw.sort_by_key(|(k, _)| hardpoint_number(k));
-    let secondary_guns: Vec<String> = secondary_guns_raw.into_iter().map(|(_, name)| name).collect();
+    // Mounts without a trailing number sort last.
+    secondary_guns_raw.sort_by_key(|(k, _)| {
+        let number = hardpoint_number(k);
+        (number.is_none(), number)
+    });
+    let secondary_guns: Vec<Option<String>> = secondary_guns_raw.into_iter().map(|(_, name)| name).collect();
 
     let config_data = if hull_upgrades.is_empty()
         && torpedo_ammo.is_empty()
@@ -1542,9 +2806,9 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
                 let group_dict = group_shared.inner();
                 // Only consider entries with hlType — that marks them as hit location zones.
                 let hl_type = read_string(&group_dict, keys::HL_TYPE)?;
-                let max_hp = read_float(&group_dict, keys::MAX_HP).unwrap_or(0.0);
-                let regenerated_hp_part = read_float(&group_dict, keys::REGENERATED_HP_PART).unwrap_or(0.0);
-                let thickness = read_float(&group_dict, keys::THICKNESS).unwrap_or(0.0);
+                let max_hp = read_float(&group_dict, keys::MAX_HP);
+                let regenerated_hp_part = read_float(&group_dict, keys::REGENERATED_HP_PART);
+                let thickness = read_float(&group_dict, keys::THICKNESS);
                 let splash_boxes: Vec<String> = group_dict
                     .get(&pk(keys::SPLASH_BOXES))
                     .map(|v| {
@@ -1563,10 +2827,10 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
                 Some((
                     name,
                     HitLocation::builder()
-                        .max_hp(max_hp)
+                        .maybe_max_hp(max_hp)
                         .hl_type(hl_type)
-                        .regenerated_hp_part(regenerated_hp_part)
-                        .thickness(thickness)
+                        .maybe_regenerated_hp_part(regenerated_hp_part)
+                        .maybe_thickness(thickness)
                         .splash_boxes(splash_boxes)
                         .build(),
                 ))
@@ -1606,10 +2870,19 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
         .camera_trajectories(camera_trajectories)
         .maybe_ttx_components((!ttx_components.is_empty()).then_some(ttx_components))
         .innate_skills(innate_skills)
+        .research(research)
+        .maybe_origin_ship(origin_ship)
+        .maybe_peculiarity(peculiarity)
         .build()
 }
 
 impl GameMetadataProvider {
+    /// Shared handle to the entity specs, for callers that need to hold them
+    /// independently of the provider's lifetime.
+    pub fn entity_specs_arc(&self) -> Arc<Vec<EntitySpec>> {
+        Arc::clone(&self.specs)
+    }
+
     /// Loads game metadata directly from game files. This operation is fairly expensive
     /// considering `GameParams.data` must be deserialized and converted to a strongly-typed
     /// representation.
@@ -1636,25 +2909,8 @@ impl GameMetadataProvider {
     pub fn params_from_data(game_params_data: Vec<u8>) -> Result<Vec<Param>, GameDataError> {
         let pickled_params: Value = game_params_to_pickle(game_params_data)?;
 
-        let params_dict = if let Some(params_dict) = pickled_params.dict_or_object_dict() {
-            let inner = params_dict.inner();
-            if let Some(nested) = inner.get(&pk("")) {
-                // Modern format: {"": {param_name: param_data, ...}}
-                nested.dict_or_object_dict().expect("game params is not a dict").clone()
-            } else {
-                // Old format: {param_name: param_data, ...} (flat, no wrapper key)
-                params_dict.clone()
-            }
-        } else if let Some(params_list) = pickled_params.list_ref() {
-            let params = &params_list.inner()[0];
-            params.dict_or_object_dict().expect("First element of GameParams list is not a dictionary").clone()
-        } else if let Some(params_tuple) = pickled_params.tuple_ref() {
-            let inner = params_tuple.inner();
-            let params = &inner[0];
-            params.dict_or_object_dict().expect("First element of GameParams tuple is not a dictionary").clone()
-        } else {
-            panic!("Root game params is not a dict, list, or tuple");
-        };
+        let params_dict = base_params_dict(&pickled_params)?;
+        let modifier_defaults = modifier_defaults(&params_dict.inner());
 
         let new_params = params_dict
             .inner()
@@ -1664,7 +2920,7 @@ impl GameMetadataProvider {
                 // versions skip the individual param rather than aborting everything.
                 let param = param.clone();
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    Self::parse_single_param(&param, &params_dict)
+                    Self::parse_single_param(&param, &params_dict, modifier_defaults.as_ref())
                 }))
                 .unwrap_or_default()
             })
@@ -1674,8 +2930,13 @@ impl GameMetadataProvider {
     }
 
     /// Parse a single param from pickled dict data. Panics on missing fields are
-    /// caught by the caller's `catch_unwind`.
-    fn parse_single_param(param: &Value, params_dict: &Shared<pickled::Dict>) -> Option<Param> {
+    /// caught by the caller's `catch_unwind`. `modifier_defaults` is the block
+    /// of values every `Modifier` param starts from.
+    fn parse_single_param(
+        param: &Value,
+        params_dict: &Shared<pickled::Dict>,
+        modifier_defaults: Option<&pickled::Dict>,
+    ) -> Option<Param> {
         if param.is_none() {
             return None;
         }
@@ -1714,28 +2975,35 @@ impl GameMetadataProvider {
                 let crew_personality = build_crew_personality(&personality);
 
                 let skills = game_param_to_type!(param_data, "Skills", Option<HashMap<(), ()>>);
-                let skills = skills.map(|skills| build_crew_skills(&skills.inner()));
+                // Owned per crew here; `share_crew_skills` collapses the
+                // duplicates once every param is built.
+                let skills = skills.map(|skills| crate::Rc::from(build_crew_skills(&skills.inner())));
+                // Crews without the key have no talents.
+                let talents = game_param_to_type!(param_data, "UniqueSkills", Option<HashMap<(), ()>>)
+                    .map(|unique_skills| build_crew_talents(&unique_skills.inner()))
+                    .unwrap_or_default();
 
                 Some(ParamData::Crew(
                     Crew::builder()
                         .money_training_level(money_training_level)
                         .personality(crew_personality)
                         .maybe_skills(skills)
+                        .talents(talents)
                         .build(),
                 ))
             }
             ParamType::Achievement => {
                 let is_group = game_param_to_type!(param_data, "group", Option<bool>).unwrap_or_default();
                 let one_per_battle = game_param_to_type!(param_data, "onePerBattle", Option<bool>).unwrap_or_default();
-                let ui_type = game_param_to_type!(param_data, "uiType", Option<String>).unwrap_or_default();
-                let ui_name = game_param_to_type!(param_data, "uiName", Option<String>).unwrap_or_default();
+                let ui_type = game_param_to_type!(param_data, "uiType", Option<String>);
+                let ui_name = game_param_to_type!(param_data, "uiName", Option<String>);
 
                 Some(ParamData::Achievement(
                     Achievement::builder()
                         .is_group(is_group)
                         .one_per_battle(one_per_battle)
-                        .ui_type(ui_type)
-                        .ui_name(ui_name)
+                        .maybe_ui_type(ui_type)
+                        .maybe_ui_name(ui_name)
                         .build(),
                 ))
             }
@@ -1756,8 +3024,31 @@ impl GameMetadataProvider {
                     .and_then(|v| v.dict_or_object_dict())
                     .map(|d| build_skill_modifiers(&d.inner()))
                     .unwrap_or_default();
+                // Absent `isTileflage` means a non-tile exterior; `false` is the correct default.
+                let is_tileflage =
+                    game_param_to_type!(param_data, keys::IS_TILEFLAGE, Option<bool>).unwrap_or_default();
+                let unpeculiar_camouflage = param_data
+                    .get(&pk(keys::UNPECULIAR_CAMOUFLAGE))
+                    .and_then(|v| v.string_ref())
+                    .map(|s| s.inner().to_string())
+                    .filter(|s| !s.is_empty());
+                let hidden = game_param_to_type!(param_data, keys::HIDDEN, Option<bool>).unwrap_or_default();
+                // Absent `peculiarityModels` means the exterior swaps no models.
+                let peculiarity_models = param_data
+                    .get(&pk(keys::PECULIARITY_MODELS))
+                    .and_then(|v| v.dict_or_object_dict())
+                    .map(|d| parse_peculiarity_models(&d.inner()))
+                    .unwrap_or_default();
                 Some(ParamData::Exterior(
-                    Exterior::builder().maybe_camouflage(camouflage).maybe_title(title).modifiers(modifiers).build(),
+                    Exterior::builder()
+                        .maybe_camouflage(camouflage)
+                        .maybe_title(title)
+                        .modifiers(modifiers)
+                        .is_tileflage(is_tileflage)
+                        .maybe_unpeculiar_camouflage(unpeculiar_camouflage)
+                        .hidden(hidden)
+                        .peculiarity_models(peculiarity_models)
+                        .build(),
                 ))
             }
             ParamType::Modernization => {
@@ -1780,6 +3071,11 @@ impl GameMetadataProvider {
                 let groups = string_list_field(&param_data, "group");
                 let ships = string_list_field(&param_data, "ships");
                 let excludes = string_list_field(&param_data, "excludes");
+                let kind = param_data
+                    .get(&pk("type"))
+                    .and_then(|v| v.i64_ref())
+                    .map(|&raw| super::types::ModernizationKind::from_raw(raw));
+                let cost_credits = read_price(&param_data, "costCR").map(super::types::Credits::new);
                 Some(ParamData::Modernization(super::types::Modernization::new(
                     modifiers,
                     slot,
@@ -1789,6 +3085,8 @@ impl GameMetadataProvider {
                     groups,
                     ships,
                     excludes,
+                    kind,
+                    cost_credits,
                 )))
             }
             ParamType::Unit => {
@@ -1799,26 +3097,7 @@ impl GameMetadataProvider {
                     .filter(|s| !s.is_empty());
                 Some(ParamData::Unit(super::types::Unit::new(uc_type)))
             }
-            ParamType::Drop => {
-                let marker_name_active = param_data
-                    .get(&pk("markerNameActive"))
-                    .and_then(|v| v.string_ref())
-                    .map(|s| s.inner().to_string())
-                    .unwrap_or_default();
-                let marker_name_inactive = param_data
-                    .get(&pk("markerNameInactive"))
-                    .and_then(|v| v.string_ref())
-                    .map(|s| s.inner().to_string())
-                    .unwrap_or_default();
-                let sorting = param_data.get(&pk("sorting")).and_then(|v| v.i64_ref()).copied().unwrap_or(0);
-                Some(ParamData::Drop(
-                    super::types::BuffDrop::builder()
-                        .marker_name_active(marker_name_active)
-                        .marker_name_inactive(marker_name_inactive)
-                        .sorting(sorting)
-                        .build(),
-                ))
-            }
+            ParamType::Drop => Some(ParamData::Drop(build_buff_drop(&param_data))),
             ParamType::Aircraft => {
                 let subtypes: Vec<String> = param_data
                     .get(&pk("planeSubtype"))
@@ -1837,15 +3116,18 @@ impl GameMetadataProvider {
                 } else {
                     PlaneCategory::Controllable
                 };
-                // Resolve ammo type: bombName -> projectile dict -> ammoType
-                let ammo_type = param_data
+                let ordnance = param_data
                     .get(&pk("bombName"))
                     .and_then(|v| v.string_ref())
-                    .filter(|s| !s.inner().is_empty())
+                    .map(|s| s.inner().to_string())
+                    .filter(|name| !name.is_empty());
+                // Resolve ammo type: bombName -> projectile dict -> ammoType
+                let ammo_type = ordnance
+                    .as_deref()
                     .and_then(|bomb_name| {
                         params_dict
                             .inner()
-                            .get(&HashableValue::String(bomb_name.clone()))
+                            .get(&HashableValue::String(bomb_name.to_owned().into()))
                             .and_then(|proj| proj.dict_or_object_dict())
                             .and_then(|proj_dict| {
                                 proj_dict
@@ -1855,15 +3137,64 @@ impl GameMetadataProvider {
                                     .map(|s| s.inner().to_string())
                             })
                     })
+                    .filter(|ammo_type| !ammo_type.is_empty());
+                let read_opt_f32 = |key: &str| -> Option<f32> {
+                    param_data
+                        .get(&pk(key))
+                        .and_then(|v| v.f64_ref().map(|f| *f as f32).or_else(|| v.i64_ref().map(|i| *i as f32)))
+                };
+                let read_count = |key: &str| -> Option<u32> {
+                    param_data.get(&pk(key)).and_then(|v| v.i64_ref()).and_then(|count| u32::try_from(*count).ok())
+                };
+                let hangar_restore =
+                    param_data.get(&pk("hangarSettings")).and_then(|v| v.dict_or_object_dict()).and_then(|hangar| {
+                        let hangar = hangar.inner();
+                        let planes = hangar.get(&pk("restoreAmount")).and_then(|v| v.i64_ref())?;
+                        let time = hangar
+                            .get(&pk("timeToRestore"))
+                            .and_then(|v| v.f64_ref().map(|f| *f as f32).or_else(|| v.i64_ref().map(|i| *i as f32)))?;
+                        Some(crate::game_params::types::HangarRestore {
+                            planes: u32::try_from(*planes).ok()?,
+                            time: crate::game_params::types::Seconds::new(time),
+                        })
+                    });
+                // Planes without the key carry no consumables.
+                let abilities = param_data
+                    .get(&pk("PlaneAbilities"))
+                    .and_then(|v| v.dict_or_object_dict())
+                    .map(|slots| build_ability_slots(&slots.inner()))
                     .unwrap_or_default();
-                Some(ParamData::Aircraft(Aircraft::builder().category(category).ammo_type(ammo_type).build()))
+                Some(ParamData::Aircraft(
+                    Aircraft::builder()
+                        .category(category)
+                        .maybe_ammo_type(ammo_type)
+                        .subtypes(subtypes)
+                        .maybe_squadron_size(read_count("numPlanesInSquadron"))
+                        .maybe_attack_flight_size(read_count("attackerSize"))
+                        .maybe_attack_count(read_count("attackCount"))
+                        .maybe_projectiles_per_attack(read_count("projectilesPerAttack"))
+                        .maybe_ordnance(ordnance)
+                        // GameParams writes angleOfDive 0 for planes that do not dive.
+                        .maybe_angle_of_dive(
+                            read_opt_f32("angleOfDive").filter(|angle| *angle != 0.0).map(Degrees::from),
+                        )
+                        .maybe_speed_with_ordnance(
+                            read_opt_f32("speedMoveWithBomb").map(crate::game_params::ttx::model::Knots::from),
+                        )
+                        .maybe_attack_cooldown(
+                            read_opt_f32("attackCooldown").map(crate::game_params::types::Seconds::new),
+                        )
+                        .maybe_hangar_restore(hangar_restore)
+                        .abilities(abilities)
+                        .build(),
+                ))
             }
             ParamType::Projectile => {
                 let ammo_type = param_data
                     .get(&pk("ammoType"))
                     .and_then(|v| v.string_ref())
                     .map(|s| s.inner().to_string())
-                    .unwrap_or_default();
+                    .filter(|ammo_type| !ammo_type.is_empty());
                 let max_dist = param_data
                     .get(&pk(keys::MAX_DIST))
                     .and_then(|v| v.f64_ref().map(|f| *f as f32).or_else(|| v.i64_ref().map(|i| *i as f32)))
@@ -1896,16 +3227,16 @@ impl GameMetadataProvider {
                 let damage = read_opt_f32("damage");
                 let visibility_factor = read_opt_f32("visibilityFactor");
                 let torpedo_type = param_data.get(&pk("torpedoType")).and_then(|v| v.i64_ref().copied());
+                // Pairs are pickled as lists or tuples.
                 let read_pairs = |key: &str| -> Option<Vec<(f32, f32)>> {
-                    param_data.get(&pk(key)).and_then(|v| v.list_ref()).map(|list| {
-                        list.inner()
+                    param_data.get(&pk(key)).map(|value| {
+                        read_sequence(value)
                             .iter()
                             .filter_map(|item| {
-                                let pair = item.list_ref()?;
-                                let pair = pair.inner();
-                                let coeff = pair.first().and_then(|v| v.f64_ref().map(|f| *f as f32))?;
-                                let dist = pair.get(1).and_then(|v| v.f64_ref().map(|f| *f as f32))?;
-                                Some((coeff, dist))
+                                let pair = read_sequence(item);
+                                let dist = value_f32(pair.first()?)?;
+                                let coeff = value_f32(pair.get(1)?)?;
+                                Some((dist, coeff))
                             })
                             .collect()
                     })
@@ -1917,9 +3248,51 @@ impl GameMetadataProvider {
                         .filter_map(|item| item.string_ref().map(|s| s.inner().to_string()))
                         .collect::<Vec<_>>()
                 });
+                let points_of_damage = read_pairs("pointsOfDamage").map(|pairs| {
+                    pairs
+                        .into_iter()
+                        .map(|(relative_distance, coefficient)| SplashDamagePoint { relative_distance, coefficient })
+                        .collect::<Vec<_>>()
+                });
+                // Dicts keyed by name; sorted so the cache is the same on every parse.
+                let read_coefficients = |key: &str| -> Option<Vec<(String, f32)>> {
+                    let dict = param_data.get(&pk(key))?.dict_or_object_dict()?;
+                    let mut pairs: Vec<(String, f32)> = dict
+                        .inner()
+                        .iter()
+                        .filter_map(|(name, value)| Some((name.string_ref()?.inner().to_owned(), value_f32(value)?)))
+                        .collect();
+                    pairs.sort_by(|left, right| left.0.cmp(&right.0));
+                    Some(pairs)
+                };
+                let buoyancy_to_damage_coeff = read_coefficients("buoyancyToDamageCoeff").map(|pairs| {
+                    pairs
+                        .into_iter()
+                        .map(|(state, coefficient)| BuoyancyDamage {
+                            state: BuoyancyState::from_name(&state),
+                            coefficient,
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let damage_vulnerability = read_coefficients("damageVulnerabilityForShipClasses").map(|pairs| {
+                    pairs
+                        .into_iter()
+                        .map(|(class, coefficient)| ClassVulnerability {
+                            class: Species::from_name(&class),
+                            coefficient,
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let ignore_buoyancy_states =
+                    param_data.get(&pk("ignoreBuoyancyStates")).map(read_sequence).map(|states| {
+                        states
+                            .iter()
+                            .filter_map(|state| state.string_ref().map(|name| BuoyancyState::from_name(name.inner())))
+                            .collect::<Vec<_>>()
+                    });
                 Some(ParamData::Projectile(
                     Projectile::builder()
-                        .ammo_type(ammo_type)
+                        .maybe_ammo_type(ammo_type)
                         .maybe_max_dist(max_dist)
                         .maybe_bullet_diametr(bullet_diametr)
                         .maybe_bullet_mass(bullet_mass)
@@ -1929,6 +3302,12 @@ impl GameMetadataProvider {
                         .maybe_bullet_cap_normalize_max_angle(bullet_cap_normalize_max_angle)
                         .maybe_bullet_detonator(bullet_detonator)
                         .maybe_bullet_detonator_threshold(bullet_detonator_threshold)
+                        .maybe_depth_splash_radius(read_opt_f32("depthSplashRadius").map(Meters::from))
+                        .maybe_points_of_damage(points_of_damage)
+                        .maybe_buoyancy_to_damage_coeff(buoyancy_to_damage_coeff)
+                        .maybe_ignore_buoyancy_states(ignore_buoyancy_states)
+                        .maybe_max_depth(read_opt_f32("maxDepth").map(Meters::from))
+                        .maybe_damage_vulnerability_for_ship_classes(damage_vulnerability)
                         .maybe_bullet_ricochet_at(bullet_ricochet_at)
                         .maybe_bullet_always_ricochet_at(bullet_always_ricochet_at)
                         .maybe_alpha_piercing_he(alpha_piercing_he)
@@ -1943,29 +3322,58 @@ impl GameMetadataProvider {
                         .maybe_visibility_factor(visibility_factor)
                         .maybe_distance_of_damage(distance_of_damage)
                         .maybe_torpedo_type(torpedo_type)
+                        .maybe_maneuver_dist(read_opt_f32("maneuverDist").map(BigWorldDistance::from))
+                        .maybe_arming_time(read_opt_f32("armingTime"))
                         .maybe_ignore_classes(ignore_classes)
+                        .maybe_plane_ammo_type(
+                            param_data
+                                .get(&pk("planeAmmoType"))
+                                .and_then(|v| v.string_ref())
+                                .map(|s| s.inner().to_string())
+                                .filter(|kind| !kind.is_empty()),
+                        )
+                        .maybe_falling_time_coef(read_opt_f32("fallingTimeCoef"))
                         .build(),
                 ))
             }
             ParamType::Building => {
                 let level = game_param_to_type!(param_data, "level", u32);
                 let hull = param_data.get(&pk("hull")).and_then(|v| v.dict_or_object_dict());
-                let health = hull
-                    .as_ref()
-                    .and_then(|h| {
-                        let inner = h.inner();
-                        inner
-                            .get(&pk("health"))
-                            .and_then(|v| v.f64_ref().map(|f| *f as f32).or_else(|| v.i64_ref().map(|i| *i as f32)))
-                    })
-                    .unwrap_or(0.0);
-                Some(ParamData::Building(super::types::Building::builder().level(level).health(health).build()))
+                let health = hull.as_ref().and_then(|h| {
+                    let inner = h.inner();
+                    inner
+                        .get(&pk("health"))
+                        .and_then(|v| v.f64_ref().map(|f| *f as f32).or_else(|| v.i64_ref().map(|i| *i as f32)))
+                });
+                let hull_path = |key: &str| {
+                    hull.as_ref().and_then(|h| read_string(&h.inner(), key)).filter(|path| !path.is_empty())
+                };
+                let armor = hull.as_ref().and_then(|h| {
+                    h.inner()
+                        .get(&pk(keys::ARMOR))
+                        .and_then(|v| v.dict_or_object_dict())
+                        .map(|d| parse_armor_dict(&d.inner()))
+                });
+                let building = super::types::Building::builder()
+                    .level(level)
+                    .maybe_health(health)
+                    .maybe_model(hull_path(keys::MODEL))
+                    .maybe_dead_model(hull_path("deadModel"))
+                    .maybe_armor(armor)
+                    .mounts(building_mounts(&param_data))
+                    .mount_dead_models(building_mount_dead_models(&param_data))
+                    .build();
+                Some(ParamData::Building(building))
             }
             ParamType::DogTag => {
                 let species = param_data
                     .get(&pk("typeinfo"))
                     .and_then(|v| v.dict_or_object_dict())
-                    .and_then(|d| d.inner().get(&pk("species")).and_then(|v| v.string_ref().map(|s| s.inner().to_string())))
+                    .and_then(|d| {
+                        d.inner()
+                            .get(&pk("species"))
+                            .and_then(|v| v.string_ref().map(|s| s.inner().to_string()))
+                    })
                     .unwrap_or_default();
                 let color_hex = param_data
                     .get(&pk("colorHEX"))
@@ -1983,24 +3391,9 @@ impl GameMetadataProvider {
                 // Some params (e.g. Drops) have typeinfo.type = "Other"
                 // but contain Drop-specific fields
                 if param_data.contains_key(&pk("markerNameActive")) {
-                    let marker_name_active = param_data
-                        .get(&pk("markerNameActive"))
-                        .and_then(|v| v.string_ref())
-                        .map(|s| s.inner().to_string())
-                        .unwrap_or_default();
-                    let marker_name_inactive = param_data
-                        .get(&pk("markerNameInactive"))
-                        .and_then(|v| v.string_ref())
-                        .map(|s| s.inner().to_string())
-                        .unwrap_or_default();
-                    let sorting = param_data.get(&pk("sorting")).and_then(|v| v.i64_ref()).copied().unwrap_or(0);
-                    Some(ParamData::Drop(
-                        super::types::BuffDrop::builder()
-                            .marker_name_active(marker_name_active)
-                            .marker_name_inactive(marker_name_inactive)
-                            .sorting(sorting)
-                            .build(),
-                    ))
+                    Some(ParamData::Drop(build_buff_drop(&param_data)))
+                } else if species.as_ref().and_then(|species| species.known()) == Some(&Species::Modifier) {
+                    Some(ParamData::Modifier(build_modifier_param(&param_data, modifier_defaults)))
                 } else {
                     None
                 }
@@ -2066,6 +3459,7 @@ impl GameMetadataProvider {
             params: params.into(),
             param_id_to_translation_id,
             translations: RwLock::new(None),
+            translation_epoch: std::sync::atomic::AtomicU64::new(0),
             specs,
         })
     }
@@ -2082,12 +3476,20 @@ impl GameMetadataProvider {
             params: params.into(),
             param_id_to_translation_id,
             translations: RwLock::new(None),
+            translation_epoch: std::sync::atomic::AtomicU64::new(0),
             specs,
         })
     }
 
     pub fn set_translations(&self, catalog: Catalog) {
         *self.translations.write().expect("translations lock poisoned") = Some(catalog);
+        self.translation_epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The number of catalog swaps so far. Two equal values around a cached
+    /// read mean the localized strings behind it did not change.
+    pub fn translation_epoch(&self) -> u64 {
+        self.translation_epoch.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Look up a translation key in the catalog, returning `None` when the
@@ -2097,6 +3499,16 @@ impl GameMetadataProvider {
         let catalog = guard.as_ref()?;
         let result = catalog.gettext(key);
         if result == key { None } else { Some(result.to_string()) }
+    }
+
+    /// The plural form of a translation key for `count`. Plural entries in
+    /// the client catalog use the key as both the singular and plural id.
+    /// `None` when the catalog is absent or lacks the key.
+    pub fn localized_plural_from_id(&self, key: &TranslationKey, count: u64) -> Option<String> {
+        let guard = self.translations.read().ok()?;
+        let catalog = guard.as_ref()?;
+        let result = catalog.ngettext(key.as_str(), key.as_str(), count);
+        if result == key.as_str() { None } else { Some(result.to_string()) }
     }
 
     pub fn param_localization_id(&self, ship_id: GameParamId) -> Option<&str> {
@@ -2116,12 +3528,13 @@ impl GameMetadataProvider {
     ///
     /// Resolves the param, extracts the projectile data, and converts it to
     /// the flattened `ShellInfo` representation. Returns `None` if the param
-    /// doesn't exist or isn't a projectile.
+    /// doesn't exist, isn't a projectile, or lacks the fields `ShellInfo`
+    /// requires.
     pub fn resolve_shell_from_param_id(&self, params_id: GameParamId) -> Option<ShellInfo> {
         let param = GameParamProvider::game_param_by_id(self, params_id)?;
         let projectile = param.projectile()?;
         let name = param.name().to_string();
-        Some(projectile.to_shell_info(name))
+        projectile.to_shell_info(name)
     }
 }
 
@@ -2136,6 +3549,10 @@ mod camera_tests {
 
     fn list(items: Vec<Value>) -> Value {
         Value::List(Shared::new(items))
+    }
+
+    fn tuple(items: Vec<Value>) -> Value {
+        Value::Tuple(pickled::value::SharedFrozen::new(items))
     }
 
     fn dict(entries: Vec<(HashableValue, Value)>) -> Value {
@@ -2168,9 +3585,11 @@ mod camera_tests {
             (pk("torpedoType"), iv(1)),
             (pk("distanceOfDamage"), list(vec![list(vec![fv(83.33), fv(0.1)]), list(vec![fv(86.66), fv(1.0)])])),
             (pk("ignoreClasses"), list(vec![sv("Cruiser"), sv("Destroyer")])),
+            (pk("maneuverDist"), fv(20.0)),
+            (pk("armingTime"), iv(1)),
         ]);
         let params_dict: Shared<pickled::Dict> = Shared::new(pickled::Dict::new());
-        let param = GameMetadataProvider::parse_single_param(&proj, &params_dict).expect("param parsed");
+        let param = GameMetadataProvider::parse_single_param(&proj, &params_dict, None).expect("param parsed");
         let projectile = param.projectile().expect("projectile data");
 
         assert_eq!(projectile.alpha_damage(), Some(53500.0));
@@ -2181,6 +3600,60 @@ mod camera_tests {
         assert_eq!(projectile.torpedo_type(), Some(1));
         assert_eq!(projectile.distance_of_damage(), Some(&[(83.33, 0.1), (86.66, 1.0)][..]));
         assert_eq!(projectile.ignore_classes(), Some(&["Cruiser".to_string(), "Destroyer".to_string()][..]));
+        assert_eq!(projectile.maneuver_dist().map(|d| d.value()), Some(20.0));
+        assert_eq!(projectile.arming_time(), Some(1.0));
+    }
+
+    #[test]
+    fn parse_single_param_reads_underwater_fields() {
+        /// The fields that decide what a projectile does to submarines.
+        #[derive(Debug)]
+        #[allow(dead_code, reason = "read through Debug by the snapshot")]
+        struct Underwater<'a> {
+            points_of_damage: Option<&'a [SplashDamagePoint]>,
+            depth_splash_radius: Option<Meters>,
+            buoyancy_to_damage_coeff: Option<&'a [BuoyancyDamage]>,
+            ignore_buoyancy_states: Option<&'a [crate::recognized::Recognized<BuoyancyState>]>,
+            max_depth: Option<Meters>,
+            damage_vulnerability_for_ship_classes: Option<&'a [ClassVulnerability]>,
+        }
+
+        // Real PAPA012_Shell_203mm_AP_AP_Mk_21 (Des Moines AP) values.
+        let classes = ["AirCarrier", "Auxiliary", "Battleship", "Cruiser", "Destroyer", "Submarine"];
+        let proj = dict(vec![
+            (pk("id"), iv(4243)),
+            (pk("index"), sv("PAPA012")),
+            (pk("name"), sv("PAPA012_Shell_203mm_AP_AP_Mk_21")),
+            (pk("typeinfo"), typeinfo("USA", "Artillery", "Projectile")),
+            (pk("ammoType"), sv("AP")),
+            (pk("pointsOfDamage"), list(vec![list(vec![iv(0), fv(0.1)]), list(vec![iv(1), fv(0.1)])])),
+            (pk("depthSplashRadius"), fv(1.69)),
+            (
+                pk("buoyancyToDamageCoeff"),
+                dict(vec![
+                    (pk("SURFACE"), fv(1.0)),
+                    (pk("PERISCOPE"), fv(1.0)),
+                    (pk("SEMI_DEEP_WATER"), fv(1.0)),
+                    (pk("DEEP_WATER"), fv(1.0)),
+                    (pk("DEEP_WATER_INVUL"), fv(0.0)),
+                ]),
+            ),
+            (pk("ignoreBuoyancyStates"), list(vec![sv("SEMI_DEEP_WATER"), sv("DEEP_WATER"), sv("DEEP_WATER_INVUL")])),
+            (pk("maxDepth"), iv(-15)),
+            (pk("damageVulnerabilityForShipClasses"), dict(classes.iter().map(|class| (pk(class), iv(1))).collect())),
+        ]);
+        let params_dict: Shared<pickled::Dict> = Shared::new(pickled::Dict::new());
+        let param = GameMetadataProvider::parse_single_param(&proj, &params_dict, None).expect("param parsed");
+        let projectile = param.projectile().expect("projectile data");
+
+        insta::assert_debug_snapshot!(Underwater {
+            points_of_damage: projectile.points_of_damage(),
+            depth_splash_radius: projectile.depth_splash_radius(),
+            buoyancy_to_damage_coeff: projectile.buoyancy_to_damage_coeff(),
+            ignore_buoyancy_states: projectile.ignore_buoyancy_states(),
+            max_depth: projectile.max_depth(),
+            damage_vulnerability_for_ship_classes: projectile.damage_vulnerability_for_ship_classes(),
+        });
     }
 
     #[test]
@@ -2193,7 +3666,7 @@ mod camera_tests {
             (pk("ammoType"), sv("torpedo")),
         ]);
         let params_dict: Shared<pickled::Dict> = Shared::new(pickled::Dict::new());
-        let param = GameMetadataProvider::parse_single_param(&proj, &params_dict).expect("param parsed");
+        let param = GameMetadataProvider::parse_single_param(&proj, &params_dict, None).expect("param parsed");
         let projectile = param.projectile().expect("projectile data");
         assert_eq!(projectile.speed(), None);
         assert_eq!(projectile.damage(), None);
@@ -2201,6 +3674,44 @@ mod camera_tests {
         assert_eq!(projectile.torpedo_type(), None);
         assert_eq!(projectile.distance_of_damage(), None);
         assert_eq!(projectile.ignore_classes(), None);
+    }
+
+    #[test]
+    fn parse_single_param_reads_exterior_peculiarity_models() {
+        // Two of the real PAEM001_BlackFriday_Sims entries, given out of order.
+        let gun = "content/gameplay/germany/gun/main/GGM058_280mm54_5_C34/GGM058_280mm54_5_C34";
+        let skin = "content/gameplay/germany/gun/main/GGM546_280mm54_5_C34_Black/GGM546_280mm54_5_C34_Black";
+        let exterior = dict(vec![
+            (pk("id"), iv(4243)),
+            (pk("index"), sv("PAEM001")),
+            (pk("name"), sv("PAEM001_BlackFriday_Sims")),
+            (pk("typeinfo"), typeinfo("USA", "MSkin", "Exterior")),
+            (
+                pk("peculiarityModels"),
+                dict(vec![
+                    (pk(&format!("{gun}_dead.model")), sv(&format!("{skin}_dead.model"))),
+                    (pk(&format!("{gun}.model")), sv(&format!("{skin}.model"))),
+                ]),
+            ),
+        ]);
+        let params_dict: Shared<pickled::Dict> = Shared::new(pickled::Dict::new());
+        let param = GameMetadataProvider::parse_single_param(&exterior, &params_dict, None).expect("param parsed");
+
+        insta::assert_debug_snapshot!(param.exterior().expect("exterior data").peculiarity_models());
+    }
+
+    #[test]
+    fn exterior_without_peculiarity_models_swaps_nothing() {
+        let exterior = dict(vec![
+            (pk("id"), iv(4244)),
+            (pk("index"), sv("PCEC001")),
+            (pk("name"), sv("PCEC001_Camo")),
+            (pk("typeinfo"), typeinfo("Common", "Camouflage", "Exterior")),
+        ]);
+        let params_dict: Shared<pickled::Dict> = Shared::new(pickled::Dict::new());
+        let param = GameMetadataProvider::parse_single_param(&exterior, &params_dict, None).expect("param parsed");
+
+        assert!(param.exterior().expect("exterior data").peculiarity_models().is_empty());
     }
 
     #[test]
@@ -2346,7 +3857,7 @@ mod camera_tests {
         .into_iter()
         .collect();
 
-        let cat = build_ability_category(&category_data);
+        let cat = build_ability_category(&category_data).expect("category has consumableType and numConsumables");
         let fields = cat.effect_fields();
 
         assert_eq!(fields.get("workTime"), Some(&28.0_f32));
@@ -2362,6 +3873,89 @@ mod camera_tests {
         assert_eq!(fields.get("shootShift"), Some(&3.0_f32));
         // non-numeric string fields are skipped.
         assert!(!fields.contains_key("consumableType"));
+    }
+
+    #[test]
+    fn build_ability_category_converts_game_params_markers() {
+        let category = |extra: Vec<(HashableValue, Value)>| -> pickled::Dict {
+            let mut data = vec![(pk("reloadTime"), fv(60.0)), (pk("consumableType"), sv("smokeGenerator"))];
+            data.extend(extra);
+            data.into_iter().collect()
+        };
+
+        let unlimited = build_ability_category(&category(vec![
+            (pk("numConsumables"), Value::I64(-1)),
+            (pk("workTime"), fv(10.0)),
+            (pk("group"), sv("squadron")),
+            (pk("iconIDs"), sv("")),
+        ]))
+        .expect("valid category");
+        assert_eq!(
+            unlimited.lifecycle(),
+            ConsumableLifecycle::CountBased { charges: ChargeCount::Unlimited, work_time: 10.0 }
+        );
+        assert_eq!(unlimited.group(), Some(ConsumableGroup::Squadron));
+        assert_eq!(unlimited.icon_id(), None);
+        assert_eq!(unlimited.preparation_time(), None);
+
+        let finite = build_ability_category(&category(vec![
+            (pk("numConsumables"), Value::I64(2)),
+            (pk("workTime"), fv(10.0)),
+            (pk("lifeCycleType"), Value::I64(0)),
+        ]))
+        .expect("valid category");
+        assert_eq!(
+            finite.lifecycle(),
+            ConsumableLifecycle::CountBased { charges: ChargeCount::Finite(2), work_time: 10.0 }
+        );
+        assert_eq!(finite.group(), None);
+
+        assert!(
+            build_ability_category(&category(vec![(pk("numConsumables"), Value::I64(-2)), (pk("workTime"), fv(10.0))]))
+                .is_none()
+        );
+        assert!(build_ability_category(&category(vec![(pk("numConsumables"), Value::I64(2))])).is_none());
+        assert!(build_ability_category(&category(Vec::new())).is_none());
+        assert!(build_ability_category(&category(vec![(pk("lifeCycleType"), Value::I64(2))])).is_none());
+    }
+
+    /// TIME_BASED categories carry neither `numConsumables` nor `workTime`, as
+    /// `PCY067_ArtilleryBoosterPremium_TimeBased.PAM_DD_High` shows.
+    #[test]
+    fn build_ability_category_reads_time_based_pool() {
+        let category = |capacity: Value| -> pickled::Dict {
+            vec![
+                (pk("reloadTime"), fv(5.0)),
+                (pk("consumableType"), sv("artilleryBoosters")),
+                (pk("lifeCycleType"), Value::I64(1)),
+                (pk("maxCapacity"), capacity),
+                (pk("minWorkTime"), fv(1.0)),
+                (pk("capacityRegenCoeff"), fv(0.0)),
+                (pk("logic"), dict(vec![(pk("boostCoeff"), fv(0.5))])),
+            ]
+            .into_iter()
+            .collect()
+        };
+
+        let booster = build_ability_category(&category(fv(80.0))).expect("valid category");
+        assert_eq!(
+            booster.lifecycle(),
+            ConsumableLifecycle::TimeBased {
+                capacity: ConsumableCapacity::Seconds(80.0),
+                min_work_time: 1.0,
+                capacity_regen_coeff: 0.0,
+            }
+        );
+        assert_eq!(booster.reload_time(), 5.0);
+        assert_eq!(booster.effect_fields().get("boostCoeff"), Some(&0.5));
+
+        let unlimited = build_ability_category(&category(Value::I64(-1))).expect("valid category");
+        assert!(matches!(
+            unlimited.lifecycle(),
+            ConsumableLifecycle::TimeBased { capacity: ConsumableCapacity::Unlimited, .. }
+        ));
+
+        assert!(build_ability_category(&category(fv(-2.0))).is_none());
     }
 
     /// Build a ship dict mirroring Gearing's (`PASD013_Gearing_1945`) real shape:
@@ -2428,7 +4022,6 @@ mod camera_tests {
         assert_eq!(hull.visibility_factor_by_plane, Some(Km::from(3.41)));
         assert_eq!(hull.visibility_coef_fire, Some(Km::from(2.0)));
         assert_eq!(hull.visibility_coef_fire_by_plane, Some(Km::from(2.0)));
-        assert_eq!(hull.visibility_coef_gk, Some(Km::from(1e-6)));
         assert_eq!(hull.visibility_coef_gk_in_smoke, Some(Km::from(2.83)));
         // visibilityFactorsBySubmarine['PERISCOPE'] (PreprocessedHull.py:13).
         assert_eq!(hull.visibility_factor_by_periscope, Some(Km::from(3.41)));
@@ -2437,9 +4030,123 @@ mod camera_tests {
         assert!((flood - (0.333 - 0.15) / 0.333).abs() < 1e-6, "got {flood}");
         assert_eq!(hull.battery_capacity, Some(240.0));
         assert_eq!(hull.battery_regen_rate, Some(1.2));
+        assert_eq!(
+            hull.flood_nodes,
+            vec![crate::game_params::ttx::components::FloodNode {
+                torpedo_damage_coeff: 0.15,
+                damage_per_sec: crate::game_params::ttx::model::Percent::from(0.5),
+                duration: crate::game_params::ttx::model::Seconds::from(40.0),
+            }]
+        );
 
         let engine = ttx.engine("PAUE903_D10_ENG_STOCK").expect("engine stats present");
         assert_eq!(engine.speed_coef, Some(0.0));
+    }
+
+    #[test]
+    fn in_smoke_visibility_at_or_below_gate_is_absent() {
+        let hull =
+            |range: f64| -> pickled::Dict { vec![(pk("visibilityCoefGKInSmoke"), fv(range))].into_iter().collect() };
+        assert_eq!(read_visibility_in_smoke(&hull(2.83)), Some(2.83));
+        assert_eq!(read_visibility_in_smoke(&hull(0.01)), None);
+        assert_eq!(read_visibility_in_smoke(&hull(0.0)), None);
+        assert_eq!(read_visibility_in_smoke(&pickled::Dict::new()), None);
+    }
+
+    /// Build a minimal ship dict with just an `A_Hull` component carrying
+    /// `burnNodes` and `size`, mirroring Iowa's (`PASB018_Iowa_1944`) real
+    /// GameParams values (jaq-verified).
+    fn hull_with_burn_nodes(entries: Vec<(HashableValue, Value)>) -> pickled::Dict {
+        let a_hull = dict(entries);
+        let hull_components = dict(vec![(pk("hull"), list(vec![sv("A_Hull")]))]);
+        let hull_upgrade = dict(vec![(pk("ucType"), sv("_Hull")), (pk("components"), hull_components)]);
+        let upgrade_info = dict(vec![(pk("PAUH911_Iowa_1944"), hull_upgrade)]);
+
+        vec![
+            (pk("level"), Value::I64(10)),
+            (pk("group"), sv("special")),
+            (pk("ShipUpgradeInfo"), upgrade_info),
+            (pk("A_Hull"), a_hull),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    /// burnNodes is the per-hull fire-resistance stat plus the section count. Both
+    /// are per-hull: surface combatants carry four nodes, most submarines one.
+    #[test]
+    fn hull_burn_nodes_are_extracted() {
+        let ship_data = hull_with_burn_nodes(vec![(
+            pk(keys::BURN_NODES),
+            list(vec![
+                list(vec![fv(0.6004), fv(0.3), fv(60.0)]),
+                list(vec![fv(0.6004), fv(0.3), fv(60.0)]),
+                list(vec![fv(0.6004), fv(0.3), fv(60.0)]),
+                list(vec![fv(0.6004), fv(0.3), fv(60.0)]),
+            ]),
+        )]);
+
+        let vehicle = build_ship(&ship_data);
+        let ttx = vehicle.ttx_components().expect("ttx components extracted");
+        let hull = ttx.hull("PAUH911_Iowa_1944").expect("hull stats present");
+
+        assert_eq!(hull.burn_nodes.len(), 4);
+        assert!((hull.burn_nodes[0].probability - 0.6004).abs() < 1e-6);
+        assert!((hull.burn_nodes[0].damage_per_sec.value() - 0.3).abs() < 1e-6);
+        assert!((hull.burn_nodes[0].duration.value() - 60.0).abs() < 1e-6);
+    }
+
+    /// One unreadable triple must not shrink the section count. The length of
+    /// `burnNodes` is the authority on how many fire sections a hull has, and a
+    /// silently shortened list would hand a four-section hull to the geometry
+    /// resolver as a three-section one.
+    #[test]
+    fn hull_burn_nodes_are_all_or_nothing() {
+        let ship_data = hull_with_burn_nodes(vec![(
+            pk(keys::BURN_NODES),
+            list(vec![
+                list(vec![fv(0.6004), fv(0.3), fv(60.0)]),
+                list(vec![fv(0.6004), fv(0.3)]),
+                list(vec![fv(0.6004), fv(0.3), fv(60.0)]),
+                list(vec![fv(0.6004), fv(0.3), fv(60.0)]),
+            ]),
+        )]);
+
+        let vehicle = build_ship(&ship_data);
+        let ttx = vehicle.ttx_components().expect("ttx components extracted");
+        let hull = ttx.hull("PAUH911_Iowa_1944").expect("hull stats present");
+
+        assert!(hull.burn_nodes.is_empty(), "got {:?}", hull.burn_nodes);
+    }
+
+    /// `burnNodes` is read from a list or a tuple, like every other nested
+    /// vector-of-triples field. Older builds pickle these containers either way.
+    #[test]
+    fn hull_burn_nodes_read_from_a_tuple_container() {
+        let triple = || tuple(vec![fv(0.6004), fv(0.3), fv(60.0)]);
+        let ship_data =
+            hull_with_burn_nodes(vec![(pk(keys::BURN_NODES), tuple(vec![triple(), triple(), triple(), triple()]))]);
+
+        let vehicle = build_ship(&ship_data);
+        let ttx = vehicle.ttx_components().expect("ttx components extracted");
+        let hull = ttx.hull("PAUH911_Iowa_1944").expect("hull stats present");
+
+        assert_eq!(hull.burn_nodes.len(), 4);
+        assert!((hull.burn_nodes[3].duration.value() - 60.0).abs() < 1e-6);
+    }
+
+    /// A hull with no burnNodes key yields an empty list, never a fabricated
+    /// four-node default. A fabricated count would later make fire sections
+    /// "eligible" that do not exist on the ship.
+    #[test]
+    fn hull_without_burn_nodes_yields_empty() {
+        let ship_data = hull_with_burn_nodes(vec![]);
+
+        let vehicle = build_ship(&ship_data);
+        let ttx = vehicle.ttx_components().expect("ttx components extracted");
+        let hull = ttx.hull("PAUH911_Iowa_1944").expect("hull stats present");
+
+        assert!(hull.burn_nodes.is_empty());
     }
 
     /// Build a ship dict mirroring Gearing's (`PASD013_Gearing_1945`) real
@@ -2496,6 +4203,81 @@ mod camera_tests {
         assert!(ttx.torpedoes("NoSuchUpgrade").is_none());
     }
 
+    /// Orzel's (`PWSS508_Orzel`) `A_Torpedoes` grouping: bow and stern groups
+    /// with two loaders each and a rotating launcher with its own loader
+    /// (real values, fewer launchers).
+    #[test]
+    fn build_ship_extracts_torpedo_loader_groups() {
+        let pair = |head: Value, ids: &[i64]| list(vec![head, list(ids.iter().map(|id| Value::I64(*id)).collect())]);
+        let group = |id: i64, hardpoints: &[&str]| {
+            list(vec![Value::I64(id), list(hardpoints.iter().map(|name| sv(name)).collect())])
+        };
+        let launcher = || dict(vec![(pk("numBarrels"), fv(1.0)), (pk("shotDelay"), fv(62.0))]);
+        let a_torpedoes = dict(vec![
+            (pk("HP_WGT_1"), launcher()),
+            (pk("HP_WGT_2"), launcher()),
+            (pk("HP_WGT_5"), launcher()),
+            (pk("HP_WGT_9"), launcher()),
+            (
+                pk("groups"),
+                list(vec![group(0, &["HP_WGT_1", "HP_WGT_2"]), group(1, &["HP_WGT_9"]), group(3, &["HP_WGT_5"])]),
+            ),
+            (
+                pk("groupsDirection"),
+                list(vec![pair(sv("forward"), &[0]), pair(sv("rear"), &[3]), pair(sv("rotating"), &[1])]),
+            ),
+            (
+                pk("loaders"),
+                list(vec![pair(Value::I64(2), &[0]), pair(Value::I64(1), &[1]), pair(Value::I64(2), &[3])]),
+            ),
+        ]);
+
+        let torp_components = dict(vec![(pk("torpedoes"), list(vec![sv("A_Torpedoes")]))]);
+        let torp_upgrade = dict(vec![(pk("ucType"), sv("_Torpedoes")), (pk("components"), torp_components)]);
+        let hull_components = dict(vec![(pk("hull"), list(vec![sv("A_Hull")]))]);
+        let hull_upgrade = dict(vec![(pk("ucType"), sv("_Hull")), (pk("components"), hull_components)]);
+        let a_hull = dict(vec![(pk("health"), fv(10000.0)), (pk("model"), sv("A_Hull.model"))]);
+        let upgrade_info = dict(vec![(pk("PWUH508_Orzel"), hull_upgrade), (pk("PWUT508_Orzel"), torp_upgrade)]);
+        let ship_data: pickled::Dict = vec![
+            (pk("level"), Value::I64(8)),
+            (pk("group"), sv("upgradeable")),
+            (pk("ShipUpgradeInfo"), upgrade_info),
+            (pk("A_Hull"), a_hull),
+            (pk("A_Torpedoes"), a_torpedoes),
+        ]
+        .into_iter()
+        .collect();
+
+        let vehicle = build_ship(&ship_data);
+        let ttx = vehicle.ttx_components().expect("ttx components extracted");
+        let hardpoints = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+
+        assert_eq!(
+            ttx.torpedo_loading("A_Torpedoes"),
+            Some(&TorpedoLoading {
+                loader_groups: vec![
+                    TorpedoLoaderGroup { loaders: LoaderCount(2), hardpoints: hardpoints(&["HP_WGT_1", "HP_WGT_2"]) },
+                    TorpedoLoaderGroup { loaders: LoaderCount(1), hardpoints: hardpoints(&["HP_WGT_9"]) },
+                    TorpedoLoaderGroup { loaders: LoaderCount(2), hardpoints: hardpoints(&["HP_WGT_5"]) },
+                ],
+                directions: vec![
+                    LauncherDirectionGroup {
+                        direction: LauncherDirection::Forward,
+                        hardpoints: hardpoints(&["HP_WGT_1", "HP_WGT_2"]),
+                    },
+                    LauncherDirectionGroup {
+                        direction: LauncherDirection::Rear,
+                        hardpoints: hardpoints(&["HP_WGT_5"])
+                    },
+                    LauncherDirectionGroup {
+                        direction: LauncherDirection::Rotating,
+                        hardpoints: hardpoints(&["HP_WGT_9"]),
+                    },
+                ],
+            })
+        );
+    }
+
     /// A ship with no `_Torpedoes` upgrade extracts no torpedo entries.
     #[test]
     fn build_ship_no_torpedoes_yields_no_torpedo_entry() {
@@ -2517,6 +4299,158 @@ mod camera_tests {
         let ttx = vehicle.ttx_components().expect("ttx components extracted");
         assert!(ttx.torpedoes.is_empty());
         assert!(ttx.torpedoes("PAUH001_Hull").is_none());
+    }
+
+    /// Ise (`PJSB526_Ise`) shape: a `_TorpedoBomber` upgrade naming a component
+    /// with `planes`, and a hull whose `airSupport` component lists the air
+    /// strike aircraft in `ammoList` (real values).
+    #[test]
+    fn build_ship_extracts_squadrons_and_air_strikes() {
+        let bomber_components = dict(vec![(pk("torpedoBomber"), list(vec![sv("A_TorpedoBomber")]))]);
+        let bomber_upgrade = dict(vec![
+            (pk("ucType"), sv("_TorpedoBomber")),
+            (pk("components"), bomber_components),
+            (pk("prev"), sv("")),
+        ]);
+        let a_torpedo_bomber = dict(vec![(pk("planes"), list(vec![sv("PJAB606_ISE_STOCK")]))]);
+
+        let hull_components =
+            dict(vec![(pk("hull"), list(vec![sv("A_Hull")])), (pk("airSupport"), list(vec![sv("A_AirSupport")]))]);
+        let hull_upgrade = dict(vec![(pk("ucType"), sv("_Hull")), (pk("components"), hull_components)]);
+        let a_hull = dict(vec![(pk("health"), fv(68300.0)), (pk("model"), sv("A_Hull.model"))]);
+        let a_air_support = dict(vec![
+            (pk("ammoList"), list(vec![sv("PJAD904_ASW_T5")])),
+            (pk("chargesNum"), Value::I64(1)),
+            (pk("reloadTime"), fv(20.0)),
+            (pk("maxDist"), Value::I64(8000)),
+        ]);
+
+        let upgrade_info = dict(vec![(pk("PJUH550_ISE"), hull_upgrade), (pk("PJUB550_TB_ISE"), bomber_upgrade)]);
+        let ship_data: pickled::Dict = vec![
+            (pk("level"), Value::I64(6)),
+            (pk("group"), sv("special")),
+            (pk("ShipUpgradeInfo"), upgrade_info),
+            (pk("A_Hull"), a_hull),
+            (pk("A_TorpedoBomber"), a_torpedo_bomber),
+            (pk("A_AirSupport"), a_air_support),
+        ]
+        .into_iter()
+        .collect();
+
+        let vehicle = build_ship(&ship_data);
+        let ttx = vehicle.ttx_components().expect("ttx components extracted");
+
+        let squadron = ttx.squadrons.get("PJUB550_TB_ISE").expect("torpedo bomber upgrade parsed");
+        assert_eq!(squadron.slot, crate::game_params::ttx::components::PlaneSlot::TorpedoBomber);
+        assert_eq!(squadron.planes, vec!["PJAB606_ISE_STOCK".to_string()]);
+        assert!(squadron.stock);
+
+        let strike = ttx.air_supports.get("PJUH550_ISE").expect("air strike parsed");
+        assert_eq!(strike.planes, vec!["PJAD904_ASW_T5".to_string()]);
+        assert_eq!(strike.charges, Some(1));
+        assert_eq!(strike.reload_time, Some(crate::game_params::ttx::model::Seconds::from(20.0)));
+        assert_eq!(strike.max_dist, Some(Meters::from(8000.0)));
+    }
+
+    /// Gearing (`PASD013_Gearing_1945`) shape: a hull whose `depthCharges`
+    /// component has two roller tracks of 4 and six throwers of 1 (real
+    /// values, two of the throwers here).
+    #[test]
+    fn build_ship_extracts_depth_charges() {
+        let hull_components = dict(vec![
+            (pk("hull"), list(vec![sv("A_Hull")])),
+            (pk("depthCharges"), list(vec![sv("A_DepthChargeGuns")])),
+        ]);
+        let hull_upgrade = dict(vec![(pk("ucType"), sv("_Hull")), (pk("components"), hull_components)]);
+        let a_hull = dict(vec![(pk("health"), fv(19100.0)), (pk("model"), sv("A_Hull.model"))]);
+        let roller =
+            || dict(vec![(pk("numBombs"), Value::I64(4)), (pk("ammoList"), list(vec![sv("PAPD001_mk6_mod1")]))]);
+        let thrower =
+            || dict(vec![(pk("numBombs"), Value::I64(1)), (pk("ammoList"), list(vec![sv("PAPD003_mk6_mod1_shoot")]))]);
+        let depth_charges = dict(vec![
+            (pk("HP_AGB_7"), roller()),
+            (pk("HP_AGB_8"), roller()),
+            (pk("HP_AGB_1"), thrower()),
+            (pk("HP_AGB_2"), thrower()),
+            (pk("maxPacks"), Value::I64(2)),
+            (pk("numShots"), Value::I64(1)),
+            (pk("reloadTime"), fv(40.0)),
+        ]);
+
+        let upgrade_info = dict(vec![(pk("PAUH911_Gearing_1945"), hull_upgrade)]);
+        let ship_data: pickled::Dict = vec![
+            (pk("level"), Value::I64(10)),
+            (pk("group"), sv("upgradeable")),
+            (pk("ShipUpgradeInfo"), upgrade_info),
+            (pk("A_Hull"), a_hull),
+            (pk("A_DepthChargeGuns"), depth_charges),
+        ]
+        .into_iter()
+        .collect();
+
+        let vehicle = build_ship(&ship_data);
+        let ttx = vehicle.ttx_components().expect("ttx components extracted");
+        let charges = ttx.depth_charges.get("PAUH911_Gearing_1945").expect("depth charges parsed");
+        assert_eq!(charges.charges, Some(2));
+        assert_eq!(charges.reload_time, Some(crate::game_params::ttx::model::Seconds::from(40.0)));
+        assert_eq!(charges.launchers.len(), 4);
+        assert_eq!(charges.depth_charges_per_attack(), Some(10));
+        assert_eq!(charges.projectile(), Some("PAPD003_mk6_mod1_shoot"));
+    }
+
+    /// Kleber (`PFSD110_Kleber`) shape: hull sections with `hlType`, where the
+    /// midsection is a saturating `simple_hitlocation` draining `Hull`, beside
+    /// a gun hit location that is not a hull section (real values).
+    #[test]
+    fn build_ship_extracts_hull_hit_locations() {
+        use crate::game_params::ttx::components::HullSectionType;
+
+        let hull_components = dict(vec![(pk("hull"), list(vec![sv("A_Hull")]))]);
+        let hull_upgrade = dict(vec![(pk("ucType"), sv("_Hull")), (pk("components"), hull_components)]);
+        let section = |hl_type: &str, max_hp: f64, volume_coeff: f64, parent: Option<&str>| {
+            let mut entries = vec![
+                (pk("hlType"), sv(hl_type)),
+                (pk("maxHP"), fv(max_hp)),
+                (pk("volumeCoeff"), fv(volume_coeff)),
+                (pk("regeneratedHPPart"), fv(0.5)),
+                (pk("enhancedRegeneratedHPPart"), fv(0.0)),
+            ];
+            if let Some(parent) = parent {
+                entries.push((pk("parentHL"), sv(parent)));
+            }
+            dict(entries)
+        };
+        let a_hull = dict(vec![
+            (pk("health"), fv(21900.0)),
+            (pk("Cas"), section("simple_hitlocation", 2800.0, 0.165, Some("Hull"))),
+            (pk("Bow"), section("simple_hitlocation", 1700.0, 0.165, Some("Hull"))),
+            (pk("Hull"), section("hull_hitlocation", 16400.0, 0.165, None)),
+            (pk("HP_FGM_1"), section("artillery_hitlocation", 500.0, 0.1, None)),
+        ]);
+
+        let upgrade_info = dict(vec![(pk("PFUH110_Kleber"), hull_upgrade)]);
+        let ship_data: pickled::Dict = vec![
+            (pk("level"), Value::I64(10)),
+            (pk("group"), sv("upgradeable")),
+            (pk("ShipUpgradeInfo"), upgrade_info),
+            (pk("A_Hull"), a_hull),
+        ]
+        .into_iter()
+        .collect();
+
+        let vehicle = build_ship(&ship_data);
+        let ttx = vehicle.ttx_components().expect("ttx components extracted");
+        let sections = &ttx.hull("PFUH110_Kleber").expect("hull parsed").hit_locations;
+        let names: Vec<&str> = sections.iter().map(|section| section.name.as_str()).collect();
+        assert_eq!(names, ["Bow", "Cas", "Hull"], "sorted by name, gun hit location left out");
+
+        let midsection = &sections[1];
+        assert_eq!(midsection.section_type, HullSectionType::Simple);
+        assert_eq!(midsection.max_hp, Some(crate::game_params::ttx::model::Hp::from(2800.0)));
+        assert_eq!(midsection.parent.as_deref(), Some("Hull"));
+        assert_eq!(midsection.volume_coeff, Some(0.165));
+        assert_eq!(sections[2].section_type, HullSectionType::Hull);
+        assert_eq!(sections[2].parent, None);
     }
 
     /// Build a ship dict mirroring Worcester's (`PASC016_Worcester_1948`) real
@@ -2652,6 +4586,7 @@ mod camera_tests {
         assert_eq!(ttx.fire_control_max_dist_coef("PAUS821_Suo"), Some(1.0));
         assert_eq!(ttx.fire_control_max_dist_coef("PAUS822_Suo"), Some(1.1));
         assert_eq!(ttx.fire_control_max_dist_coef("NoSuchUpgrade"), None);
+        assert_eq!(ttx.fire_control_sigma_count_coef("PAUS822_Suo"), Some(1.0));
     }
 
     /// A ship with no `_Suo` upgrade extracts no fire-control entries.
@@ -2675,6 +4610,188 @@ mod camera_tests {
         let ttx = vehicle.ttx_components().expect("ttx components extracted");
         assert!(ttx.fire_controls.is_empty());
         assert!(ttx.fire_control_max_dist_coef("PAUH001_Hull").is_none());
+    }
+
+    /// Mirrors Baltimore's `ShipUpgradeInfo`: a researchable hull unlocking the
+    /// next ship, a zero doubloon price, and an empty `requiredShip`.
+    #[test]
+    fn build_ship_extracts_research_costs_and_links() {
+        let hull_components = dict(vec![(pk("hull"), list(vec![sv("A_Hull")]))]);
+        let hull_upgrade = dict(vec![
+            (pk("ucType"), sv("_Hull")),
+            (pk("components"), hull_components),
+            (pk("nextShips"), list(vec![sv("PASC020_Des_Moines_1948")])),
+            (pk("prev"), sv("PAUH801_Baltimore_1944")),
+        ]);
+        let stock_hull = dict(vec![(pk("ucType"), sv("_Hull")), (pk("nextShips"), list(vec![])), (pk("prev"), sv(""))]);
+        let a_hull = dict(vec![(pk("health"), fv(10000.0)), (pk("model"), sv("A_Hull.model"))]);
+        let upgrade_info = dict(vec![
+            (pk("PAUH801_Baltimore_1944"), stock_hull),
+            (pk("PAUH802_Baltimore_1948"), hull_upgrade),
+            (pk("costCR"), iv(13_600_000)),
+            (pk("costGold"), iv(0)),
+            (pk("costXP"), iv(165_000)),
+            (pk("requiredShip"), sv("")),
+        ]);
+
+        let ship_data: pickled::Dict = vec![
+            (pk("level"), Value::I64(9)),
+            (pk("group"), sv("upgradeable")),
+            (pk("ShipUpgradeInfo"), upgrade_info),
+            (pk("A_Hull"), a_hull),
+        ]
+        .into_iter()
+        .collect();
+
+        let research = build_ship(&ship_data).research().clone();
+        assert_eq!(research.cost_credits(), Some(super::super::types::Credits::new(13_600_000)));
+        assert_eq!(research.cost_doubloons(), None);
+        assert_eq!(research.cost_xp(), Some(super::super::types::Experience::new(165_000)));
+        assert_eq!(research.next_ships(), ["PASC020_Des_Moines_1948".to_owned()]);
+        assert_eq!(research.required_ship(), None);
+    }
+
+    #[test]
+    fn mounts_carry_traverse_dead_zones_barrels_and_ammo() {
+        // Tianjin PZSC719 HP_ZGS_1: unlimited rotation with a rear dead zone;
+        // Des Moines HP_AGM_3: limited to +-150.
+        let atba = dict(vec![(
+            pk("HP_ZGS_1"),
+            dict(vec![
+                (pk("model"), sv("content/gun.model")),
+                (pk("typeinfo"), typeinfo("China", "Secondary", "Gun")),
+                (pk("horizSector"), tuple(vec![fv(0.0), fv(0.0)])),
+                (pk("deadZone"), tuple(vec![tuple(vec![fv(147.0), fv(-147.0)])])),
+                (pk("numBarrels"), fv(2.0)),
+                (pk("ammoList"), tuple(vec![sv("PZPA001_HE")])),
+            ]),
+        )]);
+        let artillery = dict(vec![(
+            pk("HP_AGM_3"),
+            dict(vec![
+                (pk("model"), sv("content/turret.model")),
+                (pk("horizSector"), tuple(vec![fv(-150.0), iv(150)])),
+                (pk("deadZone"), tuple(vec![])),
+                (pk("numBarrels"), fv(3.0)),
+            ]),
+        )]);
+        let ship_data: pickled::Dict = vec![(pk("A_ATBA"), atba), (pk("A_Artillery"), artillery)].into_iter().collect();
+
+        let secondary = &extract_mounts(&ship_data, "A_ATBA")[0];
+        assert_eq!(secondary.traverse(), Some(Traverse::Unlimited));
+        assert_eq!(secondary.num_barrels(), Some(2));
+        assert_eq!(secondary.ammo(), ["PZPA001_HE".to_owned()]);
+        assert_eq!(secondary.can_fire_at(Degrees::new(146.0)), Some(true));
+        assert_eq!(secondary.can_fire_at(Degrees::new(180.0)), Some(false));
+        assert_eq!(secondary.can_fire_at(Degrees::new(-147.0)), Some(false));
+        assert_eq!(secondary.can_fire_at(Degrees::new(-146.0)), Some(true));
+
+        let turret = &extract_mounts(&ship_data, "A_Artillery")[0];
+        assert_eq!(turret.num_barrels(), Some(3));
+        assert_eq!(turret.can_fire_at(Degrees::new(150.0)), Some(true));
+        assert_eq!(turret.can_fire_at(Degrees::new(151.0)), Some(false));
+        assert_eq!(turret.can_fire_at(Degrees::new(-150.0)), Some(true));
+        assert_eq!(turret.can_fire_at(Degrees::new(0.0)), Some(true));
+        assert_eq!(turret.can_fire_at(Degrees::new(180.0)), Some(false));
+    }
+
+    #[test]
+    fn mounts_carry_their_own_game_params_entry() {
+        let artillery = dict(vec![
+            (
+                pk("HP_AGM_1"),
+                dict(vec![
+                    (pk("model"), sv("content/turret.model")),
+                    (pk("id"), iv(4258916336)),
+                    (pk("index"), sv("PAGM034")),
+                    (pk("name"), sv("PAGM034_16in50_Mk7")),
+                ]),
+            ),
+            (pk("HP_AGM_2"), dict(vec![(pk("model"), sv("content/turret.model"))])),
+        ]);
+        let ship_data: pickled::Dict = vec![(pk("A_Artillery"), artillery)].into_iter().collect();
+        let mounts = extract_mounts(&ship_data, "A_Artillery");
+        let mount = |name: &str| mounts.iter().find(|mount| mount.hp_name() == name).expect("mount parsed");
+
+        let expected =
+            MountParam::new(GameParamId::from(4258916336u64), "PAGM034".to_owned(), "PAGM034_16in50_Mk7".to_owned());
+        assert_eq!(mount("HP_AGM_1").param(), Some(&expected));
+        assert_eq!(mount("HP_AGM_2").param(), None);
+    }
+
+    #[test]
+    fn buildings_list_their_mounts_across_components() {
+        let mount = |model: &str, dead: &str| dict(vec![(pk("model"), sv(model)), (pk("deadMesh"), sv(dead))]);
+        let building_data: pickled::Dict = vec![
+            (
+                pk("artillery"),
+                dict(vec![
+                    (pk("HP_CGM_2"), mount("content/gun.model", "")),
+                    (pk("HP_CGM_1"), mount("content/gun.model", "content/gun_dead.model")),
+                    (pk("sectors"), sv("not a mount")),
+                ]),
+            ),
+            (pk("airDefense"), dict(vec![(pk("HP_AIR_1"), mount("content/aa.model", "content/aa_dead.model"))])),
+            (pk("hull"), dict(vec![(pk("model"), sv("content/building.model"))])),
+        ]
+        .into_iter()
+        .collect();
+
+        let mounts = building_mounts(&building_data);
+        let mounts: Vec<(&str, &str)> = mounts.iter().map(|mount| (mount.hp_name(), mount.model_path())).collect();
+        assert_eq!(
+            mounts,
+            [("HP_AIR_1", "content/aa.model"), ("HP_CGM_1", "content/gun.model"), ("HP_CGM_2", "content/gun.model")]
+        );
+        assert_eq!(building_mount_dead_models(&building_data), ["content/aa_dead.model", "content/gun_dead.model"]);
+    }
+
+    /// Fixed tubes whose torpedoes turn after launch fire across the turn,
+    /// and a dead zone keeps the launcher yaws it covers out of it.
+    #[test]
+    fn torpedo_start_maneuver_widens_where_launchers_fire() {
+        // Defence PBSC810 HP_BGT_2: fixed tubes, torpedoes turn up to 65 deg
+        // to starboard. Myoko PJSC705 HP_JGT_3: a dead zone near the bow and
+        // a turn of up to 15 deg aft.
+        let torpedoes = dict(vec![
+            (
+                pk("HP_BGT_2"),
+                dict(vec![
+                    (pk("model"), sv("content/tubes.model")),
+                    (pk("horizSector"), tuple(vec![fv(-0.1), fv(0.1)])),
+                    (pk("deadZone"), tuple(vec![])),
+                    (pk("additionalAimSector"), tuple(vec![fv(0.0), fv(65.0)])),
+                    (pk("numBarrels"), fv(4.0)),
+                ]),
+            ),
+            (
+                pk("HP_JGT_3"),
+                dict(vec![
+                    (pk("model"), sv("content/tubes.model")),
+                    (pk("horizSector"), tuple(vec![fv(0.0), fv(88.0)])),
+                    (pk("deadZone"), tuple(vec![tuple(vec![fv(0.0), fv(36.0)])])),
+                    (pk("additionalAimSector"), tuple(vec![fv(-0.0), fv(15.0)])),
+                    (pk("numBarrels"), fv(3.0)),
+                ]),
+            ),
+        ]);
+        let ship_data: pickled::Dict = vec![(pk("A_Torpedoes"), torpedoes)].into_iter().collect();
+        let mounts = extract_mounts(&ship_data, "A_Torpedoes");
+        let mount = |name: &str| mounts.iter().find(|mount| mount.hp_name() == name).expect("mount parsed");
+
+        let fixed = mount("HP_BGT_2");
+        assert_eq!(fixed.aim_offsets(), Some(YawSector::new(Degrees::new(0.0), Degrees::new(65.0))));
+        assert_eq!(fixed.can_fire_at(Degrees::new(0.0)), Some(true));
+        assert_eq!(fixed.can_fire_at(Degrees::new(30.0)), Some(true));
+        assert_eq!(fixed.can_fire_at(Degrees::new(65.0)), Some(true));
+        assert_eq!(fixed.can_fire_at(Degrees::new(66.0)), Some(false));
+        assert_eq!(fixed.can_fire_at(Degrees::new(-5.0)), Some(false));
+
+        let turning = mount("HP_JGT_3");
+        assert_eq!(turning.can_fire_at(Degrees::new(20.0)), Some(false));
+        assert_eq!(turning.can_fire_at(Degrees::new(37.0)), Some(true));
+        assert_eq!(turning.can_fire_at(Degrees::new(100.0)), Some(true));
+        assert_eq!(turning.can_fire_at(Degrees::new(104.0)), Some(false));
     }
 }
 
@@ -2782,10 +4899,28 @@ mod crew_skill_logic_trigger_tests {
 
         let skills = build_skill_with_trigger(entries);
         let trigger = skills[0].logic_trigger().expect("trigger present");
-        let heat = trigger.heat_interpolator();
+        let heat = trigger.heat_interpolator().expect("heat interpolator present");
         assert_eq!(heat.points(), &[(0.0, 0.0), (10.0, 0.5), (45.0, 1.0)]);
-        let cool = trigger.cooling_interpolator();
+        let cool = trigger.cooling_interpolator().expect("cooling interpolator present");
         assert_eq!(cool.points(), &[(0.0, 1.0), (10.0, 0.0)]);
+    }
+
+    #[test]
+    fn interpolators_parsed_from_tuples() {
+        let mut entries = base_trigger_entries("atbaHeat");
+        entries.push((
+            pk("heatInterpolator"),
+            Value::Tuple(pickled::value::SharedFrozen::new(vec![
+                list(vec![fv(0.0), fv(0.0)]),
+                list(vec![fv(10.0), fv(0.5)]),
+                list(vec![fv(45.0), fv(1.0)]),
+            ])),
+        ));
+
+        let skills = build_skill_with_trigger(entries);
+        let trigger = skills[0].logic_trigger().expect("trigger present");
+        let heat = trigger.heat_interpolator().expect("heat interpolator present");
+        assert_eq!(heat.points(), &[(0.0, 0.0), (10.0, 0.5), (45.0, 1.0)]);
     }
 
     #[test]
@@ -2796,8 +4931,8 @@ mod crew_skill_logic_trigger_tests {
         let trigger = skills[0].logic_trigger().expect("trigger present");
         assert!(trigger.count_to_modifier().is_empty());
         assert_eq!(trigger.damage_value(), None);
-        assert!(trigger.heat_interpolator().is_empty());
-        assert!(trigger.cooling_interpolator().is_empty());
+        assert_eq!(trigger.heat_interpolator(), None);
+        assert_eq!(trigger.cooling_interpolator(), None);
     }
 }
 

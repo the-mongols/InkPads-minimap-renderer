@@ -353,7 +353,7 @@ fn capture_frames(filename: &str) -> String {
 
     let total_packets = {
         let mut parser = wows_replays::packet2::Parser::with_version(specs, version);
-        let mut remaining = &replay_count.packet_data[..];
+        let mut remaining = replay_count.packet_data();
         let mut n = 0usize;
         while !remaining.is_empty() {
             match parser.parse_packet(&mut remaining) {
@@ -376,7 +376,7 @@ fn capture_frames(filename: &str) -> String {
 
     // Main pass: drive BattleWorld and collect frames
     let replay_main = ReplayFile::from_file(&path).unwrap_or_else(|e| panic!("failed to parse {filename}: {e:?}"));
-    let meta: &'static wows_replays::ReplayMeta = Box::leak(Box::new(replay_main.meta));
+    let meta: &'static wows_replays::ReplayMeta = Box::leak(Box::new(replay_main.meta.clone()));
 
     let mut world = wows_battle_world::BattleWorld::new(meta, res.provider, Some(res.constants));
     for (entity_id, fact) in &facts {
@@ -399,7 +399,7 @@ fn capture_frames(filename: &str) -> String {
     renderer.set_salvo_flight_times(std::sync::Arc::new(salvo_flight_times));
 
     let mut parser = wows_replays::packet2::Parser::with_version(specs, version);
-    let mut remaining = &replay_main.packet_data[..];
+    let mut remaining = replay_main.packet_data();
     let mut count = 0usize;
     let mut mid_frame: Option<Vec<DrawCommand>> = None;
 

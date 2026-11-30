@@ -3,7 +3,7 @@ source: crates/wows-battle-world/tests/corpus_golden.rs
 expression: report_snapshot(filename)
 ---
 arena_id: ArenaId(7138490716282280)
-version: "Version { major: 0, minor: 11, patch: 9, build: 6359964 }"
+version: "Version { major: 0, minor: 11, patch: 9, build: Some(6359964) }"
 map_name: spaces/37_Ridge
 game_mode: ArmsRace
 game_type: Known(Random)
@@ -19,194 +19,218 @@ players:
     name: MareZara
     entity_id: 1662064
     team_id: 1
-    meta_ship_id: 805371657
+    player_id: 805371657
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(3761125136)
+    division: ~
   - account_id: 501201250
     name: WeirdAl
     entity_id: 1662068
     team_id: 0
-    meta_ship_id: 805338254
+    player_id: 805338254
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4180621104)
+    division: ~
   - account_id: 501475910
     name: Hlghwayman
     entity_id: 1662062
     team_id: 0
-    meta_ship_id: 805494661
+    player_id: 805494661
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3552491216)
+    division: ~
   - account_id: 503837466
     name: Memorium
     entity_id: 1662108
     team_id: 1
-    meta_ship_id: 939537535
+    player_id: 939537535
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4076746544)
+    division: ~
   - account_id: 505984210
     name: PajaKourka
     entity_id: 1662090
     team_id: 1
-    meta_ship_id: 805489376
+    player_id: 805489376
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(3760109264)
+    division: ~
   - account_id: 507392887
     name: Jocker_X
     entity_id: 1662080
     team_id: 0
-    meta_ship_id: 939632709
+    player_id: 939632709
     relation: Relation(0)
     is_bot: false
     vehicle_id: GameParamId(3752736720)
+    division: ~
   - account_id: 509949323
     name: Richard_E_Byrd
     entity_id: 1662066
     team_id: 0
-    meta_ship_id: 805705227
+    player_id: 805705227
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4181669840)
+    division: ~
   - account_id: 510312238
     name: Ozsi66
     entity_id: 1662096
     team_id: 0
-    meta_ship_id: 939764710
+    player_id: 939764710
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4180587984)
+    division: ~
   - account_id: 511691014
     name: blackwar14
     entity_id: 1662088
     team_id: 1
-    meta_ship_id: 939738462
+    player_id: 939738462
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4182718256)
+    division: A
   - account_id: 513459551
     name: xavier242
     entity_id: 1662082
     team_id: 0
-    meta_ship_id: 939755080
+    player_id: 939755080
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4182652624)
+    division: A
   - account_id: 530823401
     name: cyfronik
     entity_id: 1662100
     team_id: 0
-    meta_ship_id: 805595503
+    player_id: 805595503
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4181604048)
+    division: ~
   - account_id: 531066875
     name: Max_walentiner
     entity_id: 1662072
     team_id: 1
-    meta_ship_id: 939740568
+    player_id: 939740568
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4181604176)
+    division: ~
   - account_id: 546451275
     name: Pin_Zao
     entity_id: 1662098
     team_id: 1
-    meta_ship_id: 805666790
+    player_id: 805666790
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4181636304)
+    division: ~
   - account_id: 552005826
     name: JpSLone_Gunman
     entity_id: 1662084
     team_id: 0
-    meta_ship_id: 805546965
+    player_id: 805546965
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4075697968)
+    division: ~
   - account_id: 560694328
     name: _SpOOKie_
     entity_id: 1662074
     team_id: 1
-    meta_ship_id: 939587364
+    player_id: 939587364
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4181669680)
+    division: ~
   - account_id: 565585743
     name: sihargin
     entity_id: 1662092
     team_id: 0
-    meta_ship_id: 805427426
+    player_id: 805427426
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4181636912)
+    division: ~
   - account_id: 567319600
     name: FaridGL
     entity_id: 1662078
     team_id: 1
-    meta_ship_id: 939795907
+    player_id: 939795907
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4181637072)
+    division: ~
   - account_id: 571545331
     name: Bloodymary6666
     entity_id: 1662076
     team_id: 1
-    meta_ship_id: 805567278
+    player_id: 805567278
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4284430032)
+    division: A
   - account_id: 573649752
     name: walygator333
     entity_id: 1662106
     team_id: 1
-    meta_ship_id: 939786749
+    player_id: 939786749
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4077795024)
+    division: ~
   - account_id: 573786088
     name: XyToMsJr
     entity_id: 1662086
     team_id: 0
-    meta_ship_id: 939695064
+    player_id: 939695064
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4286527472)
+    division: B
   - account_id: 579929143
     name: Timotety
     entity_id: 1662102
     team_id: 1
-    meta_ship_id: 939560688
+    player_id: 939560688
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4286527472)
+    division: ~
   - account_id: 587896524
     name: NotMay
     entity_id: 1662104
     team_id: 0
-    meta_ship_id: 939553140
+    player_id: 939553140
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4182718288)
+    division: A
   - account_id: 588634033
     name: GlurakLetsPlay_
     entity_id: 1662094
     team_id: 0
-    meta_ship_id: 939736036
+    player_id: 939736036
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4284430032)
+    division: B
   - account_id: 599510374
     name: D_o_n_a_t_o_r_11320697
     entity_id: 1662070
     team_id: 1
-    meta_ship_id: 805619087
+    player_id: 805619087
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(3666818896)
+    division: ~
 frags:
   - killer_account_id: 500094382
     killer_name: MareZara
@@ -370,3 +394,6 @@ self_damage_stats:
     total: 89790.055
 active_consumable_avatars: 22
 active_consumable_total: 102
+burn_state_changes: 81
+presence_vehicles: 24
+presence_windows: 91

@@ -3,7 +3,7 @@ source: crates/wows-battle-world/tests/corpus_golden.rs
 expression: report_snapshot(filename)
 ---
 arena_id: ArenaId(2121380579825640)
-version: "Version { major: 14, minor: 2, patch: 0, build: 9643943 }"
+version: "Version { major: 14, minor: 2, patch: 0, build: Some(9643943) }"
 map_name: spaces/15_NE_north
 game_mode: domination_2point
 game_type: Known(Random)
@@ -19,194 +19,218 @@ players:
     name: rpaugh0
     entity_id: 493971
     team_id: 0
-    meta_ship_id: 402914170
+    player_id: 402914170
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4288624336)
+    division: ~
   - account_id: 1004286961
     name: jarnalf
     entity_id: 493955
     team_id: 1
-    meta_ship_id: 268485702
+    player_id: 268485702
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4281284304)
+    division: ~
   - account_id: 1004663687
     name: rosco99
     entity_id: 493925
     team_id: 0
-    meta_ship_id: 268725383
+    player_id: 268725383
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4182685008)
+    division: ~
   - account_id: 1006228704
     name: TRAK102
     entity_id: 493941
     team_id: 0
-    meta_ship_id: 268562311
+    player_id: 268562311
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3553572144)
+    division: ~
   - account_id: 1010258818
     name: TrueNorthS
     entity_id: 493931
     team_id: 0
-    meta_ship_id: 403041826
+    player_id: 403041826
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4182652624)
+    division: ~
   - account_id: 1010300102
     name: nuker2099
     entity_id: 493963
     team_id: 0
-    meta_ship_id: 268710483
+    player_id: 268710483
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3542071248)
+    division: ~
   - account_id: 1014468458
     name: Kellorian
     entity_id: 493947
     team_id: 1
-    meta_ship_id: 402854717
+    player_id: 402854717
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4181604144)
+    division: ~
   - account_id: 1014780665
     name: Scopalomine
     entity_id: 493961
     team_id: 1
-    meta_ship_id: 402852002
+    player_id: 402852002
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4076779344)
+    division: ~
   - account_id: 1015653248
     name: gir6865
     entity_id: 493943
     team_id: 1
-    meta_ship_id: 402732085
+    player_id: 402732085
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(3742316496)
+    division: ~
   - account_id: 1025208758
     name: Italian_Bandit
     entity_id: 493951
     team_id: 1
-    meta_ship_id: 402921536
+    player_id: 402921536
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4183701200)
+    division: ~
   - account_id: 1029102229
     name: awesome101_21x
     entity_id: 493965
     team_id: 0
-    meta_ship_id: 268771463
+    player_id: 268771463
     relation: Relation(0)
     is_bot: false
     vehicle_id: GameParamId(4181603632)
+    division: A
   - account_id: 1029329477
     name: Poland_5
     entity_id: 493935
     team_id: 1
-    meta_ship_id: 268612261
+    player_id: 268612261
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4282333168)
+    division: ~
   - account_id: 1034261126
     name: BBAZ311
     entity_id: 493967
     team_id: 0
-    meta_ship_id: 402705766
+    player_id: 402705766
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4181637104)
+    division: ~
   - account_id: 1037645144
     name: RangeMasters
     entity_id: 493969
     team_id: 1
-    meta_ship_id: 268625644
+    player_id: 268625644
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(3752736208)
+    division: ~
   - account_id: 1039403360
     name: Blue___Heart
     entity_id: 493949
     team_id: 0
-    meta_ship_id: 403042110
+    player_id: 403042110
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3552491344)
+    division: A
   - account_id: 1042962974
     name: Pinnaclen
     entity_id: 493937
     team_id: 0
-    meta_ship_id: 403172135
+    player_id: 403172135
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4078843344)
+    division: ~
   - account_id: 1043860249
     name: CaptScruffy
     entity_id: 493953
     team_id: 0
-    meta_ship_id: 402931268
+    player_id: 402931268
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4078352368)
+    division: ~
   - account_id: 1046909442
     name: Gato2112
     entity_id: 493957
     team_id: 1
-    meta_ship_id: 268755146
+    player_id: 268755146
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4182685104)
+    division: ~
   - account_id: 1054255687
     name: Taylor97_2023
     entity_id: 493927
     team_id: 1
-    meta_ship_id: 403019116
+    player_id: 403019116
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4078352368)
+    division: ~
   - account_id: 1055292445
     name: _Lionsteel
     entity_id: 493929
     team_id: 1
-    meta_ship_id: 402876311
+    player_id: 402876311
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4076779504)
+    division: ~
   - account_id: 1059884692
     name: Xen_Master
     entity_id: 493959
     team_id: 1
-    meta_ship_id: 402897228
+    player_id: 402897228
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4183766480)
+    division: ~
   - account_id: 1064567040
     name: IndianBobber
     entity_id: 493945
     team_id: 1
-    meta_ship_id: 403094841
+    player_id: 403094841
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4265588720)
+    division: ~
   - account_id: 1065187235
     name: Kylesku
     entity_id: 493933
     team_id: 0
-    meta_ship_id: 403178659
+    player_id: 403178659
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3762239472)
+    division: ~
   - account_id: 1066323966
     name: mdsagct
     entity_id: 493939
     team_id: 0
-    meta_ship_id: 402998057
+    player_id: 402998057
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4282333168)
+    division: ~
 frags:
   - killer_account_id: 1004286961
     killer_name: jarnalf
@@ -433,3 +457,6 @@ self_damage_stats:
     total: 87867
 active_consumable_avatars: 17
 active_consumable_total: 52
+burn_state_changes: 56
+presence_vehicles: 24
+presence_windows: 63

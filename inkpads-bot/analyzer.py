@@ -291,12 +291,15 @@ class ReplayAnalyzer:
 
         return sorted(self.events, key=lambda e: e["time"])
 
-    def _run_replayshark(self) -> List[Dict[str, Any]]:
+    MAX_REPLAY_HEADER_BYTES = 10 * 1024 * 1024
+    REPLAYSHARK_TIMEOUT_SEC = int(os.getenv("REPLAYSHARK_TIMEOUT_SEC", "120"))
+
+    def _build_replayshark_cmd(self, subcommand_args: List[str]) -> List[str]:
         script_dir = os.path.dirname(os.path.abspath(__file__))
         extracted_path = _find_extracted_dir(script_dir)
         shark_exe = _find_shark_exe(script_dir)
         wows_path = os.getenv("WOWS_PATH", "C:\\Games\\World_of_Warships")
-        
+
         # Read replay version from header to see if we can use offline extracted specs
         use_game_dir = True
         try:
@@ -304,38 +307,67 @@ class ReplayAnalyzer:
                 header = f.read(12)
                 if len(header) == 12:
                     import struct
-                    magic, block_count, meta_len = struct.unpack("<III", header)
-                    meta_bytes = f.read(meta_len)
-                    meta = json.loads(meta_bytes.decode("utf-8", errors="ignore"))
-                    version_str = meta.get("clientVersionFromExe", "")
-                    parts = [p.strip() for p in version_str.split(",")]
-                    if len(parts) >= 4:
-                        version = f"{parts[0]}.{parts[1]}.{parts[2]}"
-                        build = parts[3]
-                        spec_dir = os.path.join(extracted_path, f"{version}_{build}")
-                        if os.path.isdir(spec_dir):
-                            use_game_dir = False
-                            logger.info(f"Using offline extracted specs for replay version {version}_{build}")
+                    _, _, meta_len = struct.unpack("<III", header)
+                    if 0 < meta_len <= self.MAX_REPLAY_HEADER_BYTES:
+                        meta_bytes = f.read(meta_len)
+                        meta = json.loads(meta_bytes.decode("utf-8", errors="ignore"))
+                        version_str = meta.get("clientVersionFromExe", "")
+                        parts = [p.strip() for p in version_str.split(",")]
+                        if len(parts) >= 4:
+                            version = f"{parts[0]}.{parts[1]}.{parts[2]}"
+                            build = parts[3]
+                            spec_dir = os.path.join(extracted_path, f"{version}_{build}")
+                            if os.path.isdir(spec_dir):
+                                use_game_dir = False
+                                logger.info(f"Using offline extracted specs for replay version {version}_{build}")
+                                consts_path = os.path.join(spec_dir, "constants.json")
+                                if os.path.isfile(consts_path):
+                                    try:
+                                        with open(consts_path, "r", encoding="utf-8") as cf:
+                                            cpri = json.load(cf).get("CLIENT_PUBLIC_RESULTS_INDICES") or {}
+                                        dmg_idx = cpri.get("damage", 438)
+                                        spot_idx = cpri.get("scouting_damage", 424)
+                                        agro_indices = [
+                                            cpri[k] for k in ("agro_art", "agro_tpd", "agro_air", "agro_dbomb")
+                                            if isinstance(cpri.get(k), int)
+                                        ] or [428, 429, 430, 431]
+                                        self._cpr_indices = (dmg_idx, spot_idx, agro_indices)
+                                    except Exception as ce:
+                                        logger.warning(f"Failed to read CLIENT_PUBLIC_RESULTS_INDICES from {consts_path}: {ce}")
         except Exception as e:
             logger.warning(f"Could not parse replay version from header: {e}")
 
         cmd = [shark_exe]
         if use_game_dir:
             cmd.extend(["-g", wows_path])
-        cmd.extend(["-e", extracted_path, "dump", self.input_path])
+        cmd.extend(["-e", extracted_path])
+        cmd.extend(subcommand_args)
+        cmd.append(self.input_path)
+        return cmd
+
+    def _run_replayshark(self) -> List[Dict[str, Any]]:
+        cmd = self._build_replayshark_cmd(["dump"])
         objects = []
+        proc = None
         try:
             proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE,
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace"
             )
-            for line in proc.stdout:
+            stdout_data, _ = proc.communicate(timeout=self.REPLAYSHARK_TIMEOUT_SEC)
+            for line in stdout_data.splitlines():
                 line = line.strip()
-                if not line: continue
+                if not line:
+                    continue
                 try:
                     objects.append(json.loads(line))
-                except: pass
-            proc.wait()
+                except Exception:
+                    pass
+        except subprocess.TimeoutExpired:
+            if proc:
+                proc.kill()
+                proc.wait()
+            logger.error(f"replayshark dump timed out after {self.REPLAYSHARK_TIMEOUT_SEC}s")
         except Exception as e:
             logger.error(f"replayshark execution error: {e}")
         return objects
@@ -346,48 +378,22 @@ class ReplayAnalyzer:
         ship_index format: P<nation2><S><class_char><tier><variant>
         class_char at index 3: B=BB, C=CA/CL, D=DD, S=SS, A=CV
         """
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        extracted_path = _find_extracted_dir(script_dir)
-        shark_exe = _find_shark_exe(script_dir)
-        wows_path = os.getenv("WOWS_PATH", "C:\\Games\\World_of_Warships")
-
-        # Determine whether to use -e or -g (same logic as _run_replayshark)
-        use_game_dir = True
-        try:
-            with open(self.input_path, "rb") as f:
-                import struct
-                header = f.read(12)
-                if len(header) == 12:
-                    _, _, meta_len = struct.unpack("<III", header)
-                    meta_bytes = f.read(meta_len)
-                    meta = json.loads(meta_bytes.decode("utf-8", errors="ignore"))
-                    version_str = meta.get("clientVersionFromExe", "")
-                    parts = [p.strip() for p in version_str.split(",")]
-                    if len(parts) >= 4:
-                        version = f"{parts[0]}.{parts[1]}.{parts[2]}"
-                        build = parts[3]
-                        spec_dir = os.path.join(extracted_path, f"{version}_{build}")
-                        if os.path.isdir(spec_dir):
-                            use_game_dir = False
-        except Exception:
-            pass
-
-        cmd = [shark_exe]
-        if use_game_dir:
-            cmd.extend(["-g", wows_path])
-        cmd.extend(["-e", extracted_path, "query", "players", "--json", self.input_path])
+        cmd = self._build_replayshark_cmd(["query", "players", "--json"])
 
         # ship_index[3] encodes the class: B=BB, C=CA/CL, D=DD, S=SS, A=CV
         INDEX_CLASS_MAP = {"B": "BB", "C": "CA", "D": "DD", "S": "SS", "A": "CV"}
 
+        proc = None
         try:
             proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE,
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace"
             )
-            for line in proc.stdout:
+            stdout_data, _ = proc.communicate(timeout=self.REPLAYSHARK_TIMEOUT_SEC)
+            for line in stdout_data.splitlines():
                 line = line.strip()
-                if not line: continue
+                if not line:
+                    continue
                 try:
                     p = json.loads(line)
                     acct_id = p.get("account_id")
@@ -407,7 +413,11 @@ class ReplayAnalyzer:
                         self.ships[eid]["has_hydro"] = has_hydro
                 except Exception:
                     pass
-            proc.wait()
+        except subprocess.TimeoutExpired:
+            if proc:
+                proc.kill()
+                proc.wait()
+            logger.warning(f"replayshark query players timed out after {self.REPLAYSHARK_TIMEOUT_SEC}s")
         except Exception as e:
             logger.warning(f"replayshark query players failed: {e}")
 
@@ -518,12 +528,14 @@ class ReplayAnalyzer:
                             break
 
                 # League/Rating parsing
-                pb_info = arena.get("pre_battles_info", {})
+                pb_info = arena.get("pre_battles_info") or {}
                 self.league_data = {}
                 for t_id, players in pb_info.items():
                     if players and isinstance(players, list):
-                        p0 = players[0]
-                        info_str = p0.get("info", "")
+                        p0 = next((p for p in players if isinstance(p, dict)), None)
+                        if not p0:
+                            continue
+                        info_str = p0.get("info") or ""
                         if '"mmInfo":' in info_str:
                             import re
                             try:
@@ -651,14 +663,17 @@ class ReplayAnalyzer:
                                 matching_eid = eid
                                 break
                         if matching_eid is not None:
-                            if len(stats_list) > 426:
-                                self.player_stats[matching_eid]["damage"] = stats_list[426] or 0
-                            if len(stats_list) > 412:
-                                self.player_stats[matching_eid]["spotting"] = stats_list[412] or 0
+                            dmg_idx, spot_idx, agro_indices = getattr(
+                                self, "_cpr_indices", (438, 424, [428, 429, 430, 431])
+                            )
+                            if len(stats_list) > dmg_idx and isinstance(stats_list[dmg_idx], (int, float)):
+                                self.player_stats[matching_eid]["damage"] = stats_list[dmg_idx]
+                            if len(stats_list) > spot_idx and isinstance(stats_list[spot_idx], (int, float)):
+                                self.player_stats[matching_eid]["spotting"] = stats_list[spot_idx]
                             potential_val = 0
-                            for idx in [416, 417, 418, 419]:
-                                if len(stats_list) > idx:
-                                    potential_val += (stats_list[idx] or 0)
+                            for idx in agro_indices:
+                                if len(stats_list) > idx and isinstance(stats_list[idx], (int, float)):
+                                    potential_val += stats_list[idx]
                             self.player_stats[matching_eid]["potential"] = potential_val
                 except Exception as e:
                     logger.error(f"Error parsing BattleResults: {e}")

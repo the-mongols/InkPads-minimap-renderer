@@ -4,6 +4,7 @@ A Discord bot to receive `.wowsreplay` files from users, and return high-quality
 
 ## Features
 - **`/render`**: Upload a replay to generate a tactical MP4 video.
+- **`/invite`**: Get an ephemeral invite link to add the bot to another Discord server.
 - **Dual-Replay Sync**: Upload an opposing team replay from the same match to eliminate fog of war and generate a synchronized omniscient view.
 - **Customizable**: Toggle ship movement trails and detection/weapon ranges.
 - **CPU/GPU Modes**: High-speed GPU encoding by default, with a CPU fallback for VPS environments.
@@ -25,6 +26,8 @@ A Discord bot to receive `.wowsreplay` files from users, and return high-quality
    - **`FORCE_CPU`**: Optional. Set to `true` to force software CPU encoding instead of GPU encoding. Essential for VPS hosts that lack a dedicated GPU. Note: Enabling this will automatically hide/disable the `cpu_mode` option in the `/render` slash command, as CPU encoding is forced globally.
    - **`RENDERER_CODEC`**: Optional. Override the video encoder codec (options: `h264`, `h265`, `av1`). Defaults to `h264` when `FORCE_CPU` is enabled, and `h265` otherwise.
    - **`ENABLE_INKPADS_LAYOUT`**: Optional. Set to `true` to enable extended layout preset options (e.g. `C: InkPads`) in `/render` command choices. Defaults to `false`.
+   - **`ENABLE_INVITE_COMMAND`**: Optional. Set to `false` to disable the `/invite` slash command. Defaults to `true`.
+   - **`BOT_INVITE_URL`**: Optional. Override the auto-generated OAuth2 invite URL returned by `/invite`.
    - **`TOURNAMENT_LISTEN_CHANNEL_ID`**: Optional. Discord Channel ID of the restricted hidden channel where `wows-tournaments.com` posts match render request payloads.
 
 ## WoWs-Tournaments Integration Workflow

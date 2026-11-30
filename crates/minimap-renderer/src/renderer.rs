@@ -19,6 +19,7 @@ use wows_replays::analyzer::decoder::Recognized;
 use wows_replays::analyzer::decoder::TorpedoData;
 use wows_replays::analyzer::decoder::WeaponType;
 use wowsunpack::game_types::BattleResult;
+use wowsunpack::game_types::BattleType;
 use wowsunpack::game_types::DamageStatCategory;
 use wowsunpack::game_types::DamageStatWeapon;
 
@@ -33,6 +34,7 @@ use wows_replays::analyzer::battle_controller::ConnectionChangeKind;
 use wows_replays::analyzer::battle_controller::state::ActiveConsumable;
 use wows_replays::analyzer::battle_controller::state::ConsumableInventory;
 use wows_replays::analyzer::battle_controller::state::ControlPointType;
+use wows_replays::analyzer::battle_controller::state::KillRecord;
 use wows_replays::analyzer::decoder::Consumable;
 use wows_replays::types::EntityId;
 use wows_replays::types::GameClock;
@@ -214,7 +216,7 @@ fn calculate_player_wpa(
         for e in events.iter().take_while(|e| e.clock <= clock) {
             let target_max_hp = controller
                 .vehicle_props(e.victim)
-                .map(|p| p.max_health())
+                .and_then(|p| p.max_health())
                 .unwrap_or(40000.0)
                 .max(1.0);
 
@@ -239,7 +241,7 @@ fn calculate_player_wpa(
     }
 
     let mut wpa_kills = 0.0f32;
-    for k in controller.kills().iter().filter(|k| k.killer == entity_id && k.clock <= clock) {
+    for k in controller.kills().iter().filter(|k| k.killer == Some(entity_id) && k.clock <= clock) {
         let target_weight = controller
             .player_entities()
             .get(&k.victim)
@@ -537,6 +539,9 @@ pub struct MinimapRenderer<'a> {
     locked_self_wpa: Option<f64>,
     /// Locked WPA for teammates upon death: entity_id -> locked_wpa_score.
     locked_teammates_wpa: HashMap<EntityId, f32>,
+    /// Cached resolved ship ranges per (entity_id, has_vehicle_props, hull_id) so static
+    /// builds and ranges are not recomputed every frame.
+    cached_ship_ranges: HashMap<(EntityId, bool, Option<GameParamId>), wowsunpack::game_params::types::ShipRanges>,
 }
 
 impl<'a> MinimapRenderer<'a> {
@@ -585,6 +590,7 @@ impl<'a> MinimapRenderer<'a> {
             salvo_flight_times: None,
             locked_self_wpa: None,
             locked_teammates_wpa: HashMap::new(),
+            cached_ship_ranges: HashMap::new(),
             team0_is_north: None,
             team0_name_resolved: None,
             team1_name_resolved: None,
@@ -598,6 +604,14 @@ impl<'a> MinimapRenderer<'a> {
             self.team0_name_resolved.clone().unwrap_or_else(|| "[ALPHA]".to_string()),
             self.team1_name_resolved.clone().unwrap_or_else(|| "[BRAVO]".to_string()),
         )
+    }
+
+    /// Returns the recording player's display name (`[CLAN] Username` or `Username`).
+    pub fn self_player_display(&self) -> Option<String> {
+        let eid = self.self_entity_id?;
+        let name = self.player_names.get(&eid)?;
+        let clan = self.player_clan_tags.get(&eid).map(|s| s.as_str());
+        format_self_player_display(name, clan)
     }
 
     /// Set the continuous render clock for the next frame. Live playback calls
@@ -798,6 +812,7 @@ impl<'a> MinimapRenderer<'a> {
         // Note: self_silhouette is an asset, not frame state — preserved across reset.
         self.self_entity_id = None;
         self.self_dog_tag_resolved = false;
+        self.cached_ship_ranges.clear();
     }
 
     /// Populate player info from controller state (once).
@@ -824,7 +839,7 @@ impl<'a> MinimapRenderer<'a> {
             }
 
             self.player_relations.insert(*entity_id, player.relation());
-            self.player_teams.insert(*entity_id, player.initial_state().team_id() as i64);
+            self.player_teams.insert(*entity_id, player.initial_state().team_id());
             if let Some(species) = player.vehicle().species().and_then(|s| s.known()) {
                 self.player_species.insert(*entity_id, species.name().to_string());
             }
@@ -924,7 +939,7 @@ impl<'a> MinimapRenderer<'a> {
                     let team_id = controller
                         .vehicle_props(*entity_id)
                         .map(|props| props.team_id() as i64)
-                        .unwrap_or_else(|| player.initial_state().team_id() as i64);
+                        .unwrap_or_else(|| player.initial_state().team_id());
                     self.self_team_id = Some(team_id);
                     break;
                 }
@@ -962,6 +977,9 @@ impl<'a> MinimapRenderer<'a> {
             }
             self.resolved_entities.insert(entity_id);
             for &ability_id in abilities {
+                let Some(ability_id) = ability_id else {
+                    continue;
+                };
                 let Some(param) = GameParamProvider::game_param_by_id(self.game_params, ability_id) else {
                     continue;
                 };
@@ -1058,7 +1076,7 @@ impl<'a> MinimapRenderer<'a> {
             let param = GameParamProvider::game_param_by_id(self.game_params, plane.params_id);
             let aircraft = param.as_ref().and_then(|p| p.aircraft());
             let species = param.as_ref().and_then(|p| p.species()).and_then(|sp| sp.known().cloned());
-            let ammo_type = aircraft.map(|a| a.ammo_type()).unwrap_or("");
+            let ammo_type = aircraft.and_then(|a| a.ammo_type()).unwrap_or("");
             let category =
                 aircraft.map(|a| a.effective_category(species.as_ref())).unwrap_or(PlaneCategory::Consumable);
             let is_consumable = matches!(category, PlaneCategory::Consumable);
@@ -1082,14 +1100,14 @@ impl<'a> MinimapRenderer<'a> {
         const COLOR_SONAR: [u8; 3] = [100, 220, 255]; // cyan
 
         let props = controller.vehicle_props(*entity_id)?;
-        let weapon = props.selected_weapon().known()?;
+        let weapon = props.selected_weapon()?.known()?;
         let selected_ammo = controller.selected_ammo();
         match weapon {
             WeaponType::Artillery => {
                 let ammo_param_id = selected_ammo.get(entity_id)?;
                 let param = GameParamProvider::game_param_by_id(self.game_params, *ammo_param_id)?;
                 let projectile = param.projectile()?;
-                Some(ammo_type_color(&AmmoType::from_game_str(projectile.ammo_type())))
+                Some(ammo_type_color(&AmmoType::from_game_str(projectile.ammo_type()?)))
             }
             WeaponType::Torpedoes => Some(COLOR_TORP),
             WeaponType::Planes => Some(COLOR_PLANES),
@@ -1163,6 +1181,44 @@ impl<'a> MinimapRenderer<'a> {
         }
     }
 
+    /// Build a resolved kill-feed entry from a raw `KillRecord`.
+    fn build_kill_feed_entry(&self, kill: &KillRecord, effective_friendly_team: Option<i64>) -> KillFeedEntry {
+        let (killer_name, killer_species, killer_ship_name, killer_color, killer_is_friendly) =
+            if let Some(killer_id) = kill.killer {
+                let name = self.player_names.get(&killer_id).cloned().unwrap_or_else(|| format!("#{killer_id}"));
+                let (relation, color) = self.resolve_entity_relation_and_color(&killer_id, effective_friendly_team);
+                let is_friendly = relation.is_self() || relation.is_ally();
+                (
+                    name,
+                    self.player_species.get(&killer_id).cloned(),
+                    self.ship_display_names.get(&killer_id).cloned(),
+                    color,
+                    is_friendly,
+                )
+            } else {
+                (String::new(), None, None, [180, 180, 180], false)
+            };
+
+        let victim_name = self.player_names.get(&kill.victim).cloned().unwrap_or_else(|| format!("#{}", kill.victim));
+        let (victim_relation, victim_color) =
+            self.resolve_entity_relation_and_color(&kill.victim, effective_friendly_team);
+        let victim_is_friendly = victim_relation.is_self() || victim_relation.is_ally();
+
+        KillFeedEntry {
+            killer_name,
+            killer_species,
+            killer_ship_name,
+            killer_color,
+            killer_is_friendly,
+            victim_name,
+            victim_species: self.player_species.get(&kill.victim).cloned(),
+            victim_ship_name: self.ship_display_names.get(&kill.victim).cloned(),
+            victim_color,
+            victim_is_friendly,
+            cause: kill.cause.clone(),
+        }
+    }
+
     /// Calculate team advantage from current controller state.
     ///
     /// The result is normalized so that team0 = friendly (replay owner's team in normal layout,
@@ -1224,8 +1280,9 @@ impl<'a> MinimapRenderer<'a> {
             }
 
             if let Some(props) = controller.vehicle_props(*entity_id) {
+                let ship_max_hp = props.max_health().unwrap_or(0.0);
                 teams[team].ships_known += 1;
-                teams[team].max_hp += props.max_health();
+                teams[team].max_hp += ship_max_hp;
                 if props.is_alive() {
                     teams[team].ships_alive += 1;
                     teams[team].total_hp += props.health();
@@ -1241,7 +1298,7 @@ impl<'a> MinimapRenderer<'a> {
                     if let Some(cc) = class_count {
                         cc.alive += 1;
                         cc.hp += props.health();
-                        cc.max_hp += props.max_health();
+                        cc.max_hp += ship_max_hp;
                     }
                 }
             }
@@ -1345,23 +1402,23 @@ impl<'a> MinimapRenderer<'a> {
         entity_id: &EntityId,
         effective_friendly_team: Option<i64>,
     ) -> (Relation, [u8; 3]) {
-        if self.options.kots_layout {
-            if let Some(friendly_team) = effective_friendly_team {
-                let team = self.player_teams.get(entity_id).copied().or_else(|| {
-                    let rel = self.player_relations.get(entity_id)?;
-                    let self_team = self.self_team_id?;
-                    if rel.is_enemy() {
-                        Some(1 - self_team)
-                    } else {
-                        Some(self_team)
-                    }
-                });
-                if let Some(team) = team {
-                    if team == friendly_team {
-                        return (Relation::new(1), TEAM0_COLOR); // North / Alpha = Green
-                    } else {
-                        return (Relation::new(2), TEAM1_COLOR); // South / Bravo = Red
-                    }
+        if self.options.kots_layout
+            && let Some(friendly_team) = effective_friendly_team
+        {
+            let team = self.player_teams.get(entity_id).copied().or_else(|| {
+                let rel = self.player_relations.get(entity_id)?;
+                let self_team = self.self_team_id?;
+                if rel.is_enemy() {
+                    Some(1 - self_team)
+                } else {
+                    Some(self_team)
+                }
+            });
+            if let Some(team) = team {
+                if team == friendly_team {
+                    return (Relation::new(1), TEAM0_COLOR); // North / Alpha = Green
+                } else {
+                    return (Relation::new(2), TEAM1_COLOR); // South / Bravo = Red
                 }
             }
         }
@@ -1401,55 +1458,64 @@ impl<'a> MinimapRenderer<'a> {
         let (friendly_game_team, enemy_game_team) = if swap { (1, 0) } else { (0, 1) };
 
         if self.team0_name_resolved.is_none() || self.team1_name_resolved.is_none() {
-            let (friendly_names, friendly_clans): (Vec<&str>, Vec<&str>) = controller
-                .player_entities()
-                .values()
-                .filter(|p| {
-                    let is_spec = p.relation().value() == 3
-                        || p.vehicle().id().raw() == 0
-                        || (p.initial_state().team_id() != 0 && p.initial_state().team_id() != 1);
-                    if is_spec { return false; }
-                    p.initial_state().team_id() == friendly_game_team
-                })
-                .map(|p| {
-                    let eid = p.initial_state().entity_id();
-                    let name = self.player_names.get(&eid).map(|s| s.as_str()).unwrap_or(p.initial_state().username());
-                    let clan = self.player_clan_tags.get(&eid).map(|s| s.as_str()).unwrap_or(p.initial_state().clan());
-                    (name, clan)
-                })
-                .unzip();
+            let has_players = !controller.player_entities().is_empty();
+            let has_overrides = self.options.team0_name.is_some() || self.options.team1_name.is_some();
+            if should_infer_team_names(&self.options, self.has_merged_perspectives, controller.battle_type()) {
+                let collect_roster = |target_team: i64| -> (Vec<&str>, Vec<&str>) {
+                    controller
+                        .player_entities()
+                        .values()
+                        .filter(|p| {
+                            let is_spec = p.relation().value() == 3
+                                || p.vehicle().id().raw() == 0
+                                || (p.initial_state().team_id() != 0 && p.initial_state().team_id() != 1);
+                            !is_spec && p.initial_state().team_id() == target_team
+                        })
+                        .map(|p| {
+                            let eid = p.initial_state().entity_id();
+                            let name =
+                                self.player_names.get(&eid).map(|s| s.as_str()).unwrap_or(p.initial_state().username());
+                            let clan =
+                                self.player_clan_tags.get(&eid).map(|s| s.as_str()).unwrap_or(p.initial_state().clan());
+                            (name, clan)
+                        })
+                        .unzip()
+                };
 
-            let (enemy_names, enemy_clans): (Vec<&str>, Vec<&str>) = controller
-                .player_entities()
-                .values()
-                .filter(|p| {
-                    let is_spec = p.relation().value() == 3
-                        || p.vehicle().id().raw() == 0
-                        || (p.initial_state().team_id() != 0 && p.initial_state().team_id() != 1);
-                    if is_spec { return false; }
-                    p.initial_state().team_id() == enemy_game_team
-                })
-                .map(|p| {
-                    let eid = p.initial_state().entity_id();
-                    let name = self.player_names.get(&eid).map(|s| s.as_str()).unwrap_or(p.initial_state().username());
-                    let clan = self.player_clan_tags.get(&eid).map(|s| s.as_str()).unwrap_or(p.initial_state().clan());
-                    (name, clan)
-                })
-                .unzip();
+                let (friendly_names, friendly_clans) = collect_roster(friendly_game_team);
+                let (enemy_names, enemy_clans) = collect_roster(enemy_game_team);
 
-            let (t0_res, t1_res) = resolve_kots_team_names(
-                self.options.team0_name.as_deref(),
-                self.options.team1_name.as_deref(),
-                &friendly_names,
-                &friendly_clans,
-                &enemy_names,
-                &enemy_clans,
-                swap,
-            );
+                let (t0_res, t1_res) = resolve_kots_team_names(
+                    self.options.team0_name.as_deref(),
+                    self.options.team1_name.as_deref(),
+                    &friendly_names,
+                    &friendly_clans,
+                    &enemy_names,
+                    &enemy_clans,
+                    swap,
+                );
 
-            if !friendly_names.is_empty() || !enemy_names.is_empty() {
-                self.team0_name_resolved = Some(t0_res);
-                self.team1_name_resolved = Some(t1_res);
+                if !friendly_names.is_empty() || !enemy_names.is_empty() {
+                    self.team0_name_resolved = Some(t0_res);
+                    self.team1_name_resolved = Some(t1_res);
+                }
+            } else if has_overrides {
+                let (t0_res, t1_res) = resolve_kots_team_names(
+                    self.options.team0_name.as_deref(),
+                    self.options.team1_name.as_deref(),
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    swap,
+                );
+                if has_players {
+                    self.team0_name_resolved = Some(t0_res);
+                    self.team1_name_resolved = Some(t1_res);
+                }
+            } else if has_players {
+                self.team0_name_resolved = Some("[ALPHA]".to_string());
+                self.team1_name_resolved = Some("[BRAVO]".to_string());
             }
         }
 
@@ -1539,7 +1605,7 @@ impl<'a> MinimapRenderer<'a> {
                     let drop_info =
                         GameParamProvider::game_param_by_id(self.game_params, buff.params_id).and_then(|p| {
                             let d = p.drop_data()?;
-                            Some((d.marker_name_active().to_string(), d.sorting()))
+                            Some((d.marker_name_active()?.to_string(), d.sorting().unwrap_or(0)))
                         });
                     if let Some((marker_name, sorting)) = drop_info {
                         let entry = buff_counts.entry((buff.team_id, marker_name)).or_insert((0, sorting));
@@ -1576,11 +1642,11 @@ impl<'a> MinimapRenderer<'a> {
                 if !cp.is_enabled {
                     continue;
                 }
-                let Some(pos) = cp.position else {
+                let (Some(pos), Some(radius)) = (cp.position, cp.radius) else {
                     continue;
                 };
                 let px = map_info.world_to_minimap(pos, MINIMAP_SIZE);
-                let px_radius = (cp.radius / map_info.space_size as f32 * MINIMAP_SIZE as f32) as i32;
+                let px_radius = (radius / map_info.space_size as f32 * MINIMAP_SIZE as f32) as i32;
                 let color = cap_point_color(cp.team_id, effective_friendly_team);
                 let is_base = cp
                     .control_point_type
@@ -1630,16 +1696,19 @@ impl<'a> MinimapRenderer<'a> {
                 if !bz.is_active {
                     continue;
                 }
+                let Some(radius) = bz.radius else {
+                    continue;
+                };
                 let px = map_info.world_to_minimap(bz.position, MINIMAP_SIZE);
-                let px_radius = (bz.radius / map_info.space_size as f32 * MINIMAP_SIZE as f32) as i32;
+                let px_radius = (radius / map_info.space_size as f32 * MINIMAP_SIZE as f32) as i32;
                 let color = cap_point_color(bz.team_id, effective_friendly_team);
                 let marker_name = bz.drop_params_id.and_then(|id| {
                     let param = GameParamProvider::game_param_by_id(self.game_params, id)?;
                     let drop = param.drop_data()?;
                     if bz.team_id >= 0 {
-                        Some(drop.marker_name_active().to_string())
+                        Some(drop.marker_name_active()?.to_string())
                     } else {
-                        Some(drop.marker_name_inactive().to_string())
+                        Some(drop.marker_name_inactive()?.to_string())
                     }
                 });
                 commands.push(DrawCommand::BuffZone {
@@ -1726,7 +1795,9 @@ impl<'a> MinimapRenderer<'a> {
                     None => TRACER_LEN,
                 };
                 let tip_color = if self.options.show_armament {
-                    projectile.map(|p| ammo_type_color(&AmmoType::from_game_str(p.ammo_type())))
+                    projectile
+                        .and_then(|p| p.ammo_type())
+                        .map(|ammo| ammo_type_color(&AmmoType::from_game_str(ammo)))
                 } else {
                     None
                 };
@@ -1737,7 +1808,7 @@ impl<'a> MinimapRenderer<'a> {
                 // data predates secondary_battery_ammo) this stays false and the salvo
                 // renders as main battery, matching pre-classification behavior.
                 let is_secondary =
-                    controller.vehicle_props(owner).map(|v| v.ship_config().ship_params_id()).is_some_and(|ship_id| {
+                    controller.vehicle_props(owner).and_then(|v| v.ship_config().ship_params_id()).is_some_and(|ship_id| {
                         wowsunpack::game_params::types::is_secondary_ammo(
                             self.game_params,
                             ship_id,
@@ -1842,7 +1913,10 @@ impl<'a> MinimapRenderer<'a> {
         // 4. Smoke screens
         if self.options.show_smoke {
             for smoke in controller.smoke_screens().values() {
-                let px_radius = (smoke.radius.value() / map_info.space_size as f32 * MINIMAP_SIZE as f32) as i32;
+                let Some(radius) = smoke.radius else {
+                    continue;
+                };
+                let px_radius = (radius.value() / map_info.space_size as f32 * MINIMAP_SIZE as f32) as i32;
                 for point in &smoke.points {
                     let px = map_info.world_to_minimap(*point, MINIMAP_SIZE);
                     commands.push(DrawCommand::Smoke {
@@ -1858,8 +1932,11 @@ impl<'a> MinimapRenderer<'a> {
         // 5. Weather zones
         if self.options.show_weather {
             for zone in controller.local_weather_zones() {
+                let Some(radius) = zone.radius else {
+                    continue;
+                };
                 let px = map_info.world_to_minimap(zone.position, MINIMAP_SIZE);
-                let px_radius = (zone.radius / map_info.space_size as f32 * MINIMAP_SIZE as f32) as i32;
+                let px_radius = (radius / map_info.space_size as f32 * MINIMAP_SIZE as f32) as i32;
                 commands.push(DrawCommand::WeatherZone { pos: px, radius: px_radius.max(5) });
             }
         }
@@ -1902,7 +1979,9 @@ impl<'a> MinimapRenderer<'a> {
                 };
 
                 // Look up building species from GameParams
-                let icon_type = GameParamProvider::game_param_by_id(self.game_params, building.params_id)
+                let icon_type = building
+                    .params_id
+                    .and_then(|id| GameParamProvider::game_param_by_id(self.game_params, id))
                     .and_then(|p| p.species().cloned())
                     .and_then(|s| s.known().cloned())
                     .and_then(|s| species_to_building_icon_type(&s));
@@ -1938,14 +2017,11 @@ impl<'a> MinimapRenderer<'a> {
             }
             if !self.player_species.contains_key(entity_id)
                 && let Some(props) = controller.vehicle_props(*entity_id)
+                && let Some(ship_id) = props.ship_config().ship_params_id()
+                && let Some(param) = GameParamProvider::game_param_by_id(self.game_params, ship_id)
+                && let Some(species) = param.species().and_then(|s| s.known())
             {
-                let ship_id = props.ship_config().ship_params_id();
-                if ship_id.raw() != 0
-                    && let Some(param) = GameParamProvider::game_param_by_id(self.game_params, ship_id)
-                    && let Some(species) = param.species().and_then(|s| s.known())
-                {
-                    self.player_species.insert(*entity_id, species.name().to_string());
-                }
+                self.player_species.insert(*entity_id, species.name().to_string());
             }
         }
 
@@ -1994,17 +2070,17 @@ impl<'a> MinimapRenderer<'a> {
             // visibility_flags from the Vehicle entity: bitmask of detection
             // reasons (radar, hydro, direct vision, etc.). Non-zero means the
             // ship is confirmed detected through game mechanics.
-            let vis_flags = controller.vehicle_props(*entity_id).map(|p| p.visibility_flags()).unwrap_or(0);
+            let vis_flags = controller.vehicle_props(*entity_id).and_then(|p| p.visibility_flags());
 
             // Get health fraction from entity
             let health_fraction = controller.vehicle_props(*entity_id).and_then(|p| {
-                let max = p.max_health();
+                let max = p.max_health()?;
                 if max > 0.0 { Some((p.health() / max).clamp(0.0, 1.0)) } else { None }
             });
 
             // Compute yaw: prefer minimap heading (more accurate for icon rotation)
-            let minimap_yaw = minimap.map(|mm| std::f32::consts::FRAC_PI_2 - mm.heading.0.to_radians());
-            let world_yaw = world.map(|t| t.yaw.0);
+            let minimap_yaw = minimap.map(|mm| std::f32::consts::FRAC_PI_2 - mm.heading.to_radians().value());
+            let world_yaw = world.map(|t| t.yaw.value());
 
             // A ship is "spotted" when its visibility_flags are non-zero
             // (detected by radar, hydro, direct vision, etc.). On friendlies
@@ -2013,7 +2089,7 @@ impl<'a> MinimapRenderer<'a> {
             // sessions, where enemy icons render continuously from alt-
             // perspective data; without that, an enemy icon's mere presence
             // already implies detection and the outline is redundant.
-            let is_spotted = vis_flags != 0;
+            let is_spotted = vis_flags.is_some_and(|flags| flags.is_detected());
             let show_outline_for_relation = !relation.is_enemy() || self.has_merged_perspectives;
             let is_detected_teammate = is_spotted && show_outline_for_relation;
 
@@ -2131,8 +2207,8 @@ impl<'a> MinimapRenderer<'a> {
                 // Use last known heading from minimap positions
                 let yaw = minimap_positions
                     .get(entity_id)
-                    .map(|mm| std::f32::consts::FRAC_PI_2 - mm.heading.0.to_radians())
-                    .or_else(|| ship_positions.get(entity_id).map(|t| t.yaw.0))
+                    .map(|mm| std::f32::consts::FRAC_PI_2 - mm.heading.to_radians().value())
+                    .or_else(|| ship_positions.get(entity_id).map(|t| t.yaw.value()))
                     .unwrap_or(0.0);
                 let (relation, _) = self.resolve_entity_relation_and_color(entity_id, effective_friendly_team);
                 let is_self = if self.options.kots_layout { false } else { relation.is_self() };
@@ -2249,7 +2325,10 @@ impl<'a> MinimapRenderer<'a> {
 
                 // Check if this entity has an HP bar rendered
                 let has_hp_bar = self.options.show_hp_bars
-                    && controller.vehicle_props(*entity_id).map(|p| p.max_health() > 0.0).unwrap_or(false);
+                    && controller
+                        .vehicle_props(*entity_id)
+                        .and_then(|p| p.max_health())
+                        .is_some_and(|hp| hp > 0.0);
 
                 let mut icon_keys = Vec::new();
                 for active in consumables {
@@ -2339,41 +2418,49 @@ impl<'a> MinimapRenderer<'a> {
 
                 // Get vehicle props for ship config (modernizations, skills)
                 let vehicle_props = controller.vehicle_props(*entity_id);
+                let hull_id = vehicle_props.as_ref().and_then(|props| props.ship_config().hull());
+                let cache_key = (*entity_id, vehicle_props.is_some(), hull_id);
 
-                // Look up the equipped hull upgrade name from replay data
-                let hull_name = vehicle_props.as_ref().and_then(|props| {
-                    let hull_id = props.ship_config().hull()?;
-                    GameParamProvider::game_param_by_id(self.game_params, hull_id).map(|p| p.name().to_string())
-                });
+                let ranges = if let Some(cached) = self.cached_ship_ranges.get(&cache_key) {
+                    cached.clone()
+                } else {
+                    // Look up the equipped hull upgrade name from replay data
+                    let hull_name = hull_id.and_then(|id| {
+                        GameParamProvider::game_param_by_id(self.game_params, id).map(|p| p.name().to_string())
+                    });
 
-                // Use Vehicle::resolve_ranges to get all range data
-                let mut ranges = vehicle.resolve_ranges(Some(self.game_params), hull_name.as_deref(), self.version);
+                    // Use Vehicle::resolve_ranges to get all range data
+                    let mut resolved =
+                        vehicle.resolve_ranges(Some(self.game_params), hull_name.as_deref(), self.version);
 
-                if let (Some(species), Some(props)) = (species, &vehicle_props) {
-                    let cfg = props.ship_config();
-                    let crew = props.crew_modifiers_compact_params();
-                    let build = ResolvedBuild::from_ids(
-                        ship_param_id,
-                        cfg.units(),
-                        cfg.modernization(),
-                        Some(crew.params_id()),
-                        crew.learned_skills().for_species(&species),
-                        cfg.exteriors(),
-                        cfg.abilities(),
-                        species,
-                        self.version,
-                        self.game_params,
-                    );
-                    if let Some(build) = build {
-                        let vis = build.modifiers.coefficient("visibilityDistCoeff");
-                        let gm = build.modifiers.coefficient("GMMaxDist");
-                        let gs = build.modifiers.coefficient("GSMaxDist");
-                        ranges.detection_km = ranges.detection_km.map(|km| km * vis);
-                        ranges.air_detection_km = ranges.air_detection_km.map(|km| km * vis);
-                        ranges.main_battery_m = ranges.main_battery_m.map(|m| m * gm);
-                        ranges.secondary_battery_m = ranges.secondary_battery_m.map(|m| m * gs);
+                    if let (Some(species), Some(props)) = (species, &vehicle_props) {
+                        let cfg = props.ship_config();
+                        let crew = props.crew_modifiers_compact_params();
+                        let build = ResolvedBuild::from_ids(
+                            ship_param_id,
+                            cfg.units(),
+                            cfg.modernization(),
+                            crew.params_id(),
+                            crew.learned_skills().for_species(&species),
+                            cfg.exteriors(),
+                            cfg.abilities(),
+                            species,
+                            self.version,
+                            self.game_params,
+                        );
+                        if let Some(build) = build {
+                            let vis = build.modifiers.coefficient("visibilityDistCoeff");
+                            let gm = build.modifiers.coefficient("GMMaxDist");
+                            let gs = build.modifiers.coefficient("GSMaxDist");
+                            resolved.detection_km = resolved.detection_km.map(|km| km * vis);
+                            resolved.air_detection_km = resolved.air_detection_km.map(|km| km * vis);
+                            resolved.main_battery_m = resolved.main_battery_m.map(|m| m * gm);
+                            resolved.secondary_battery_m = resolved.secondary_battery_m.map(|m| m * gs);
+                        }
                     }
-                }
+                    self.cached_ship_ranges.insert(cache_key, resolved.clone());
+                    resolved
+                };
 
                 let space_size = map_info.space_size as f32;
 
@@ -2506,29 +2593,7 @@ impl<'a> MinimapRenderer<'a> {
                     continue;
                 }
                 if clock >= kill.clock && clock <= kill.clock + KILL_FEED_DURATION {
-                    let killer_name =
-                        self.player_names.get(&kill.killer).cloned().unwrap_or_else(|| format!("#{}", kill.killer));
-                    let victim_name =
-                        self.player_names.get(&kill.victim).cloned().unwrap_or_else(|| format!("#{}", kill.victim));
-                    let (killer_relation, killer_color) =
-                        self.resolve_entity_relation_and_color(&kill.killer, effective_friendly_team);
-                    let (victim_relation, victim_color) =
-                        self.resolve_entity_relation_and_color(&kill.victim, effective_friendly_team);
-                    let killer_is_friendly = killer_relation.is_self() || killer_relation.is_ally();
-                    let victim_is_friendly = victim_relation.is_self() || victim_relation.is_ally();
-                    recent_kills.push(KillFeedEntry {
-                        killer_name,
-                        killer_species: self.player_species.get(&kill.killer).cloned(),
-                        killer_ship_name: self.ship_display_names.get(&kill.killer).cloned(),
-                        killer_color,
-                        killer_is_friendly,
-                        victim_name,
-                        victim_species: self.player_species.get(&kill.victim).cloned(),
-                        victim_ship_name: self.ship_display_names.get(&kill.victim).cloned(),
-                        victim_color,
-                        victim_is_friendly,
-                        cause: kill.cause.clone(),
-                    });
+                    recent_kills.push(self.build_kill_feed_entry(kill, effective_friendly_team));
                     if recent_kills.len() >= 5 {
                         break;
                     }
@@ -2743,11 +2808,13 @@ impl<'a> MinimapRenderer<'a> {
 
                     let entity_id = player.initial_state().entity_id();
                     let vehicle_props = controller.vehicle_props(entity_id);
-                    let hp_max = vehicle_props.as_ref().map(|p| p.max_health()).unwrap_or(0.0);
+                    let hp_max = vehicle_props.as_ref().and_then(|p| p.max_health()).unwrap_or(0.0);
                     let hp_cur = vehicle_props.as_ref().map(|p| p.health()).unwrap_or(0.0);
                     let is_dead = dead.contains_key(&entity_id) || (hp_max > 0.0 && hp_cur <= 0.0);
 
-                    let kills = controller.kills().iter().filter(|k| k.killer == entity_id && k.clock <= clock).count() as u32;
+                    let kills =
+                        controller.kills().iter().filter(|k| k.killer == Some(entity_id) && k.clock <= clock).count()
+                            as u32;
 
                     let damage_dealt = self
                         .damage_events
@@ -2816,7 +2883,11 @@ impl<'a> MinimapRenderer<'a> {
                     let f_key_status = if let Some(props) = vehicle_props.as_ref() {
                         if props.is_in_rage_mode() {
                             Some("ACTIVE".to_string())
-                        } else if props.selected_weapon() == &wows_replays::analyzer::decoder::Recognized::Known(wowsunpack::game_types::WeaponType::Secondaries) {
+                        } else if props.selected_weapon()
+                            == Some(&wows_replays::analyzer::decoder::Recognized::Known(
+                                wowsunpack::game_types::WeaponType::Secondaries,
+                            ))
+                        {
                             Some("SEC".to_string())
                         } else {
                             None
@@ -2901,7 +2972,7 @@ impl<'a> MinimapRenderer<'a> {
                 .self_entity_id
                 .and_then(|eid| {
                     let props = controller.vehicle_props(eid)?;
-                    let max = props.max_health();
+                    let max = props.max_health().unwrap_or(0.0);
                     let cur = props.health();
                     let healable = props.regeneration_health().max(0.0).min((max - cur).max(0.0));
                     let inventories = controller.consumable_inventories();
@@ -3013,11 +3084,12 @@ impl<'a> MinimapRenderer<'a> {
                         let _leverage_index = raw_leverage.clamp(1.0, 2.5);
 
                         let vehicle_props = controller.vehicle_props(self_eid);
-                        let hp_max = vehicle_props.as_ref().map(|p| p.max_health()).unwrap_or(0.0);
+                        let hp_max = vehicle_props.as_ref().and_then(|p| p.max_health()).unwrap_or(0.0);
                         let hp_cur = vehicle_props.as_ref().map(|p| p.health()).unwrap_or(0.0);
                         let total_damage_dealt: f64 = breakdowns.iter().map(|e| e.damage).sum();
                         let damage_received = (hp_max - hp_cur).max(0.0) as u32;
-                        let kills = controller.kills().iter().filter(|k| k.killer == self_eid && k.clock <= eval_clock).count() as u32;
+                        let kills =
+                            controller.kills().iter().filter(|k| k.killer == Some(self_eid) && k.clock <= eval_clock).count() as u32;
 
                         let base_wpa = calculate_player_wpa(
                             self_eid,
@@ -3044,11 +3116,13 @@ impl<'a> MinimapRenderer<'a> {
                     let leverage_index = raw_leverage.clamp(1.0, 2.5);
 
                     let vehicle_props = controller.vehicle_props(self_eid);
-                    let hp_max = vehicle_props.as_ref().map(|p| p.max_health()).unwrap_or(0.0);
+                    let hp_max = vehicle_props.as_ref().and_then(|p| p.max_health()).unwrap_or(0.0);
                     let hp_cur = vehicle_props.as_ref().map(|p| p.health()).unwrap_or(0.0);
                     let total_damage_dealt: f64 = breakdowns.iter().map(|e| e.damage).sum();
                     let damage_received = (hp_max - hp_cur).max(0.0) as u32;
-                    let kills = controller.kills().iter().filter(|k| k.killer == self_eid && k.clock <= clock).count() as u32;
+                    let kills =
+                        controller.kills().iter().filter(|k| k.killer == Some(self_eid) && k.clock <= clock).count()
+                            as u32;
 
                     let base_wpa = calculate_player_wpa(
                         self_eid,
@@ -3209,31 +3283,9 @@ impl<'a> MinimapRenderer<'a> {
                     if !self.player_names.contains_key(&kill.victim) {
                         continue;
                     }
-                    let killer_name =
-                        self.player_names.get(&kill.killer).cloned().unwrap_or_else(|| format!("#{}", kill.killer));
-                    let victim_name =
-                        self.player_names.get(&kill.victim).cloned().unwrap_or_else(|| format!("#{}", kill.victim));
-                    let (killer_relation, killer_color) =
-                        self.resolve_entity_relation_and_color(&kill.killer, effective_friendly_team);
-                    let (victim_relation, victim_color) =
-                        self.resolve_entity_relation_and_color(&kill.victim, effective_friendly_team);
-                    let killer_is_friendly = killer_relation.is_self() || killer_relation.is_ally();
-                    let victim_is_friendly = victim_relation.is_self() || victim_relation.is_ally();
                     activity_entries.push(ActivityFeedEntry {
                         clock: kill.clock,
-                        kind: ActivityFeedKind::Kill(KillFeedEntry {
-                            killer_name,
-                            killer_species: self.player_species.get(&kill.killer).cloned(),
-                            killer_ship_name: self.ship_display_names.get(&kill.killer).cloned(),
-                            killer_color,
-                            killer_is_friendly,
-                            victim_name,
-                            victim_species: self.player_species.get(&kill.victim).cloned(),
-                            victim_ship_name: self.ship_display_names.get(&kill.victim).cloned(),
-                            victim_color,
-                            victim_is_friendly,
-                            cause: kill.cause.clone(),
-                        }),
+                        kind: ActivityFeedKind::Kill(self.build_kill_feed_entry(kill, effective_friendly_team)),
                     });
                 }
             }
@@ -3341,11 +3393,13 @@ impl<'a> MinimapRenderer<'a> {
                     }
 
                     let vehicle_props = controller.vehicle_props(entity_id);
-                    let hp_max = vehicle_props.as_ref().map(|p| p.max_health()).unwrap_or(0.0);
+                    let hp_max = vehicle_props.as_ref().and_then(|p| p.max_health()).unwrap_or(0.0);
                     let hp_cur = vehicle_props.as_ref().map(|p| p.health()).unwrap_or(0.0);
                     let is_dead = dead.contains_key(&entity_id) || (hp_max > 0.0 && hp_cur <= 0.0);
 
-                    let kills = controller.kills().iter().filter(|k| k.killer == entity_id && k.clock <= clock).count() as u32;
+                    let kills =
+                        controller.kills().iter().filter(|k| k.killer == Some(entity_id) && k.clock <= clock).count()
+                            as u32;
 
                     let damage_dealt = self
                         .damage_events
@@ -3437,7 +3491,11 @@ impl<'a> MinimapRenderer<'a> {
                     let f_key_status = if let Some(props) = controller.vehicle_props(t.entity_id) {
                         if props.is_in_rage_mode() {
                             Some("ACTIVE".to_string())
-                        } else if props.selected_weapon() == &wows_replays::analyzer::decoder::Recognized::Known(wowsunpack::game_types::WeaponType::Secondaries) {
+                        } else if props.selected_weapon()
+                            == Some(&wows_replays::analyzer::decoder::Recognized::Known(
+                                wowsunpack::game_types::WeaponType::Secondaries,
+                            ))
+                        {
                             Some("SEC".to_string())
                         } else {
                             None
@@ -4059,14 +4117,45 @@ fn score_team_match(
         }
 
         // Chinese tournament name matching
-        if let Some(cn_team) = match_cn_team_from_username(trimmed) {
-            if normalize_for_match(cn_team) == norm_ovr {
-                score += 10;
-            }
+        if let Some(cn_team) = match_cn_team_from_username(trimmed)
+            && normalize_for_match(cn_team) == norm_ovr
+        {
+            score += 10;
         }
     }
 
     score
+}
+
+/// Format the recording player's display string as `[CLAN] Username` or `Username`.
+pub fn format_self_player_display(name: &str, clan: Option<&str>) -> Option<String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return None;
+    }
+    let clean_clan = clan.map(|s| s.trim().trim_matches(|c| c == '[' || c == ']')).filter(|s| !s.is_empty());
+    match clean_clan {
+        Some(tag) => Some(format!("[{tag}] {clean_name}")),
+        None => Some(clean_name.to_string()),
+    }
+}
+
+/// Whether clan/tournament team-name inference should run for this render.
+///
+/// Restricts automatic clan-tag and username-prefix detection to competitive
+/// layouts, dual-perspective renders, and competitive battle types so divisions
+/// in Randoms or Ranked matches are never promoted to whole-team names.
+pub fn should_infer_team_names(
+    options: &RenderOptions,
+    has_merged_perspectives: bool,
+    battle_type: Recognized<BattleType>,
+) -> bool {
+    options.kots_layout
+        || options.inkpads_layout
+        || has_merged_perspectives
+        || battle_type
+            .known()
+            .is_some_and(|bt| matches!(bt, BattleType::Clan | BattleType::Training | BattleType::Club))
 }
 
 pub fn resolve_kots_team_names(
@@ -4112,32 +4201,20 @@ pub fn resolve_kots_team_names(
             let s0_f = score_team_match(o0, &detected_friendly, friendly_names, friendly_clans);
             let s0_e = score_team_match(o0, &detected_enemy, enemy_names, enemy_clans);
 
-            if s0_f > s0_e {
+            if s0_f > s0_e || (s0_f == s0_e && !swap) {
                 (format_team_tag(o0), detected_enemy)
-            } else if s0_e > s0_f {
-                (detected_friendly, format_team_tag(o0))
             } else {
-                if swap {
-                    (detected_friendly, format_team_tag(o0))
-                } else {
-                    (format_team_tag(o0), detected_enemy)
-                }
+                (detected_friendly, format_team_tag(o0))
             }
         }
         (None, Some(o1)) => {
             let s1_f = score_team_match(o1, &detected_friendly, friendly_names, friendly_clans);
             let s1_e = score_team_match(o1, &detected_enemy, enemy_names, enemy_clans);
 
-            if s1_e > s1_f {
+            if s1_e > s1_f || (s1_e == s1_f && !swap) {
                 (detected_friendly, format_team_tag(o1))
-            } else if s1_f > s1_e {
-                (format_team_tag(o1), detected_enemy)
             } else {
-                if swap {
-                    (format_team_tag(o1), detected_enemy)
-                } else {
-                    (detected_friendly, format_team_tag(o1))
-                }
+                (format_team_tag(o1), detected_enemy)
             }
         }
         (None, None) => (detected_friendly, detected_enemy),
@@ -4581,5 +4658,43 @@ mod kots_normalization_tests {
         );
         assert_eq!(t0_s, "[THROW]");
         assert_eq!(t1_s, "[-TWA-]");
+    }
+
+    #[test]
+    fn test_should_infer_team_names_gates_non_competitive_modes() {
+        use wows_replays::analyzer::decoder::Recognized;
+        use wowsunpack::game_types::BattleType;
+
+        let default_opts = crate::config::RenderOptions::default();
+        assert!(!super::should_infer_team_names(&default_opts, false, Recognized::Known(BattleType::Random)));
+        assert!(!super::should_infer_team_names(&default_opts, false, Recognized::Known(BattleType::Ranked)));
+        assert!(!super::should_infer_team_names(&default_opts, false, Recognized::Known(BattleType::Cooperative)));
+        assert!(!super::should_infer_team_names(&default_opts, false, Recognized::Known(BattleType::Brawl)));
+
+        assert!(super::should_infer_team_names(&default_opts, false, Recognized::Known(BattleType::Clan)));
+        assert!(super::should_infer_team_names(&default_opts, false, Recognized::Known(BattleType::Training)));
+        assert!(super::should_infer_team_names(&default_opts, false, Recognized::Known(BattleType::Club)));
+        assert!(super::should_infer_team_names(&default_opts, true, Recognized::Known(BattleType::Random)));
+
+        let kots_opts = crate::config::RenderOptions { kots_layout: true, ..Default::default() };
+        assert!(super::should_infer_team_names(&kots_opts, false, Recognized::Known(BattleType::Random)));
+
+        let inkpads_opts = crate::config::RenderOptions { inkpads_layout: true, ..Default::default() };
+        assert!(super::should_infer_team_names(&inkpads_opts, false, Recognized::Known(BattleType::Random)));
+    }
+
+    #[test]
+    fn test_format_self_player_display() {
+        assert_eq!(
+            super::format_self_player_display("The_Mongols", Some("KITE")).as_deref(),
+            Some("[KITE] The_Mongols")
+        );
+        assert_eq!(
+            super::format_self_player_display("The_Mongols", Some("[KITE]")).as_deref(),
+            Some("[KITE] The_Mongols")
+        );
+        assert_eq!(super::format_self_player_display("The_Mongols", Some("")).as_deref(), Some("The_Mongols"));
+        assert_eq!(super::format_self_player_display("The_Mongols", None).as_deref(), Some("The_Mongols"));
+        assert_eq!(super::format_self_player_display("   ", Some("KITE")), None);
     }
 }

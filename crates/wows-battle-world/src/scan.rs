@@ -96,22 +96,19 @@ fn smooth_world_track(samples: &mut Vec<(GameClock, WorldPos)>) {
     if samples.len() < 3 {
         return;
     }
-    let len = samples.len();
     let mut smoothed = samples.clone();
-
-    for i in 1..(len - 1) {
+    for i in 1..(samples.len() - 1) {
         let (c_prev, p_prev) = samples[i - 1];
         let (c_curr, p_curr) = samples[i];
         let (c_next, p_next) = samples[i + 1];
-
         let dt1 = c_curr.0 - c_prev.0;
         let dt2 = c_next.0 - c_curr.0;
-
         if dt1 > 0.0 && dt2 > 0.0 && dt1 < 0.5 && dt2 < 0.5 {
-            let sx = 0.25 * p_prev.x + 0.5 * p_curr.x + 0.25 * p_next.x;
-            let sy = 0.25 * p_prev.y + 0.5 * p_curr.y + 0.25 * p_next.y;
-            let sz = 0.25 * p_prev.z + 0.5 * p_curr.z + 0.25 * p_next.z;
-            smoothed[i].1 = WorldPos::new(sx, sy, sz);
+            smoothed[i].1 = WorldPos::new(
+                0.25 * p_prev.x + 0.5 * p_curr.x + 0.25 * p_next.x,
+                0.25 * p_prev.y + 0.5 * p_curr.y + 0.25 * p_next.y,
+                0.25 * p_prev.z + 0.5 * p_curr.z + 0.25 * p_next.z,
+            );
         }
     }
     *samples = smoothed;
@@ -122,21 +119,18 @@ fn smooth_minimap_track(samples: &mut Vec<(GameClock, NormalizedPos)>) {
     if samples.len() < 3 {
         return;
     }
-    let len = samples.len();
     let mut smoothed = samples.clone();
-
-    for i in 1..(len - 1) {
+    for i in 1..(samples.len() - 1) {
         let (c_prev, p_prev) = samples[i - 1];
         let (c_curr, p_curr) = samples[i];
         let (c_next, p_next) = samples[i + 1];
-
         let dt1 = c_curr.0 - c_prev.0;
         let dt2 = c_next.0 - c_curr.0;
-
         if dt1 > 0.0 && dt2 > 0.0 && dt1 < 1.0 && dt2 < 1.0 {
-            let sx = 0.25 * p_prev.x + 0.5 * p_curr.x + 0.25 * p_next.x;
-            let sy = 0.25 * p_prev.y + 0.5 * p_curr.y + 0.25 * p_next.y;
-            smoothed[i].1 = NormalizedPos::new(sx, sy);
+            smoothed[i].1 = NormalizedPos::new(
+                0.25 * p_prev.x + 0.5 * p_curr.x + 0.25 * p_next.x,
+                0.25 * p_prev.y + 0.5 * p_curr.y + 0.25 * p_next.y,
+            );
         }
     }
     *samples = smoothed;
@@ -164,8 +158,10 @@ pub fn scan_replay(
         .battle_constants(game_constants.battle())
         .common_constants(game_constants.common())
         .ships_constants(game_constants.ships())
+        .player_member_map(game_constants.player_num_member_map())
+        .bot_member_map(game_constants.bot_num_member_map())
         .build();
-    let mut remaining = &replay.packet_data[..];
+    let mut remaining = replay.packet_data();
     while !remaining.is_empty() {
         let Ok(packet) = parser.parse_packet(&mut remaining) else {
             break;
@@ -373,7 +369,7 @@ pub fn scan_replay_world<G: ResourceLoader>(
 ) {
     let mut world = BattleWorld::new(meta, game_params, Some(game_constants));
     let mut parser = Parser::with_version(game_params.entity_specs(), version);
-    let mut remaining = &replay.packet_data[..];
+    let mut remaining = replay.packet_data();
     let mut prev_clock = GameClock(0.0);
     while let Ok(packet) = parser.parse_packet(&mut remaining) {
         {

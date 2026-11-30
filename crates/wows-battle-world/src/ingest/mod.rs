@@ -5,6 +5,7 @@ pub mod chat;
 pub mod combat;
 pub mod consumables;
 pub mod entities;
+pub mod hydrophone;
 pub mod match_state;
 pub mod positions;
 pub mod projectiles;
@@ -20,6 +21,14 @@ use wowsunpack::data::Version;
 use wowsunpack::game_types::WorldPos;
 
 use crate::ids::IngestOptions;
+use crate::resources::PresenceLog;
+
+/// Record that entity state for `entity` arrived at `clock`, which is what
+/// bounds a still-open presence window. See `PresenceLog::note_seen` for why
+/// minimap updates are not among the arms that call this.
+fn note_seen(world: &mut World, entity: wows_replays::types::EntityId, clock: GameClock) {
+    world.resource_mut::<PresenceLog>().note_seen(entity, clock);
+}
 
 /// Dispatch one decoded packet into the ECS world.
 ///
@@ -36,6 +45,10 @@ pub fn dispatch<G: ResourceLoader>(
 ) {
     match payload {
         DecodedPacketPayload::Chat { entity_id, sender_id, audience, message, extra_data } => {
+            // The wire type is AccountId, but in the PLAYER_ID era (see
+            // chat_sender_is_account_id) the value it carries is actually the
+            // sender's player id, not their account id.
+            let sender_id = wows_replays::types::PlayerId::from(sender_id.raw());
             chat::handle_chat_message(
                 chat::ChatMessage { entity_id, sender_id, audience, message, extra_data },
                 clock,
@@ -46,12 +59,14 @@ pub fn dispatch<G: ResourceLoader>(
         }
         DecodedPacketPayload::VoiceLine { .. } => {}
         DecodedPacketPayload::Ribbon(ribbon) => {
-            combat::handle_ribbon(ribbon, world);
+            combat::handle_ribbon(ribbon, world, clock);
         }
         DecodedPacketPayload::Position(pos) => {
+            note_seen(world, pos.pid, clock);
             positions::handle_position(&pos, world, clock);
         }
         DecodedPacketPayload::PlayerOrientation(orient) => {
+            note_seen(world, orient.pid, clock);
             positions::handle_player_orientation(&orient, world, clock);
         }
         DecodedPacketPayload::DamageStat(ref entries) => {
@@ -62,19 +77,36 @@ pub fn dispatch<G: ResourceLoader>(
         }
         DecodedPacketPayload::EntityMethod(_) => {}
         DecodedPacketPayload::EntityProperty(prop) => {
-            vehicles::handle_vehicle_property(prop.entity_id, prop.property, &prop.value, world, version, constants);
+            note_seen(world, prop.entity_id, clock);
+            vehicles::handle_vehicle_property(
+                prop.entity_id,
+                prop.property,
+                &prop.value,
+                world,
+                version,
+                constants,
+                clock,
+            );
             zones::handle_entity_property_zone(prop.entity_id, prop.property, &prop.value, world);
             match_state::handle_entity_property_match(prop.property, &prop.value, clock, world, constants, version);
         }
         DecodedPacketPayload::BasePlayerCreate(base) => {
-            vehicles::apply_player_create_props(base.entity_id, &base.props, world, version, constants);
+            note_seen(world, base.entity_id, clock);
+            vehicles::apply_player_create_props(base.entity_id, &base.props, world, version, constants, clock);
         }
         DecodedPacketPayload::CellPlayerCreate(cell) => {
-            vehicles::apply_player_create_props(cell.entity_id, &cell.props, world, version, constants);
+            note_seen(world, cell.entity_id, clock);
+            vehicles::apply_player_create_props(cell.entity_id, &cell.props, world, version, constants, clock);
         }
-        DecodedPacketPayload::EntityEnter(_) => {}
+        DecodedPacketPayload::EntityEnter(enter) => {
+            // AOI re-entry proves the entity is being received again, but
+            // carries no properties, so it refreshes presence without opening
+            // a window. When it follows a blackout it is the update that
+            // closes the stale window; see `PresenceLog::note_seen`.
+            note_seen(world, enter.entity_id, clock);
+        }
         DecodedPacketPayload::EntityLeave(leave) => {
-            entities::handle_entity_leave(leave.entity_id, world);
+            entities::handle_entity_leave(leave.entity_id, clock, world);
         }
         DecodedPacketPayload::EntityCreate(entity_create) => {
             entities::handle_entity_create(clock, entity_create, world, resources, constants, version);
@@ -111,13 +143,29 @@ pub fn dispatch<G: ResourceLoader>(
         }
         DecodedPacketPayload::PropertyUpdate(update) => {
             zones::handle_property_update(update, clock, world);
-            combat::handle_ribbon_property_update(update, world);
+            combat::handle_ribbon_property_update(update, world, clock);
+            vehicles::handle_vehicle_nested_property(update, world);
         }
         DecodedPacketPayload::BattleEnd { winning_team, finish_type } => {
             match_state::handle_battle_end(winning_team, finish_type, clock, world);
         }
         DecodedPacketPayload::Consumable { entity, consumable, duration, usage_params } => {
             consumables::handle_consumable(entity, consumable.clone(), duration, usage_params, clock, world);
+        }
+        DecodedPacketPayload::DetectedByHydrophone { detected } => {
+            hydrophone::handle_detection(detected, world, clock);
+        }
+        DecodedPacketPayload::HydrophoneContacts { ref contacts, broadcast } => {
+            hydrophone::handle_zone_contacts(contacts, broadcast, world, clock);
+        }
+        DecodedPacketPayload::HydrophoneContactLost { entity } => {
+            hydrophone::handle_contact_lost(entity, world);
+        }
+        DecodedPacketPayload::HydrophoneCleared => {
+            hydrophone::handle_cleared(world);
+        }
+        DecodedPacketPayload::SubmarineHydrophoneContacts { holder, ref contacts, zone_life_time } => {
+            hydrophone::handle_submarine_contacts(holder, contacts, zone_life_time, world, clock);
         }
         DecodedPacketPayload::CruiseState { .. } => {}
         DecodedPacketPayload::Map(_) => {}
@@ -126,20 +174,20 @@ pub fn dispatch<G: ResourceLoader>(
         DecodedPacketPayload::CameraMode(_) => {}
         DecodedPacketPayload::CameraFreeLook(_) => {}
         DecodedPacketPayload::ArtilleryShots { avatar_id, salvos } => {
-            projectiles::handle_artillery_shots(avatar_id, salvos, clock, world, options.shot_tracking);
+            projectiles::handle_artillery_shots(avatar_id, salvos, clock, world, options);
         }
         // Secondary fire is rendered from the shared receiveArtilleryShots path
         // (classified by the owner ship's ATBA ammo), so the per-gun fire bitmask
         // is unused.
         DecodedPacketPayload::WeaponFired { .. } => {}
         DecodedPacketPayload::TorpedoesReceived { avatar_id, torpedoes } => {
-            projectiles::handle_torpedoes_received(avatar_id, torpedoes, clock, world);
+            projectiles::handle_torpedoes_received(avatar_id, torpedoes, clock, world, options.source_team);
         }
         DecodedPacketPayload::TorpedoDirection { owner_id, shot_id, position, target_yaw, speed_coef } => {
             projectiles::handle_torpedo_direction(owner_id, shot_id, position, target_yaw, speed_coef, clock, world);
         }
         DecodedPacketPayload::ShotKills { avatar_id, hits } => {
-            projectiles::handle_shot_kills(avatar_id, hits, clock, world, options.shot_tracking);
+            projectiles::handle_shot_kills(avatar_id, hits, clock, world, options);
         }
         DecodedPacketPayload::GunSync { entity_id, weapon_type, gun_id, yaw, .. } => {
             vehicles::handle_gun_sync(entity_id, weapon_type, gun_id, yaw, world);

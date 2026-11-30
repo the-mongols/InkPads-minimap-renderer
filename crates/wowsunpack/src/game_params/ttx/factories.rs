@@ -6,6 +6,8 @@
 //! This module currently covers the direct-field species `durability` and
 //! `mobility`; armor/battery/hull-summary land in later M2 tasks.
 
+use wows_core::game_types::BuoyancyState;
+
 use crate::game_params::ttx::armor_materials::armor_type_classifies;
 use crate::game_params::ttx::armor_materials::collision_material_name;
 use crate::game_params::ttx::components::ArtilleryComponentStats;
@@ -13,18 +15,24 @@ use crate::game_params::ttx::components::ArtilleryGunStats;
 use crate::game_params::ttx::components::EngineComponentStats;
 use crate::game_params::ttx::components::HullComponentStats;
 use crate::game_params::ttx::components::SecondaryComponentStats;
+use crate::game_params::ttx::components::SecondaryGun;
 use crate::game_params::ttx::components::TorpedoLauncherStats;
 use crate::game_params::ttx::constants;
+use crate::game_params::ttx::constants::BW_KNOTS_TO_MPS;
 use crate::game_params::ttx::constants::BW_TO_BALLISTIC;
 use crate::game_params::ttx::constants::HULL_HEALTH_ROUND;
 use crate::game_params::ttx::constants::KM_TO_M;
+use crate::game_params::ttx::constants::PORT_SHIP_TIME_SCALE;
 use crate::game_params::ttx::constants::TORPEDO_DAMAGE_CONSTANT;
+use crate::game_params::ttx::effects::EffectCoeff;
+use crate::game_params::ttx::effects::HEALTH_SCALED_RELOAD_STEP;
 use crate::game_params::ttx::labels::TtxStat;
 use crate::game_params::ttx::model::AmmoCount;
 use crate::game_params::ttx::model::Armor;
 use crate::game_params::ttx::model::Artillery;
 use crate::game_params::ttx::model::Battery;
 use crate::game_params::ttx::model::DegreesPerSecond;
+use crate::game_params::ttx::model::DiveCapacityRate;
 use crate::game_params::ttx::model::Durability;
 use crate::game_params::ttx::model::Hp;
 use crate::game_params::ttx::model::Knots;
@@ -36,13 +44,16 @@ use crate::game_params::ttx::model::Seconds;
 use crate::game_params::ttx::model::ShellStats;
 use crate::game_params::ttx::model::TorpedoStats;
 use crate::game_params::ttx::model::Torpedoes;
+use crate::game_params::ttx::model::UnderwaterMobility;
 use crate::game_params::ttx::model::Visibility;
+use crate::game_params::ttx::modifiers::MAIN_BATTERY_RANGE_CAP;
 use crate::game_params::ttx::modifiers::ModifierBundle;
 use crate::game_params::ttx::module_options::ModuleSlot;
 use crate::game_params::ttx::provenance::InputId;
 use crate::game_params::ttx::provenance::ModifierSources;
 use crate::game_params::ttx::provenance::Op;
 use crate::game_params::ttx::provenance::Recorder;
+use crate::game_params::ttx::weapon_tables::BurnSpecies;
 use crate::game_params::ttx::weapon_tables::StatWeaponType;
 use crate::game_params::ttx::weapon_tables::alpha_damage_coeff;
 use crate::game_params::ttx::weapon_tables::ammo_to_stat_weapon_table;
@@ -136,16 +147,21 @@ pub fn durability<R: Recorder>(
 /// `speed` = `calculateMaxSpeedKnots(prepared) * speedCoef` (FactoryMobility.py:8),
 /// where `calculateMaxSpeedKnots` (ShipParams.py:348) is
 /// `hull.maxSpeed * clamp(hull.speedCoef + engine.speedCoef, 0.0, 1.0)`. `speedCoef`
-/// is multiplicative (base_value 1.0 -> `coef`).
+/// is multiplicative (base_value 1.0 -> `coef`). The port leaves out
+/// `speedCoefBattery`, which the game applies on the surface and at periscope
+/// depth (ModifiersApply.py:540-541, `SKILL_SPEED_BOOST_STATES`); it is applied
+/// here so a triggered Enlarged Propeller Shaft shows on the surface speed.
 ///
 /// `turning_radius` = `hull.turningRadius` directly (FactoryMobility.py:9, no modifier).
 ///
-/// `rudder_time` = `hull.rudderTime * SGRudderTime` (FactoryMobility.py:10).
-/// `SGRudderTime` is multiplicative (base_value 1.0 -> `coef`).
+/// `rudder_time` = `hull.rudderTime * SGRudderTime` (FactoryMobility.py:10), where
+/// the preprocessed `hull.rudderTime` is the raw field `* 2.0 / SHIP_TIME_SCALE`
+/// (PreprocessedHull.py:25, [`PORT_SHIP_TIME_SCALE`]). `SGRudderTime` is
+/// multiplicative (base_value 1.0 -> `coef`).
 pub fn mobility<R: Recorder>(
     hull: &HullComponentStats,
     hull_name: &str,
-    engine: &EngineComponentStats,
+    engine: Option<&EngineComponentStats>,
     engine_name: Option<&str>,
     modifiers: &ModifierBundle,
     sources: &ModifierSources,
@@ -153,9 +169,12 @@ pub fn mobility<R: Recorder>(
 ) -> Mobility {
     let speed = match (hull.max_speed, hull.speed_coef) {
         (Some(max_speed), Some(hull_speed_coef)) => {
-            let engine_speed_coef = engine.speed_coef.unwrap_or(0.0);
-            let coef = (hull_speed_coef + engine_speed_coef).clamp(0.0, 1.0);
-            let value = max_speed.value() * coef * modifiers.coef("speedCoef");
+            let coef = match engine.and_then(|e| e.speed_coef) {
+                Some(engine_speed_coef) => (hull_speed_coef + engine_speed_coef).clamp(0.0, 1.0),
+                // No engine coefficient adds nothing to the hull's (additive identity).
+                None => hull_speed_coef.clamp(0.0, 1.0),
+            };
+            let value = max_speed.value() * coef * modifiers.coef("speedCoef") * modifiers.coef("speedCoefBattery");
             if R::ON {
                 rec.record(
                     TtxStat::Speed,
@@ -170,6 +189,7 @@ pub fn mobility<R: Recorder>(
                             .unwrap_or(InputId::Module { slot: ModuleSlot::Hull, name: hull_name.to_string() });
                         b.module(engine_src, "speedCoef", coef);
                         b.coef(sources, "speedCoef");
+                        b.coef(sources, "speedCoefBattery");
                     },
                 );
             }
@@ -192,7 +212,8 @@ pub fn mobility<R: Recorder>(
         );
     }
 
-    let rudder_time = hull.rudder_time.map(|t| {
+    let rudder_time = hull.rudder_time.map(|raw| {
+        let t = Seconds::from(raw.value() * 2.0 / PORT_SHIP_TIME_SCALE);
         let value = t.value() * modifiers.coef("SGRudderTime");
         if R::ON {
             rec.record(
@@ -239,7 +260,88 @@ pub fn battery<R: Recorder>(
             b.coef(sources, "batteryRegenCoeff")
         });
     }
-    Some(Battery { capacity: Some(cap_value), regeneration: Some(regen_value) })
+    Some(Battery { capacity: Some(Seconds::from(cap_value)), regeneration: Some(DiveCapacityRate::from(regen_value)) })
+}
+
+/// Underwater maneuvering section (`FactoryUnderwaterMobility.py:6`). `None` for
+/// hulls that cannot dive.
+///
+/// `speed` = `hull.maxSpeedUnderwater * speedCoef * speedCoefUW`, where
+/// `maxSpeedUnderwater = hull.maxSpeed * max(buoyancyStates[state][1])` over the
+/// `UNDER_WATER` states, operating and maximum depth (PreprocessedHull.py:26,
+/// BuoyancyCommon.py:35). The port applies `speedCoef` only; the game also applies
+/// `speedCoefUW` below periscope depth (ModifiersApply.py:543-544).
+///
+/// `periscope_speed` = `hull.maxSpeed * buoyancyStates['PERISCOPE'][1] * speedCoef *
+/// speedCoefBattery`: the state coefficient scales the physics top speed
+/// (BuoyancyOwner.py:94, ShipPhysics.py:167-168) and the modifiers are those of
+/// `getShipSpeedCoef` at periscope depth (ModifiersApply.py:538-541).
+///
+/// `rudder_time` = `buoyancyRudderTime * 2.0 / SHIP_TIME_SCALE * buoyancyRudderTimeCoeff`
+/// (PreprocessedHull.py:24, FactoryUnderwaterMobility.py:16).
+///
+/// `buoyancy_speed` = `hull.maxBuoyancySpeed` (FactoryUnderwaterMobility.py:17, no modifier).
+pub fn underwater_mobility<R: Recorder>(
+    hull: &HullComponentStats,
+    hull_name: &str,
+    modifiers: &ModifierBundle,
+    sources: &ModifierSources,
+    rec: &mut R,
+) -> Option<UnderwaterMobility> {
+    if hull.depth_speed_coefs.is_empty() {
+        return None;
+    }
+
+    let hull_src = || InputId::Module { slot: ModuleSlot::Hull, name: hull_name.to_string() };
+    let state_coef = |state: BuoyancyState| {
+        hull.depth_speed_coefs.iter().find(|coef| coef.state == state).map(|coef| coef.speed_coef)
+    };
+
+    let periscope_speed = hull.max_speed.zip(state_coef(BuoyancyState::Periscope)).map(|(max_speed, coef)| {
+        let base = max_speed.value() * coef;
+        let value = base * modifiers.coef("speedCoef") * modifiers.coef("speedCoefBattery");
+        if R::ON {
+            rec.record(TtxStat::PeriscopeSpeed, None, base, hull_src(), value, |b| {
+                b.coef(sources, "speedCoef");
+                b.coef(sources, "speedCoefBattery");
+            });
+        }
+        Knots::from(value)
+    });
+
+    let submerged_coef =
+        [BuoyancyState::DeepWater, BuoyancyState::DeepWaterInvul].into_iter().filter_map(state_coef).reduce(f32::max);
+    let speed = hull.max_speed.zip(submerged_coef).map(|(max_speed, coef)| {
+        let base = max_speed.value() * coef;
+        let value = base * modifiers.coef("speedCoef") * modifiers.coef("speedCoefUW");
+        if R::ON {
+            rec.record(TtxStat::SubmergedSpeed, None, base, hull_src(), value, |b| {
+                b.coef(sources, "speedCoef");
+                b.coef(sources, "speedCoefUW");
+            });
+        }
+        Knots::from(value)
+    });
+
+    let rudder_time = hull.buoyancy_rudder_time.map(|raw| {
+        let base = raw.value() * 2.0 / PORT_SHIP_TIME_SCALE;
+        let value = base * modifiers.coef("buoyancyRudderTimeCoeff");
+        if R::ON {
+            rec.record(TtxStat::DivingPlaneShiftTime, None, base, hull_src(), value, |b| {
+                b.coef(sources, "buoyancyRudderTimeCoeff")
+            });
+        }
+        Seconds::from(value)
+    });
+
+    let buoyancy_speed = hull.max_buoyancy_speed;
+    if R::ON
+        && let Some(dive) = buoyancy_speed
+    {
+        rec.record(TtxStat::DiveSpeed, None, dive.value(), hull_src(), dive.value(), |_b| {});
+    }
+
+    Some(UnderwaterMobility { periscope_speed, speed, rudder_time, buoyancy_speed })
 }
 
 /// Default lowest armor thickness when an `armorList` yields no classified plate
@@ -258,6 +360,8 @@ const DEFAULT_LOWEST_ARMOR_THICKNESS: f32 = 6.0;
 /// indices). When no plate is classified, both extremes are
 /// `DEFAULT_LOWEST_ARMOR_THICKNESS`.
 fn armor_list_min_max(armor: &ArmorMap) -> (f32, f32) {
+    // The client seeds both extremes with this value, so the port card shows it
+    // when no plate classifies.
     let mut min = DEFAULT_LOWEST_ARMOR_THICKNESS;
     let mut max = DEFAULT_LOWEST_ARMOR_THICKNESS;
     let mut found = false;
@@ -349,7 +453,7 @@ pub fn torpedo_stats<R: Recorder>(
     rec: &mut R,
 ) -> TorpedoStats {
     let torp_src = || InputId::Module { slot: ModuleSlot::Torpedoes, name: torp_name.to_string() };
-    // qualifier for per-ammo rows matches torpedo_qualifier in model.rs: the ammo name.
+    // Per-ammo rows are qualified by the ammo name, as `ShipStats::rows` does.
     let qualifier = name.as_str();
 
     // damage: getTorpedoDamage (ModifiersApply.py:477-488). Surface torpedoes take
@@ -375,7 +479,7 @@ pub fn torpedo_stats<R: Recorder>(
     // only applies when ammoType == AMMO_TYPES.TORPEDO (line 495); deep-water/alt
     // torpedoes skip it (multiplier stays 1.0, unrecorded).
     let speed = projectile.speed().map(|s| {
-        let is_torpedo = projectile.ammo_type() == AMMO_TYPE_TORPEDO;
+        let is_torpedo = projectile.ammo_type() == Some(AMMO_TYPE_TORPEDO);
         let normal = if is_torpedo { modifiers.coef("normalTorpedoSpeedMultiplier") } else { 1.0 };
         let value = s * modifiers.coef("torpedoSpeedMultiplier") * normal + modifiers.bonus("torpedoSpeedBonus");
         if R::ON {
@@ -415,28 +519,30 @@ pub fn torpedo_stats<R: Recorder>(
         Km::from(value)
     });
 
-    // isDamageIncreasing: distanceOfDamage max-coeff dist > min-coeff dist (FactoryTorpedoes.py:103-120).
-    // distanceOfMaxDamage (line 119) also needs ammoParams.armingTime/maneuverDist,
-    // which are not on the parsed Projectile, so it stays None (no fabrication).
-    let is_damage_increasing = projectile.distance_of_damage().filter(|d| !d.is_empty()).map(|pairs| {
-        let coeff_at_min_dist = pairs.iter().min_by(|a, b| a.1.total_cmp(&b.1)).map(|p| p.0).unwrap_or(0.0);
-        let coeff_at_max_dist = pairs.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|p| p.0).unwrap_or(0.0);
-        coeff_at_max_dist > coeff_at_min_dist
+    // isDamageIncreasing and distanceOfMaxDamage (FactoryTorpedoes.py:131-147).
+    // Python's min and max keep the first of equal coefficients.
+    let falloff = projectile.distance_of_damage().filter(|pairs| !pairs.is_empty());
+    let first_by = |pairs: &[(f32, f32)], replaces: fn(f32, f32) -> bool| {
+        pairs.iter().copied().reduce(|kept, pair| if replaces(pair.1, kept.1) { pair } else { kept })
+    };
+    let is_damage_increasing = falloff.and_then(|pairs| {
+        let (dist_of_min, _) = first_by(pairs, |coeff, kept| coeff < kept)?;
+        let (dist_of_max, _) = first_by(pairs, |coeff, kept| coeff > kept)?;
+        Some(dist_of_max > dist_of_min)
     });
-    if R::ON
-        && let Some(flag) = is_damage_increasing
-    {
-        let v = if flag { 1.0 } else { 0.0 };
-        rec.record(TtxStat::TorpedoIsDamageIncreasing, Some(qualifier), v, torp_src(), v, |_b| {});
-    }
+
+    // The arming run plus the distance of the largest coefficient.
+    let distance_of_max_damage = falloff.and_then(|pairs| {
+        let (dist_of_max, _) = first_by(pairs, |coeff, kept| coeff > kept)?;
+        let run = torpedo_arming_run(projectile, speed?)?;
+        let value = (run + dist_of_max) * BW_TO_BALLISTIC / KM_TO_M;
+        if R::ON {
+            rec.record(TtxStat::TorpedoDistanceOfMaxDamage, Some(qualifier), value, torp_src(), value, |_b| {});
+        }
+        Some(Km::from(value))
+    });
 
     let disabled_underwater: Option<bool> = None;
-    if R::ON
-        && let Some(flag) = disabled_underwater
-    {
-        let v = if flag { 1.0 } else { 0.0 };
-        rec.record(TtxStat::TorpedoDisabledUnderwater, Some(qualifier), v, torp_src(), v, |_b| {});
-    }
 
     TorpedoStats {
         name,
@@ -444,9 +550,19 @@ pub fn torpedo_stats<R: Recorder>(
         speed,
         range,
         visibility,
-        distance_of_max_damage: None,
+        distance_of_max_damage,
         is_damage_increasing,
         disabled_underwater,
+    }
+}
+
+/// BigWorld distance a torpedo runs before it arms: `maneuverDist`, or the
+/// distance covered in `armingTime` at `speed` when `maneuverDist` is not
+/// positive (FactoryTorpedoes.py:136-139).
+pub fn torpedo_arming_run(projectile: &Projectile, speed: Knots) -> Option<f32> {
+    match projectile.maneuver_dist() {
+        Some(run) if run.value() > 0.0 => Some(run.value()),
+        _ => Some(speed.value() * BW_KNOTS_TO_MPS * projectile.arming_time()?),
     }
 }
 
@@ -480,13 +596,12 @@ fn warn_unresolved_ammo(name: &str) {
 }
 
 /// `None` when `launchers` is empty (no torpedo armament).
-// Threads the modifier bundle, per-source provenance, reload coef + its source, recorder, and module name alongside the base inputs.
+// Threads the modifier bundle, per-source provenance, reload coef, recorder, and module name alongside the base inputs.
 #[allow(clippy::too_many_arguments)]
 pub fn torpedoes<R: Recorder>(
     launchers: &[TorpedoLauncherStats],
     modifiers: &ModifierBundle,
-    reload_coeff: f32,
-    reload_coeff_source: Option<crate::game_params::ttx::provenance::InputId>,
+    reload_coeff: Option<&EffectCoeff>,
     provider: &dyn GameParamProvider,
     torp_name: &str,
     sources: &ModifierSources,
@@ -541,7 +656,11 @@ pub fn torpedoes<R: Recorder>(
         });
 
         if let Some(delay) = launcher.shot_delay {
-            let reload = delay.value() * shot_delay_coef * reload_coeff;
+            let reload = match reload_coeff {
+                Some(coeff) => delay.value() * shot_delay_coef * coeff.value,
+                None => delay.value() * shot_delay_coef,
+            };
+            // initAmmoReloadParams skips zero reloads when taking the minimum.
             if reload != 0.0 {
                 reload_candidates.push((reload, delay.value()));
             }
@@ -575,11 +694,8 @@ pub fn torpedoes<R: Recorder>(
             // shot_delay as base; steps reproduce the final value exactly.
             rec.record(TtxStat::TorpedoReloadTime, None, min_base, torp_src(), min_reload, |b| {
                 b.coef(sources, "GTShotDelay");
-                // Attribute to the real source (Adrenaline skill) when available;
-                // fall back to the torpedo module when source is absent.
-                if reload_coeff != 1.0 {
-                    let src = reload_coeff_source.clone().unwrap_or_else(torp_src);
-                    b.module(src, "reloadCoeff", reload_coeff);
+                if let Some(coeff) = reload_coeff {
+                    b.module(coeff.source.clone(), HEALTH_SCALED_RELOAD_STEP, coeff.value);
                 }
             });
         }
@@ -589,12 +705,17 @@ pub fn torpedoes<R: Recorder>(
     Some(Torpedoes { reload_time, launchers: result_launchers, torpedoes })
 }
 
-/// Caliber threshold constants (`me658a8e4.py:13,15`) are zeroed placeholders in
-/// every deob source; the real values live in a compiled C++ module. Stock results
-/// are unaffected (the gated coeffs read identity 1.0/0.0 from an empty bundle).
-/// Passed as `0.0` here, matching the weapon_tables test convention.
-const HEAVY_CRUISER_SHELL_DIAMETER_M: f32 = 0.0;
-const SMALL_PROJECTILE_MAX_DIAMETER_M: f32 = 0.0;
+/// `HEAVY_CRUISER_SHELL_DIAMETER` (meters), the AP `caliber_fits_heavy_cruiser` gate
+/// (ModifiersApply.py:26). The straight `.py` decompile zeroes this compiled-module
+/// float (me658a8e4.py:15); the real value recovered from stage4 bytecode is 0.19
+/// (docs/FIRE_CHANCE.md section 2.1).
+const HEAVY_CRUISER_SHELL_DIAMETER_M: f32 = 0.19;
+/// `SMALL_PROJECTILE_MAX_DIAMETER` (meters), the `isSmallProjectile` caliber gate
+/// (Modifiers/__init__.py:10, `bulletDiametr <= SMALL_PROJECTILE_MAX_DIAMETER`).
+/// The straight `.py` decompile zeroes this compiled-module float; the real value
+/// recovered from stage4 bytecode is 0.16 (`LOAD_CONST 0.16 / STORE_NAME
+/// SMALL_PROJECTILE_MAX_DIAMETER`). Distinct from the 0.149 `isSmallGun` gate.
+pub const SMALL_PROJECTILE_MAX_DIAMETER_M: f32 = 0.16;
 
 /// The `TtxStat` variants a shell row maps to, selected by battery: the main
 /// battery uses `Shell*`, the secondary battery the distinct `Secondary*` set.
@@ -606,7 +727,6 @@ struct ShellStatKeys {
     penetration: TtxStat,
     burn_chance: TtxStat,
     flood_chance: TtxStat,
-    max_ammo: TtxStat,
 }
 
 impl ShellStatKeys {
@@ -619,7 +739,6 @@ impl ShellStatKeys {
                 penetration: TtxStat::SecondaryShellPenetration,
                 burn_chance: TtxStat::SecondaryShellBurnChance,
                 flood_chance: TtxStat::SecondaryShellFloodChance,
-                max_ammo: TtxStat::SecondaryShellMaxAmmo,
             }
         } else {
             ShellStatKeys {
@@ -629,7 +748,6 @@ impl ShellStatKeys {
                 penetration: TtxStat::ShellPenetration,
                 burn_chance: TtxStat::ShellBurnChance,
                 flood_chance: TtxStat::ShellFloodChance,
-                max_ammo: TtxStat::ShellMaxAmmo,
             }
         }
     }
@@ -665,7 +783,8 @@ pub fn shell_stats<R: Recorder>(
     rec: &mut R,
 ) -> ShellStats {
     let ammo_kind = projectile.ammo_type();
-    let mut weapon = ammo_to_stat_weapon_table(ammo_kind);
+    // ammoToStatWeaponTable.get(ammo, default): a projectile without ammoType takes the default.
+    let mut weapon = ammo_kind.map_or(StatWeaponType::Other, ammo_to_stat_weapon_table);
     if is_atba {
         // FactoryArtillery.py:159-161: map the main stat type to its ATBA equivalent.
         weapon = weapon.to_atba();
@@ -728,12 +847,15 @@ pub fn shell_stats<R: Recorder>(
         _ => None,
     };
 
-    // piercing: HE floor(alphaPiercingHE * penetrationCoeffHE) (FactoryArtillery.py:182);
-    // the coef is GMPenetrationCoeffHE for main, GSPenetrationCoeffHE for ATBA
-    // (FactoryArtillery.py:175/180). CS floor(alphaPiercingCS) (line 185); AP is a
-    // ballistic sim (no closed form) -> None.
-    let he_pen_coef =
+    // piercing: HE floor(alphaPiercingHE * penetrationCoeffHE) (FactoryArtillery.py:182).
+    // Current builds use GMPenetrationCoeffHE for main and GSPenetrationCoeffHE for
+    // ATBA (FactoryArtillery.py:175/180). Older builds use penetrationCoeffHE for
+    // both, so multiply it with the battery-specific coefficient; either absent
+    // coefficient has the multiplicative identity. CS floor(alphaPiercingCS) (line
+    // 185); AP is a ballistic sim (no closed form) -> None.
+    let battery_he_pen_coef =
         if is_atba { modifiers.coef("GSPenetrationCoeffHE") } else { modifiers.coef("GMPenetrationCoeffHE") };
+    let he_pen_coef = modifiers.coef("penetrationCoeffHE") * battery_he_pen_coef;
     let penetration = match weapon {
         StatWeaponType::MainHe | StatWeaponType::AtbaHe => {
             projectile.alpha_piercing_he().map(|p| {
@@ -744,7 +866,8 @@ pub fn shell_stats<R: Recorder>(
                     let pre_floor = p * he_pen_coef;
                     let pen_coef_name = if is_atba { "GSPenetrationCoeffHE" } else { "GMPenetrationCoeffHE" };
                     rec.record(stat.penetration, Some(qualifier), p, arty_src(), pre_floor, |b| {
-                        b.coef(sources, pen_coef_name)
+                        b.coef(sources, "penetrationCoeffHE");
+                        b.coef(sources, pen_coef_name);
                     });
                 }
                 Millimeters::from(floored)
@@ -762,11 +885,12 @@ pub fn shell_stats<R: Recorder>(
     // burnChance: calculateBurnChance(level, burnProb) for HE (line 171) and AP (line 188);
     // CS sets no burnChance. burnProb -0.5 (AP "N/A") clamps to 0.
     // Stored as a percent (burnProb 0.12 -> 12%).
-    let is_small = caliber_m.is_some_and(|c| is_small_projectile(c, SMALL_PROJECTILE_MAX_DIAMETER_M));
+    let is_small = is_small_projectile(BurnSpecies::Artillery, caliber_m, SMALL_PROJECTILE_MAX_DIAMETER_M);
     let burn_chance = match weapon {
         StatWeaponType::MainHe | StatWeaponType::MainAp | StatWeaponType::AtbaHe | StatWeaponType::AtbaAp => {
             projectile.burn_prob().map(|bp| {
-                let (pre_clamp, burn_applied) = calculate_burn_chance(level, bp, modifiers, is_small);
+                let (pre_clamp, burn_applied) =
+                    calculate_burn_chance(BurnSpecies::Artillery, level, bp, modifiers, is_small);
                 let chance_val = pre_clamp.max(0.0) * 100.0;
                 if R::ON {
                     let base_pct = bp.max(0.0) * 100.0;
@@ -811,15 +935,12 @@ pub fn shell_stats<R: Recorder>(
     };
 
     // Main battery pools are unlimited (INFINITE_AMMO_POOL_SIZE = -1, PreprocessedAmmo.py:6).
-    // Record as -1.0 so replay is exact; the model stores AmmoCount::Infinite.
+    // Provenance records numeric rows only, so this row has no attribution.
     let max_ammo = Some(AmmoCount::Infinite);
-    if R::ON {
-        rec.record(stat.max_ammo, Some(qualifier), -1.0, arty_src(), -1.0, |_b| {});
-    }
 
     ShellStats {
         name,
-        ammo_kind: Some(ammo_kind.to_string()),
+        ammo_kind: ammo_kind.map(str::to_owned),
         damage,
         caliber,
         speed,
@@ -836,14 +957,34 @@ pub fn shell_stats<R: Recorder>(
 /// Main-battery range in km: base component `maxDist` (BigWorld m) scaled by the
 /// fire-control `maxDistCoef`, the `GMMaxDist` modifier, and an optional spotter
 /// range coefficient (FactoryArtillery.py:42; spotter extends range by its
-/// `artilleryDistCoeff`).
+/// `artilleryDistCoeff`), then held to the `GMMaxDistAbsoluteCap` meters when a
+/// source carries one (FactoryArtillery.py:34, 234). The battle client passes the
+/// cap to its range ring apart from the spotter coefficient (m979f9c73/Artillery.py:234),
+/// so it bounds the spotter-scaled range too.
 pub(crate) fn artillery_range_km(
     arty: &ArtilleryComponentStats,
     fc_max_dist_coef: f32,
-    spotter_dist_coef: f32,
+    spotter_range: Option<f32>,
     modifiers: &ModifierBundle,
 ) -> Option<f32> {
-    arty.max_dist.map(|d| (d.value() / KM_TO_M) * fc_max_dist_coef * modifiers.coef("GMMaxDist") * spotter_dist_coef)
+    let max_dist = arty.max_dist?;
+    let range = (max_dist.value() / KM_TO_M) * fc_max_dist_coef * modifiers.coef("GMMaxDist");
+    let range = match spotter_range {
+        Some(coeff) => range * coeff,
+        None => range,
+    };
+
+    Some(cap_artillery_range_km(range, modifiers))
+}
+
+/// `range` km held to the `GMMaxDistAbsoluteCap` meters when a source in
+/// `modifiers` carries one. Callers that scale a computed main battery range
+/// apply this after scaling.
+pub fn cap_artillery_range_km(range: f32, modifiers: &ModifierBundle) -> f32 {
+    match modifiers.cap(MAIN_BATTERY_RANGE_CAP) {
+        Some(cap) => range.min(cap / KM_TO_M),
+        None => range,
+    }
 }
 
 /// Main-battery armament section (`ArtilleryTTX`, FactoryArtillery.py + TTXFactory.py).
@@ -875,10 +1016,8 @@ pub fn artillery<R: Recorder>(
     modifiers: &ModifierBundle,
     sources: &ModifierSources,
     fc_max_dist_coef: f32,
-    spotter_dist_coef: f32,
-    spotter_dist_coef_source: Option<crate::game_params::ttx::provenance::InputId>,
-    reload_coeff: f32,
-    reload_coeff_source: Option<crate::game_params::ttx::provenance::InputId>,
+    spotter_range: Option<&EffectCoeff>,
+    reload_coeff: Option<&EffectCoeff>,
     level: u32,
     provider: &dyn GameParamProvider,
     rec: &mut R,
@@ -899,22 +1038,22 @@ pub fn artillery<R: Recorder>(
     let first = &arty.guns[0];
 
     let reload_time = first.shot_delay.map(|d| {
-        let value = d.value() * shot_delay_coef * reload_coeff;
+        let value = match reload_coeff {
+            Some(coeff) => d.value() * shot_delay_coef * coeff.value,
+            None => d.value() * shot_delay_coef,
+        };
         if R::ON {
             rec.record(TtxStat::ArtilleryReloadTime, None, d.value(), arty_src(), value, |b| {
                 b.coef(sources, "GMShotDelay");
-                // Attribute to the real source (Adrenaline skill) when available;
-                // fall back to the artillery module when source is absent.
-                if reload_coeff != 1.0 {
-                    let src = reload_coeff_source.clone().unwrap_or_else(arty_src);
-                    b.module(src, "reloadCoeff", reload_coeff);
+                if let Some(coeff) = reload_coeff {
+                    b.module(coeff.source.clone(), HEALTH_SCALED_RELOAD_STEP, coeff.value);
                 }
             });
         }
         Seconds::from(value)
     });
 
-    let range_km = artillery_range_km(arty, fc_max_dist_coef, spotter_dist_coef, modifiers);
+    let range_km = artillery_range_km(arty, fc_max_dist_coef, spotter_range.map(|coeff| coeff.value), modifiers);
     let range = range_km.map(|rng| {
         if R::ON
             && let Some(base_km) = arty.max_dist.map(|d| d.value() / KM_TO_M)
@@ -922,14 +1061,23 @@ pub fn artillery<R: Recorder>(
             let fc_src = fc_name
                 .map(|n| InputId::Module { slot: ModuleSlot::FireControl, name: n.to_string() })
                 .unwrap_or_else(arty_src);
+            // No spotter leaves the range unscaled.
+            let spotter_coeff = spotter_range.map_or(1.0, |coeff| coeff.value);
+            let uncapped = base_km * fc_max_dist_coef * modifiers.coef("GMMaxDist") * spotter_coeff;
+            // The binding cap is the smallest source; its step scales the range down to it.
+            let cap_source = sources
+                .get(MAIN_BATTERY_RANGE_CAP)
+                .iter()
+                .min_by(|left, right| left.1.total_cmp(&right.1))
+                .map(|(input, _)| input.clone());
             rec.record(TtxStat::ArtilleryRange, None, base_km, arty_src(), rng, |b| {
                 b.module(fc_src, "maxDistCoef", fc_max_dist_coef);
                 b.coef(sources, "GMMaxDist");
-                // Attribute to the real source (consumable) when available; fall back
-                // to the artillery module when source is absent.
-                if spotter_dist_coef != 1.0 {
-                    let src = spotter_dist_coef_source.clone().unwrap_or_else(arty_src);
-                    b.module(src, "spotterDistCoeff", spotter_dist_coef);
+                if let Some(coeff) = spotter_range {
+                    b.module(coeff.source.clone(), "spotterDistCoeff", coeff.value);
+                }
+                if let Some(input) = cap_source {
+                    b.module(input, MAIN_BATTERY_RANGE_CAP, rng / uncapped);
                 }
             });
         }
@@ -1052,7 +1200,8 @@ pub fn artillery<R: Recorder>(
                 sources,
                 level,
                 false,
-                projectile.ammo_type(),
+                // rows() qualifies a shell without an ammo kind by its name.
+                projectile.ammo_type().unwrap_or(ammo_name),
                 rec,
             ));
         } else {
@@ -1063,17 +1212,21 @@ pub fn artillery<R: Recorder>(
     Some(Artillery { reload_time, range, dispersion, dispersion_vertical, ammo_switch_time, gun, shells })
 }
 
+/// Secondary gun mounts with identical gun stats.
+struct SecondaryGroup<'a> {
+    gun: &'a ArtilleryGunStats,
+    hardpoints: Vec<String>,
+}
+
 /// Group secondary gun mounts by identical gun stats (`ArtilleryGunStats`
 /// `PartialEq` covers caliber, reload, rotation, barrels, ammo, and the
-/// dispersion curve), preserving first-seen order. Returns each group's
-/// representative gun and its mount count.
-fn group_secondary_guns(guns: &[ArtilleryGunStats]) -> Vec<(&ArtilleryGunStats, u32)> {
-    let mut groups: Vec<(&ArtilleryGunStats, u32)> = Vec::new();
+/// dispersion curve), preserving first-seen order.
+fn group_secondary_guns(guns: &[SecondaryGun]) -> Vec<SecondaryGroup<'_>> {
+    let mut groups: Vec<SecondaryGroup<'_>> = Vec::new();
     for gun in guns {
-        if let Some(entry) = groups.iter_mut().find(|(rep, _)| *rep == gun) {
-            entry.1 += 1;
-        } else {
-            groups.push((gun, 1));
+        match groups.iter_mut().find(|group| *group.gun == gun.stats) {
+            Some(group) => group.hardpoints.push(gun.hardpoint.clone()),
+            None => groups.push(SecondaryGroup { gun: &gun.stats, hardpoints: vec![gun.hardpoint.clone()] }),
         }
     }
     groups
@@ -1114,8 +1267,7 @@ pub fn secondaries<R: Recorder>(
     hull_name: &str,
     modifiers: &ModifierBundle,
     sources: &ModifierSources,
-    reload_coeff: f32,
-    reload_coeff_source: Option<crate::game_params::ttx::provenance::InputId>,
+    reload_coeff: Option<&EffectCoeff>,
     level: u32,
     provider: &dyn GameParamProvider,
     rec: &mut R,
@@ -1145,19 +1297,19 @@ pub fn secondaries<R: Recorder>(
     // Keep only groups whose caliber resolves (needed to label them); a caliber-less
     // group is anomalous data -> warn and skip, never a sentinel. Caliber drives the
     // label, so it is resolved before labeling.
-    let mut kept: Vec<(&ArtilleryGunStats, u32, Millimeters)> = Vec::new();
-    for (gun, count) in group_secondary_guns(&atba.guns) {
-        match gun.barrel_diameter {
-            Some(d) => kept.push((gun, count, d.to_mm())),
-            None => warn_unresolved_ammo(gun.ammo.first().map(String::as_str).unwrap_or("<secondary mount>")),
+    let mut kept: Vec<(SecondaryGroup<'_>, Millimeters)> = Vec::new();
+    for group in group_secondary_guns(&atba.guns) {
+        match group.gun.barrel_diameter {
+            Some(d) => kept.push((group, d.to_mm())),
+            None => warn_unresolved_ammo(group.gun.ammo.first().map(String::as_str).unwrap_or("<secondary mount>")),
         }
     }
-    let labels = secondary_labels(&kept.iter().map(|(_, _, caliber)| *caliber).collect::<Vec<_>>());
+    let labels = secondary_labels(&kept.iter().map(|(_, caliber)| *caliber).collect::<Vec<_>>());
 
     let mut mounts = Vec::new();
-    for (idx, (gun, num_mounts, caliber)) in kept.iter().enumerate() {
+    for (idx, (SecondaryGroup { gun, hardpoints }, caliber)) in kept.iter().enumerate() {
         let caliber = *caliber;
-        let num_mounts = *num_mounts;
+        let num_mounts = hardpoints.len() as u32;
         let label = labels[idx].clone();
         let q = label.as_str();
 
@@ -1170,15 +1322,15 @@ pub fn secondaries<R: Recorder>(
             continue;
         };
 
-        let reload_value = shot_delay.value() * shot_delay_coef * reload_coeff;
+        let reload_value = match reload_coeff {
+            Some(coeff) => shot_delay.value() * shot_delay_coef * coeff.value,
+            None => shot_delay.value() * shot_delay_coef,
+        };
         if R::ON {
             rec.record(TtxStat::SecondaryReloadTime, Some(q), shot_delay.value(), hull_src(), reload_value, |b| {
                 b.coef(sources, "GSShotDelay");
-                // Attribute to the real source (Adrenaline skill) when available;
-                // fall back to the hull module when source is absent.
-                if reload_coeff != 1.0 {
-                    let src = reload_coeff_source.clone().unwrap_or_else(hull_src);
-                    b.module(src, "reloadCoeff", reload_coeff);
+                if let Some(coeff) = reload_coeff {
+                    b.module(coeff.source.clone(), HEALTH_SCALED_RELOAD_STEP, coeff.value);
                 }
             });
         }
@@ -1276,6 +1428,7 @@ pub fn secondaries<R: Recorder>(
             dispersion: h_m,
             dispersion_vertical: vertical_m,
             shell,
+            hardpoints: hardpoints.clone(),
         });
     }
 
@@ -1284,11 +1437,6 @@ pub fn secondaries<R: Recorder>(
     }
     Some(SecondaryBattery { range: Km::from(range_km), mounts })
 }
-
-/// `MINIMAL_VALID_VALUE` smoke-detection gate (createVisibilityTTX@140): the in-smoke
-/// range is shown only when `visibilityCoefGKInSmoke` exceeds it. The compiled module
-/// that defines the constant carries 0.01; below it the field is a zeroed placeholder.
-const MINIMAL_VALID_VALUE: f32 = 0.01;
 
 /// Detectability section (`ma6320f36/ttx/FactoryVisibility.pyc` createVisibilityTTX,
 /// offsets from the bytecode disassembly).
@@ -1306,8 +1454,8 @@ const MINIMAL_VALID_VALUE: f32 = 0.01;
 ///
 /// `sea_detection` (@65-94) = `hull.visibilityFactor * coeff`.
 /// `sea_detection_on_fire` (@97-128) = `sea + hull.visibilityCoefFire`.
-/// `detection_in_smoke` (@131-167) = `hull.visibilityCoefGKInSmoke`, only when it
-/// exceeds `MINIMAL_VALID_VALUE`. `air_detection` (@278-307) =
+/// `detection_in_smoke` (@131-167) = `hull.visibilityCoefGKInSmoke`, already gated on
+/// `MINIMAL_VALID_VALUE` at parse. `air_detection` (@278-307) =
 /// `hull.visibilityFactorByPlane * coeff`;
 /// `air_detection_on_fire` (@310-341) = `air + hull.visibilityCoefFireByPlane`.
 /// `main_gun_range_detection` (@188-224) = `max(sea, mgMaxDist)` when the main-battery
@@ -1367,7 +1515,7 @@ pub fn visibility<R: Recorder>(
         _ => None,
     };
 
-    let detection_in_smoke = hull.visibility_coef_gk_in_smoke.filter(|&v| v.value() > MINIMAL_VALID_VALUE).map(|v| {
+    let detection_in_smoke = hull.visibility_coef_gk_in_smoke.map(|v| {
         if R::ON {
             rec.record(TtxStat::DetectionInSmoke, None, v.value(), hull_src(), v.value(), |_b| {});
         }
@@ -1515,12 +1663,17 @@ mod tests {
             visibility_factor_by_plane: Some(Km::from(3.41)),
             visibility_coef_fire: Some(Km::from(2.0)),
             visibility_coef_fire_by_plane: Some(Km::from(2.0)),
-            visibility_coef_gk: Some(Km::from(1e-6)),
             visibility_coef_gk_in_smoke: Some(Km::from(2.83)),
             visibility_factor_by_periscope: None,
             flood_prob: Some(0.0),
             battery_capacity: None,
             battery_regen_rate: None,
+            depth_speed_coefs: Vec::new(),
+            buoyancy_rudder_time: None,
+            max_buoyancy_speed: None,
+            burn_nodes: Vec::new(),
+            flood_nodes: Vec::new(),
+            hit_locations: Vec::new(),
         }
     }
 
@@ -1531,14 +1684,73 @@ mod tests {
         HullComponentStats { flood_prob: Some(flood_prob), ..Default::default() }
     }
 
-    /// Balao's real submarine battery (GameParams `PASS110_Balao` `A_Hull`
-    /// `SubmarineBattery`): capacity 240, regenRate 1.2.
+    /// Balao's real hull (GameParams `PASS210_Balao` `A_Hull`): `SubmarineBattery`
+    /// capacity 240 and regenRate 1.2, maxSpeed 30, `buoyancyStates` speed
+    /// coefficients 1.0 / 1.0 / 0.867 on the surface, at periscope and at maximum
+    /// depth, buoyancyRudderTime 26.07, maxBuoyancySpeed 3.3.
     fn balao_hull() -> HullComponentStats {
+        use crate::game_params::ttx::components::DepthSpeedCoef;
+
         HullComponentStats {
+            max_speed: Some(Knots::from(30.0)),
+            speed_coef: Some(1.0),
             battery_capacity: Some(BALAO_BATTERY_CAPACITY),
             battery_regen_rate: Some(BALAO_BATTERY_REGEN),
+            depth_speed_coefs: vec![
+                DepthSpeedCoef { state: BuoyancyState::Surface, speed_coef: 1.0 },
+                DepthSpeedCoef { state: BuoyancyState::Periscope, speed_coef: 1.0 },
+                DepthSpeedCoef { state: BuoyancyState::DeepWaterInvul, speed_coef: 0.867 },
+            ],
+            buoyancy_rudder_time: Some(Seconds::from(26.07)),
+            max_buoyancy_speed: Some(MetersPerSecond::from(3.3)),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn balao_underwater_mobility_per_depth() {
+        let speeds = |mods: &[CrewSkillModifier]| {
+            let bundle = ModifierBundle::from_modifiers(mods, Species::Submarine, VERSION)
+                .expect("test modifiers are all known");
+            let surface = mobility(&balao_hull(), "H", None, None, &bundle, &ModifierSources::default(), &mut Off)
+                .speed
+                .expect("surface speed");
+            let underwater = underwater_mobility(&balao_hull(), "H", &bundle, &ModifierSources::default(), &mut Off)
+                .expect("Balao dives");
+            [
+                surface.value(),
+                underwater.periscope_speed.expect("periscope speed").value(),
+                underwater.speed.expect("submerged speed").value(),
+                underwater.rudder_time.expect("diving plane shift time").value(),
+                underwater.buoyancy_speed.expect("dive speed").value(),
+            ]
+        };
+        let close = |got: [f32; 5], want: [f32; 5]| {
+            assert!(got.iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-2), "got {got:?}, want {want:?}");
+        };
+
+        // 30 * 0.867 = 26.01 kn; 26.07 * 2.0 / 2.61 = 19.98 s.
+        close(speeds(&[]), [30.0, 30.0, 26.01, 19.98, 3.3]);
+        // Enlarged Propeller Shaft (speedCoefBattery) on the surface and at periscope only.
+        close(speeds(&[modifier("speedCoefBattery", 1.18)]), [35.4, 35.4, 26.01, 19.98, 3.3]);
+        // Sierra Mike (speedCoef) at every depth.
+        close(speeds(&[modifier("speedCoef", 1.05)]), [31.5, 31.5, 27.31, 19.98, 3.3]);
+        // speedCoefUW below periscope depth only; Submarine Steering Gears on the diving planes.
+        close(
+            speeds(&[modifier("speedCoefUW", 1.35), modifier("buoyancyRudderTimeCoeff", 0.5)]),
+            [30.0, 30.0, 35.11, 9.99, 3.3],
+        );
+
+        assert!(
+            underwater_mobility(
+                &gearing_hull(),
+                "H",
+                &ModifierBundle::empty(Species::Destroyer),
+                &ModifierSources::default(),
+                &mut Off
+            )
+            .is_none()
+        );
     }
 
     /// Gearing's engine `speedCoef` is 0.0 (hull carries the full coef).
@@ -1637,7 +1849,7 @@ mod tests {
         let mobility = mobility(
             &gearing_hull(),
             "H",
-            &gearing_engine(),
+            Some(&gearing_engine()),
             Some("E"),
             &ModifierBundle::empty(Species::Destroyer),
             &ModifierSources::default(),
@@ -1647,8 +1859,9 @@ mod tests {
         assert_eq!(mobility.speed, Some(Knots::from(GEARING_SPEED_KN)));
         // turningRadius is a direct field.
         assert_eq!(mobility.turning_radius, Some(Meters::from(GEARING_TURNING_M)));
-        // GEARING_RUDDER_S * 1.0 (stock SGRudderTime) = GEARING_RUDDER_S.
-        assert_eq!(mobility.rudder_time, Some(Seconds::from(GEARING_RUDDER_S)));
+        // Port rudder shift time: 4.25 * 2.0 / 2.61 = 3.26 s, shown as 3.3 s.
+        let rudder = mobility.rudder_time.expect("rudder time computed").value();
+        assert!((rudder - 3.2567).abs() < 1e-3, "got {rudder}");
     }
 
     #[test]
@@ -1660,7 +1873,7 @@ mod tests {
         let mobility = mobility(
             &gearing_hull(),
             "H",
-            &gearing_engine(),
+            Some(&gearing_engine()),
             Some("E"),
             &bundle,
             &ModifierSources::default(),
@@ -1697,7 +1910,7 @@ mod tests {
         let mobility = mobility(
             &empty_hull,
             "H",
-            &EngineComponentStats::default(),
+            None,
             Some("E"),
             &ModifierBundle::empty(Species::Destroyer),
             &ModifierSources::default(),
@@ -1731,8 +1944,8 @@ mod tests {
             &mut Off,
         )
         .expect("battery computed");
-        assert_eq!(battery.capacity, Some(BALAO_BATTERY_CAPACITY));
-        assert_eq!(battery.regeneration, Some(BALAO_BATTERY_REGEN));
+        assert_eq!(battery.capacity, Some(Seconds::from(BALAO_BATTERY_CAPACITY)));
+        assert_eq!(battery.regeneration, Some(DiveCapacityRate::from(BALAO_BATTERY_REGEN)));
     }
 
     #[test]
@@ -1743,8 +1956,8 @@ mod tests {
             ModifierBundle::from_modifiers(&mods, Species::Submarine, VERSION).expect("test modifiers are all known");
         let battery =
             battery(&balao_hull(), "H", &bundle, &ModifierSources::default(), &mut Off).expect("battery computed");
-        let capacity = battery.capacity.expect("capacity");
-        let regen = battery.regeneration.expect("regen");
+        let capacity = battery.capacity.expect("capacity").value();
+        let regen = battery.regeneration.expect("regen").value();
         assert!((capacity - 264.0).abs() < 1e-4, "got {capacity}");
         assert!((regen - 1.5).abs() < 1e-4, "got {regen}");
     }
@@ -1960,12 +2173,37 @@ mod tests {
         assert!(approx(range, TORP_RANGE_KM), "got {range}");
         // visibility: TORP_VISIBILITY * 1.0 = TORP_VISIBILITY.
         assert_eq!(stats.visibility, Some(Km::from(TORP_VISIBILITY)));
-        // No distanceOfDamage on Gearing's torpedo -> is_damage_increasing None.
+        // No distanceOfDamage on Gearing's torpedo -> neither falloff field.
         assert!(stats.is_damage_increasing.is_none());
-        // distanceOfMaxDamage needs armingTime/maneuverDist (absent) -> None.
         assert!(stats.distance_of_max_damage.is_none());
         // Surface path -> disabledUnderwater not set.
         assert!(stats.disabled_underwater.is_none());
+    }
+
+    /// Chateaurenault's PFPT118_550_CHATEAURENAULT: full damage until 246.66
+    /// BW past a 20 BW arming run, half from 250 BW.
+    #[test]
+    fn torpedo_damage_falloff_distance() {
+        let projectile = Projectile::builder()
+            .ammo_type("torpedo".to_string())
+            .max_dist(crate::game_params::types::BigWorldDistance::from(666.66))
+            .speed(75.0)
+            .distance_of_damage(vec![(246.66, 1.0), (250.0, 0.5)])
+            .maneuver_dist(crate::game_params::types::BigWorldDistance::from(20.0))
+            .arming_time(1.0)
+            .build();
+        let stats = torpedo_stats(
+            "PFPT118_550_CHATEAURENAULT".to_string(),
+            &projectile,
+            &ModifierBundle::empty(Species::Destroyer),
+            "",
+            &ModifierSources::default(),
+            &mut Off,
+        );
+
+        let distance = stats.distance_of_max_damage.expect("distance of max damage").value();
+        assert!(approx(distance, (20.0 + 246.66) * 30.0 / 1000.0), "got {distance}");
+        assert_eq!(stats.is_damage_increasing, Some(false));
     }
 
     #[test]
@@ -1975,7 +2213,6 @@ mod tests {
         let torps = torpedoes(
             &launchers,
             &ModifierBundle::empty(Species::Destroyer),
-            1.0,
             None,
             &provider,
             "",
@@ -2051,7 +2288,7 @@ mod tests {
             ModifierBundle::from_modifiers(&mods, Species::Destroyer, VERSION).expect("test modifiers are all known");
         let launchers = [gearing_launcher()];
         let provider = StubProvider::new("PAPT027_Mk_16_mod_1", gearing_torpedo());
-        let torps = torpedoes(&launchers, &bundle, 1.0, None, &provider, "", &ModifierSources::default(), &mut Off)
+        let torps = torpedoes(&launchers, &bundle, None, &provider, "", &ModifierSources::default(), &mut Off)
             .expect("torpedoes computed");
         let launcher = &torps.launchers[0];
         let rs = launcher.rotation_speed.expect("rotation_speed").value();
@@ -2068,7 +2305,7 @@ mod tests {
             ModifierBundle::from_modifiers(&mods, Species::Destroyer, VERSION).expect("test modifiers are all known");
         let launchers = [gearing_launcher()];
         let provider = StubProvider::new("PAPT027_Mk_16_mod_1", gearing_torpedo());
-        let torps = torpedoes(&launchers, &bundle, 1.0, None, &provider, "", &ModifierSources::default(), &mut Off)
+        let torps = torpedoes(&launchers, &bundle, None, &provider, "", &ModifierSources::default(), &mut Off)
             .expect("torpedoes computed");
         let launcher = &torps.launchers[0];
         assert_eq!(launcher.rotation_speed, Some(DegreesPerSecond::from(TORP_ROT_AFTER_COEFF)));
@@ -2083,7 +2320,6 @@ mod tests {
             torpedoes(
                 &[],
                 &ModifierBundle::empty(Species::Destroyer),
-                1.0,
                 None,
                 &provider,
                 "",
@@ -2142,7 +2378,7 @@ mod tests {
         let provider = StubProvider::new("PAPT027_Mk_16_mod_1", gearing_torpedo());
         let launchers = [gearing_launcher()];
         let mut rec = On::default();
-        let torps = torpedoes(&launchers, &bundle, 1.0, None, &provider, "PAUT902_D10_NEW_STOCK", &sources, &mut rec)
+        let torps = torpedoes(&launchers, &bundle, None, &provider, "PAUT902_D10_NEW_STOCK", &sources, &mut rec)
             .expect("torpedoes computed");
         let prov = rec.into_provenance();
 
@@ -2244,6 +2480,7 @@ mod tests {
         };
         ArtilleryComponentStats {
             max_dist: Some(Meters::from(15320.0)),
+            sigma_count: None,
             guns: vec![gun(), gun(), gun(), gun(), gun(), gun()],
         }
     }
@@ -2306,9 +2543,7 @@ mod tests {
             &ModifierBundle::empty(Species::Cruiser),
             &ModifierSources::default(),
             1.0,
-            1.0,
             None,
-            1.0,
             None,
             10,
             &provider,
@@ -2345,9 +2580,7 @@ mod tests {
             &ModifierBundle::empty(Species::Cruiser),
             &ModifierSources::default(),
             1.0,
-            1.0,
             None,
-            1.0,
             None,
             10,
             &provider,
@@ -2383,6 +2616,7 @@ mod tests {
         };
         ArtilleryComponentStats {
             max_dist: Some(Meters::from(15320.0)),
+            sigma_count: None,
             guns: vec![gun(), gun(), gun(), gun(), gun(), gun()],
         }
     }
@@ -2397,9 +2631,7 @@ mod tests {
             &ModifierBundle::empty(Species::Cruiser),
             &ModifierSources::default(),
             1.0,
-            1.0,
             None,
-            1.0,
             None,
             10,
             &provider,
@@ -2422,9 +2654,7 @@ mod tests {
             &ModifierBundle::empty(Species::Cruiser),
             &ModifierSources::default(),
             1.0,
-            1.0,
             None,
-            1.0,
             None,
             10,
             &provider,
@@ -2445,9 +2675,7 @@ mod tests {
             &ModifierBundle::empty(Species::Cruiser),
             &ModifierSources::default(),
             1.0,
-            1.0,
             None,
-            1.0,
             None,
             10,
             &provider,
@@ -2480,9 +2708,7 @@ mod tests {
             &ModifierBundle::empty(Species::Cruiser),
             &ModifierSources::default(),
             1.0,
-            1.0,
             None,
-            1.0,
             None,
             10,
             &provider,
@@ -2516,9 +2742,7 @@ mod tests {
             &bundle,
             &ModifierSources::default(),
             1.0,
-            1.0,
             None,
-            1.0,
             None,
             10,
             &provider,
@@ -2545,9 +2769,7 @@ mod tests {
             &bundle,
             &ModifierSources::default(),
             1.0,
-            1.0,
             None,
-            1.0,
             None,
             10,
             &provider,
@@ -2573,9 +2795,7 @@ mod tests {
                 &ModifierBundle::empty(Species::Cruiser),
                 &ModifierSources::default(),
                 1.0,
-                1.0,
                 None,
-                1.0,
                 None,
                 10,
                 &provider,
@@ -2598,9 +2818,7 @@ mod tests {
             &ModifierBundle::empty(Species::Cruiser),
             &ModifierSources::default(),
             1.0,
-            1.0,
             None,
-            1.0,
             None,
             10,
             &provider,
@@ -2745,8 +2963,14 @@ mod tests {
         };
         SecondaryComponentStats {
             max_dist: Some(Meters::from(7600.0)),
+            sigma_count: None,
             // 4 mounts total: 2 x 150mm groups + 2 x 105mm groups.
-            guns: vec![gun_150.clone(), gun_150, gun_105.clone(), gun_105],
+            guns: vec![
+                SecondaryGun { hardpoint: "HP_GGS_1".to_string(), stats: gun_150.clone() },
+                SecondaryGun { hardpoint: "HP_GGS_2".to_string(), stats: gun_150 },
+                SecondaryGun { hardpoint: "HP_GGS_3".to_string(), stats: gun_105.clone() },
+                SecondaryGun { hardpoint: "HP_GGS_4".to_string(), stats: gun_105 },
+            ],
         }
     }
 
@@ -2765,7 +2989,6 @@ mod tests {
             "HULL",
             &ModifierBundle::empty(Species::Battleship),
             &ModifierSources::default(),
-            1.0,
             None,
             8,
             &provider,
@@ -2800,7 +3023,6 @@ mod tests {
             "HULL",
             &ModifierBundle::empty(Species::Battleship),
             &ModifierSources::default(),
-            1.0,
             None,
             8,
             &provider,
@@ -2832,6 +3054,28 @@ mod tests {
     }
 
     #[test]
+    fn historical_ifhe_penetration_coefficient_applies() {
+        let provider = bismarck_secondary_provider();
+        let modifiers = [modifier("penetrationCoeffHE", 1.25)];
+        let bundle = ModifierBundle::from_modifiers(&modifiers, Species::Battleship, VERSION)
+            .expect("historical IFHE coefficient classifies");
+        let battery = secondaries(
+            &bismarck_secondaries(),
+            "HULL",
+            &bundle,
+            &ModifierSources::default(),
+            None,
+            8,
+            &provider,
+            &mut Off,
+        )
+        .expect("secondaries computed");
+
+        let shell = &battery.mounts.iter().find(|mount| mount.label == "150 mm").unwrap().shell;
+        assert_eq!(shell.penetration, Some(Millimeters::from(47.0)));
+    }
+
+    #[test]
     fn bismarck_secondary_range_modifier_applies() {
         // GSMaxDist 1.2 (secondary-range upgrade/AtbaRange): 7.6 * 1.2 = 9.12.
         let mods = [modifier("GSMaxDist", 1.2)];
@@ -2843,7 +3087,6 @@ mod tests {
             "HULL",
             &bundle,
             &ModifierSources::default(),
-            1.0,
             None,
             8,
             &provider,
@@ -2866,7 +3109,6 @@ mod tests {
             "HULL",
             &bundle,
             &ModifierSources::default(),
-            1.0,
             None,
             8,
             &provider,
@@ -2888,7 +3130,6 @@ mod tests {
                 "HULL",
                 &ModifierBundle::empty(Species::Battleship),
                 &ModifierSources::default(),
-                1.0,
                 None,
                 8,
                 &provider,
@@ -2914,7 +3155,6 @@ mod tests {
             "HULL_B",
             &ModifierBundle::empty(Species::Battleship),
             &ModifierSources::default(),
-            1.0,
             None,
             8,
             &provider,
@@ -3122,37 +3362,6 @@ mod tests {
     }
 
     #[test]
-    fn near_zero_smoke_coef_yields_no_smoke_detection() {
-        // visibilityCoefGKInSmoke == MINIMAL_VALID_VALUE (0.01) is not > the gate -> None.
-        let hull = HullComponentStats { visibility_coef_gk_in_smoke: Some(Km::from(0.01)), ..gearing_hull() };
-        let vis = visibility(
-            &hull,
-            "H",
-            &ModifierBundle::empty(Species::Destroyer),
-            &ModifierSources::default(),
-            false,
-            None,
-            None,
-            &mut Off,
-        );
-        assert!(vis.detection_in_smoke.is_none());
-
-        // Below the gate -> None.
-        let hull_zero = HullComponentStats { visibility_coef_gk_in_smoke: Some(Km::from(0.0)), ..gearing_hull() };
-        let vis_zero = visibility(
-            &hull_zero,
-            "H",
-            &ModifierBundle::empty(Species::Destroyer),
-            &ModifierSources::default(),
-            false,
-            None,
-            None,
-            &mut Off,
-        );
-        assert!(vis_zero.detection_in_smoke.is_none());
-    }
-
-    #[test]
     fn submarine_periscope_detection_applies_coeff() {
         // Periscope-depth detection only when the field is present:
         // visibilityByPeriscope 5.0 * visibilityForSubmarineCoeff 1.0 (stock) = 5.0.
@@ -3280,9 +3489,7 @@ mod tests {
             &bundle,
             &sources,
             1.0,
-            1.0,
             None,
-            1.0,
             None,
             10,
             &provider,
@@ -3329,9 +3536,7 @@ mod tests {
             &ModifierBundle::empty(Species::Cruiser),
             &ModifierSources::default(),
             fc_coef,
-            1.0,
             None,
-            1.0,
             None,
             10,
             &provider,
@@ -3355,6 +3560,47 @@ mod tests {
         let expected_range = arty.range.expect("range").value();
         let replayed = ShipStatsProvenance::replay(range_attr);
         assert!((replayed - expected_range).abs() < 1e-3, "replay got {replayed}, expected {expected_range}");
+    }
+
+    /// A 12000 m `GMMaxDistAbsoluteCap` holds Worcester's 15.32 km * 1.2 range at
+    /// 12 km, and the cap's step replays to it.
+    #[test]
+    fn artillery_range_held_to_absolute_cap() {
+        use crate::game_params::ttx::provenance::On;
+        use crate::game_params::ttx::provenance::ShipStatsProvenance;
+
+        let mods = [modifier(MAIN_BATTERY_RANGE_CAP, 12_000.0)];
+        let bundle = ModifierBundle::from_modifiers(&mods, Species::Cruiser, VERSION).expect("the range cap is known");
+        let mode = InputId::Module { slot: ModuleSlot::Artillery, name: "ALT".into() };
+        let mut sources = ModifierSources::default();
+        sources.record(MAIN_BATTERY_RANGE_CAP, mode.clone(), 12_000.0);
+        let provider = worcester_provider();
+        let mut rec = On::default();
+        let arty = artillery(
+            &worcester_artillery(),
+            "ARTY",
+            Some("FC"),
+            &bundle,
+            &sources,
+            1.2,
+            None,
+            None,
+            10,
+            &provider,
+            &mut rec,
+        )
+        .expect("artillery computed");
+
+        let range = arty.range.expect("range").value();
+        assert_eq!(range, 12.0);
+
+        let prov = rec.into_provenance();
+        let range_attr =
+            prov.attributions.iter().find(|a| a.stat == TtxStat::ArtilleryRange).expect("ArtilleryRange recorded");
+        let cap_step = range_attr.steps.iter().find(|c| c.modifier_name == MAIN_BATTERY_RANGE_CAP);
+        assert_eq!(cap_step.map(|step| &step.input), Some(&mode));
+        let replayed = ShipStatsProvenance::replay(range_attr);
+        assert!((replayed - range).abs() < 1e-3, "replay got {replayed}, expected {range}");
     }
 
     /// `ArtilleryDispersionVertical` provenance replay must reproduce the factory value exactly
@@ -3382,9 +3628,7 @@ mod tests {
             &bundle,
             &sources,
             1.0,
-            1.0,
             None,
-            1.0,
             None,
             10,
             &provider,
@@ -3436,7 +3680,11 @@ mod tests {
             delim: Some(0.5),
             ammo: vec!["PGPA003_150mm_HE_HE_N_F".to_string()],
         };
-        SecondaryComponentStats { max_dist: Some(Meters::from(7600.0)), guns: vec![gun_150] }
+        SecondaryComponentStats {
+            max_dist: Some(Meters::from(7600.0)),
+            sigma_count: None,
+            guns: vec![SecondaryGun { hardpoint: "HP_GGS_1".to_string(), stats: gun_150 }],
+        }
     }
 
     /// `SecondaryRange` records a Hull-module base + `GSMaxDist` Mul step; replay reproduces
@@ -3455,7 +3703,7 @@ mod tests {
 
         let provider = bismarck_secondary_provider();
         let mut rec = On::default();
-        let sec = secondaries(&bismarck_secondaries(), "HULL_B", &bundle, &sources, 1.0, None, 8, &provider, &mut rec)
+        let sec = secondaries(&bismarck_secondaries(), "HULL_B", &bundle, &sources, None, 8, &provider, &mut rec)
             .expect("secondaries computed");
 
         let prov = rec.into_provenance();
@@ -3494,18 +3742,9 @@ mod tests {
 
         let provider = bismarck_secondary_provider();
         let mut rec = On::default();
-        let sec = secondaries(
-            &bismarck_secondaries_with_curve(),
-            "HULL_B",
-            &bundle,
-            &sources,
-            1.0,
-            None,
-            8,
-            &provider,
-            &mut rec,
-        )
-        .expect("secondaries computed");
+        let sec =
+            secondaries(&bismarck_secondaries_with_curve(), "HULL_B", &bundle, &sources, None, 8, &provider, &mut rec)
+                .expect("secondaries computed");
 
         let prov = rec.into_provenance();
 
@@ -3543,7 +3782,7 @@ mod tests {
     }
 
     #[test]
-    fn group_secondary_guns_groups_by_identity_and_counts() {
+    fn group_secondary_guns_groups_by_identity_with_hardpoints() {
         use crate::game_params::ttx::components::ArtilleryGunStats;
         let g150 = || ArtilleryGunStats {
             barrel_diameter: Some(Meters::from(0.15)),
@@ -3557,11 +3796,15 @@ mod tests {
             ammo: vec!["A105".into()],
             ..Default::default()
         };
-        let guns = vec![g150(), g105(), g150(), g105(), g105()];
+        let guns: Vec<SecondaryGun> = [g150(), g105(), g150(), g105(), g105()]
+            .into_iter()
+            .enumerate()
+            .map(|(index, stats)| SecondaryGun { hardpoint: format!("HP_GGS_{}", index + 1), stats })
+            .collect();
         let groups = group_secondary_guns(&guns);
         assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].1, 2); // two 150mm
-        assert_eq!(groups[1].1, 3); // three 105mm
+        assert_eq!(groups[0].hardpoints, ["HP_GGS_1", "HP_GGS_3"]);
+        assert_eq!(groups[1].hardpoints, ["HP_GGS_2", "HP_GGS_4", "HP_GGS_5"]);
     }
 
     #[test]
@@ -3657,5 +3900,33 @@ mod tests {
         let factory_dmg = stats.damage.expect("damage").value();
         let replayed = ShipStatsProvenance::replay(dmg_attr);
         assert!((replayed - factory_dmg).abs() < 1e-2, "ShellDamage replay got {replayed}, factory={factory_dmg}");
+    }
+
+    /// Victor Lima's split is at 160 mm (SMALL_PROJECTILE_MAX_DIAMETER, recovered
+    /// from stage4 bytecode). A 127 mm shell must take burnChanceFactorSmall.
+    #[test]
+    fn victor_lima_takes_the_small_bonus_below_160mm() {
+        let mods = [modifier("burnChanceFactorSmall", 0.005), modifier("burnChanceFactorBig", 0.01)];
+        let bundle =
+            ModifierBundle::from_modifiers(&mods, Species::Destroyer, VERSION).expect("test modifiers are all known");
+
+        let burn = |caliber_m: f32| {
+            let is_small =
+                is_small_projectile(BurnSpecies::Artillery, Some(caliber_m), SMALL_PROJECTILE_MAX_DIAMETER_M);
+            calculate_burn_chance(BurnSpecies::Artillery, 10, 0.05, &bundle, is_small).0
+        };
+
+        let small = burn(0.127);
+        assert!((small - 0.055).abs() < 1e-6, "127mm should take +0.005, got {small}");
+
+        let big = burn(0.203);
+        assert!((big - 0.06).abs() < 1e-6, "203mm should take +0.01, got {big}");
+    }
+
+    /// The exact threshold is inclusive: 160 mm is small, 161 mm is not.
+    #[test]
+    fn small_projectile_threshold_is_inclusive_at_160mm() {
+        assert!(is_small_projectile(BurnSpecies::Artillery, Some(0.160), SMALL_PROJECTILE_MAX_DIAMETER_M));
+        assert!(!is_small_projectile(BurnSpecies::Artillery, Some(0.161), SMALL_PROJECTILE_MAX_DIAMETER_M));
     }
 }

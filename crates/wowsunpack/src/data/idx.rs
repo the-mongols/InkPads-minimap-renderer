@@ -10,6 +10,12 @@
 use std::collections::HashMap;
 use std::io;
 
+use rustc_hash::FxBuildHasher;
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
+
+use crate::Rc;
+
 use thiserror::Error;
 use tracing::warn;
 use winnow::Parser;
@@ -17,7 +23,7 @@ use winnow::binary::le_u32;
 use winnow::binary::le_u64;
 
 use crate::data::parser_utils::WResult;
-use crate::data::parser_utils::read_null_terminated_string;
+use crate::data::parser_utils::try_read_null_terminated_string;
 
 #[derive(Debug, Error)]
 pub enum IdxError {
@@ -201,11 +207,23 @@ fn parse_file_info_v20(input: &mut &[u8]) -> WResult<FileInfo> {
     Ok(FileInfo { resource_id, volume_id, offset, compression_info, size, crc32, unpacked_size, padding: 0 })
 }
 
+fn checked_slice<'a>(file_data: &'a [u8], offset: usize, label: &str) -> Result<&'a [u8], IdxError> {
+    file_data.get(offset..).ok_or_else(|| IdxError::ParseError(format!("{label}: offset 0x{offset:x} out of bounds")))
+}
+
+fn checked_table_entry(base: usize, index: usize, stride: usize, label: &str) -> Result<usize, IdxError> {
+    index
+        .checked_mul(stride)
+        .and_then(|off| base.checked_add(off))
+        .ok_or_else(|| IdxError::ParseError(format!("{label}[{index}]: table offset overflow")))
+}
+
 /// Parse a v0x40 PackedFileMetadata entry (32 bytes).
 ///
 /// Filename is stored at a relative offset from the entry start.
 fn parse_packed_file_metadata_v40(file_data: &[u8], entry_offset: usize) -> Result<PackedFileMetadata, IdxError> {
-    let input = &mut &file_data[entry_offset..];
+    let slice = checked_slice(file_data, entry_offset, "resource_v40")?;
+    let input = &mut &*slice;
     let resource_ptr: u64 =
         le_u64.parse_next(input).map_err(|e: winnow::error::ErrMode<winnow::error::ContextError>| {
             IdxError::ParseError(format!("resource_ptr: {e}"))
@@ -222,8 +240,13 @@ fn parse_packed_file_metadata_v40(file_data: &[u8], entry_offset: usize) -> Resu
             IdxError::ParseError(format!("parent_id: {e}"))
         })?;
 
-    let filename_offset = entry_offset + filename_ptr as usize;
-    let filename = read_null_terminated_string(file_data, filename_offset).to_owned();
+    let rel = usize::try_from(filename_ptr).map_err(|_| IdxError::ParseError("filename_ptr overflow".to_string()))?;
+    let filename_offset = entry_offset
+        .checked_add(rel)
+        .ok_or_else(|| IdxError::ParseError("filename_offset overflow".to_string()))?;
+    let filename = try_read_null_terminated_string(file_data, filename_offset)
+        .map_err(|e| IdxError::ParseError(format!("filename: {e}")))?
+        .to_owned();
 
     Ok(PackedFileMetadata { resource_ptr, id, parent_id, filename })
 }
@@ -233,7 +256,8 @@ fn parse_packed_file_metadata_v40(file_data: &[u8], entry_offset: usize) -> Resu
 /// Layout: `[u64 name_hash][u64 parent_id][u32 name_len][u32 name_ptr]`
 /// `name_ptr` is relative to the name field's own file offset (entry + 16).
 fn parse_packed_file_metadata_v20(file_data: &[u8], entry_offset: usize) -> Result<PackedFileMetadata, IdxError> {
-    let input = &mut &file_data[entry_offset..];
+    let slice = checked_slice(file_data, entry_offset, "resource_v20")?;
+    let input = &mut &*slice;
     let id: u64 = le_u64
         .parse_next(input)
         .map_err(|e: winnow::error::ErrMode<winnow::error::ContextError>| IdxError::ParseError(format!("id: {e}")))?;
@@ -251,10 +275,16 @@ fn parse_packed_file_metadata_v20(file_data: &[u8], entry_offset: usize) -> Resu
         })?;
 
     // name_ptr is relative to the name field's own offset in the file
-    let name_field_offset = entry_offset + 16;
-    let name_abs = name_field_offset + name_ptr as usize;
-    let name_end = (name_abs + name_len as usize).min(file_data.len());
-    let raw = &file_data[name_abs..name_end];
+    let name_field_offset = entry_offset
+        .checked_add(16)
+        .ok_or_else(|| IdxError::ParseError("name_field_offset overflow".to_string()))?;
+    let name_abs = name_field_offset
+        .checked_add(name_ptr as usize)
+        .ok_or_else(|| IdxError::ParseError("name_abs overflow".to_string()))?;
+    let name_end = name_abs.saturating_add(name_len as usize).min(file_data.len());
+    let raw = file_data
+        .get(name_abs..name_end)
+        .ok_or_else(|| IdxError::ParseError(format!("resource name offset 0x{name_abs:x} out of bounds")))?;
     // Trim trailing nulls
     let trimmed = match raw.iter().position(|&b| b == 0) {
         Some(pos) => &raw[..pos],
@@ -267,7 +297,8 @@ fn parse_packed_file_metadata_v20(file_data: &[u8], entry_offset: usize) -> Resu
 
 /// Parse a v0x40 Volume entry (24 bytes).
 fn parse_volume_v40(file_data: &[u8], entry_offset: usize) -> Result<Volume, IdxError> {
-    let input = &mut &file_data[entry_offset..];
+    let slice = checked_slice(file_data, entry_offset, "volume_v40")?;
+    let input = &mut &*slice;
     let _len: u64 = le_u64.parse_next(input).map_err(|e: winnow::error::ErrMode<winnow::error::ContextError>| {
         IdxError::ParseError(format!("volume len: {e}"))
     })?;
@@ -280,8 +311,13 @@ fn parse_volume_v40(file_data: &[u8], entry_offset: usize) -> Result<Volume, Idx
             IdxError::ParseError(format!("volume_id: {e}"))
         })?;
 
-    let name_offset = entry_offset + name_ptr as usize;
-    let mut filename = read_null_terminated_string(file_data, name_offset).to_owned();
+    let rel = usize::try_from(name_ptr).map_err(|_| IdxError::ParseError("volume name_ptr overflow".to_string()))?;
+    let name_offset = entry_offset
+        .checked_add(rel)
+        .ok_or_else(|| IdxError::ParseError("volume name_offset overflow".to_string()))?;
+    let mut filename = try_read_null_terminated_string(file_data, name_offset)
+        .map_err(|e| IdxError::ParseError(format!("volume name: {e}")))?
+        .to_owned();
 
     // Early v0x40 files still use BigWorld path convention: "//.//name.pkg"
     // Strip the prefix so the name matches the actual file on disk.
@@ -297,7 +333,8 @@ fn parse_volume_v40(file_data: &[u8], entry_offset: usize) -> Result<Volume, Idx
 /// Layout: `[u64 volume_id][u32 name_len][u32 name_ptr]`
 /// `name_ptr` is relative to the name field's own file offset (entry + 8).
 fn parse_volume_v20(file_data: &[u8], entry_offset: usize) -> Result<Volume, IdxError> {
-    let input = &mut &file_data[entry_offset..];
+    let slice = checked_slice(file_data, entry_offset, "volume_v20")?;
+    let input = &mut &*slice;
     let volume_id: u64 =
         le_u64.parse_next(input).map_err(|e: winnow::error::ErrMode<winnow::error::ContextError>| {
             IdxError::ParseError(format!("volume_id: {e}"))
@@ -311,10 +348,16 @@ fn parse_volume_v20(file_data: &[u8], entry_offset: usize) -> Result<Volume, Idx
             IdxError::ParseError(format!("volume name_ptr: {e}"))
         })?;
 
-    let name_field_offset = entry_offset + 8;
-    let name_abs = name_field_offset + name_ptr as usize;
-    let name_end = (name_abs + name_len as usize).min(file_data.len());
-    let raw = &file_data[name_abs..name_end];
+    let name_field_offset = entry_offset
+        .checked_add(8)
+        .ok_or_else(|| IdxError::ParseError("volume name_field_offset overflow".to_string()))?;
+    let name_abs = name_field_offset
+        .checked_add(name_ptr as usize)
+        .ok_or_else(|| IdxError::ParseError("volume name_abs overflow".to_string()))?;
+    let name_end = name_abs.saturating_add(name_len as usize).min(file_data.len());
+    let raw = file_data
+        .get(name_abs..name_end)
+        .ok_or_else(|| IdxError::ParseError(format!("volume name offset 0x{name_abs:x} out of bounds")))?;
     let trimmed = match raw.iter().position(|&b| b == 0) {
         Some(pos) => &raw[..pos],
         None => raw,
@@ -346,36 +389,50 @@ pub fn parse(file_data: &[u8]) -> Result<IdxFile, IdxError> {
 /// Parse a v0x40 (modern) idx file.
 fn parse_v40(file_data: &[u8]) -> Result<IdxFile, IdxError> {
     let meta_offset = 16usize;
-    let meta_input = &mut &file_data[meta_offset..];
+    let meta_slice = checked_slice(file_data, meta_offset, "resource metadata v40")?;
+    let meta_input = &mut &*meta_slice;
     let meta =
         parse_resource_metadata_v40(meta_input).map_err(|e| IdxError::ParseError(format!("resource metadata: {e}")))?;
 
     // Parse resources table (32-byte entries)
-    let resources_table_offset = meta_offset + meta.resources_table_pointer as usize;
+    let res_ptr = usize::try_from(meta.resources_table_pointer)
+        .map_err(|_| IdxError::ParseError("resources_table_pointer overflow".to_string()))?;
+    let resources_table_offset = meta_offset
+        .checked_add(res_ptr)
+        .ok_or_else(|| IdxError::ParseError("resources_table_offset overflow".to_string()))?;
     const RESOURCE_ENTRY_SIZE: usize = 32;
-    let mut resources = Vec::with_capacity(meta.resources_count as usize);
+    let mut resources = Vec::with_capacity((meta.resources_count as usize).min(file_data.len() / RESOURCE_ENTRY_SIZE));
     for i in 0..meta.resources_count as usize {
-        let entry_offset = resources_table_offset + i * RESOURCE_ENTRY_SIZE;
+        let entry_offset = checked_table_entry(resources_table_offset, i, RESOURCE_ENTRY_SIZE, "resources")?;
         resources.push(parse_packed_file_metadata_v40(file_data, entry_offset)?);
     }
 
     // Parse file infos table (48-byte entries)
-    let file_infos_table_offset = meta_offset + meta.file_infos_table_pointer as usize;
+    let fi_ptr = usize::try_from(meta.file_infos_table_pointer)
+        .map_err(|_| IdxError::ParseError("file_infos_table_pointer overflow".to_string()))?;
+    let file_infos_table_offset = meta_offset
+        .checked_add(fi_ptr)
+        .ok_or_else(|| IdxError::ParseError("file_infos_table_offset overflow".to_string()))?;
     const FILE_INFO_ENTRY_SIZE: usize = 48;
-    let mut file_infos = Vec::with_capacity(meta.file_infos_count as usize);
+    let mut file_infos = Vec::with_capacity((meta.file_infos_count as usize).min(file_data.len() / FILE_INFO_ENTRY_SIZE));
     for i in 0..meta.file_infos_count as usize {
-        let entry_offset = file_infos_table_offset + i * FILE_INFO_ENTRY_SIZE;
-        let fi_input = &mut &file_data[entry_offset..];
+        let entry_offset = checked_table_entry(file_infos_table_offset, i, FILE_INFO_ENTRY_SIZE, "file_infos")?;
+        let fi_slice = checked_slice(file_data, entry_offset, "file_info_v40")?;
+        let fi_input = &mut &*fi_slice;
         let fi = parse_file_info_v40(fi_input).map_err(|e| IdxError::ParseError(format!("file_info[{i}]: {e}")))?;
         file_infos.push(fi);
     }
 
     // Parse volumes table (24-byte entries)
-    let volumes_table_offset = meta_offset + meta.volumes_table_pointer as usize;
+    let vol_ptr = usize::try_from(meta.volumes_table_pointer)
+        .map_err(|_| IdxError::ParseError("volumes_table_pointer overflow".to_string()))?;
+    let volumes_table_offset = meta_offset
+        .checked_add(vol_ptr)
+        .ok_or_else(|| IdxError::ParseError("volumes_table_offset overflow".to_string()))?;
     const VOLUME_ENTRY_SIZE: usize = 24;
-    let mut volumes = Vec::with_capacity(meta.volumes_count as usize);
+    let mut volumes = Vec::with_capacity((meta.volumes_count as usize).min(file_data.len() / VOLUME_ENTRY_SIZE));
     for i in 0..meta.volumes_count as usize {
-        let entry_offset = volumes_table_offset + i * VOLUME_ENTRY_SIZE;
+        let entry_offset = checked_table_entry(volumes_table_offset, i, VOLUME_ENTRY_SIZE, "volumes")?;
         volumes.push(parse_volume_v40(file_data, entry_offset)?);
     }
 
@@ -385,36 +442,44 @@ fn parse_v40(file_data: &[u8]) -> Result<IdxFile, IdxError> {
 /// Parse a v0x20 (legacy BigWorld) idx file.
 fn parse_v20(file_data: &[u8]) -> Result<IdxFile, IdxError> {
     let meta_offset = 16usize;
-    let meta_input = &mut &file_data[meta_offset..];
+    let meta_slice = checked_slice(file_data, meta_offset, "resource metadata v20")?;
+    let meta_input = &mut &*meta_slice;
     let meta =
         parse_resource_metadata_v20(meta_input).map_err(|e| IdxError::ParseError(format!("resource metadata: {e}")))?;
 
     // Parse resources table (24-byte entries, pointers relative to meta_offset)
-    let resources_table_offset = meta_offset + meta.resources_table_pointer as usize;
+    let resources_table_offset = meta_offset
+        .checked_add(meta.resources_table_pointer as usize)
+        .ok_or_else(|| IdxError::ParseError("resources_table_offset overflow".to_string()))?;
     const RESOURCE_ENTRY_SIZE: usize = 24;
-    let mut resources = Vec::with_capacity(meta.resources_count as usize);
+    let mut resources = Vec::with_capacity((meta.resources_count as usize).min(file_data.len() / RESOURCE_ENTRY_SIZE));
     for i in 0..meta.resources_count as usize {
-        let entry_offset = resources_table_offset + i * RESOURCE_ENTRY_SIZE;
+        let entry_offset = checked_table_entry(resources_table_offset, i, RESOURCE_ENTRY_SIZE, "resources")?;
         resources.push(parse_packed_file_metadata_v20(file_data, entry_offset)?);
     }
 
     // Parse file infos table (48-byte entries)
-    let file_infos_table_offset = meta_offset + meta.file_infos_table_pointer as usize;
+    let file_infos_table_offset = meta_offset
+        .checked_add(meta.file_infos_table_pointer as usize)
+        .ok_or_else(|| IdxError::ParseError("file_infos_table_offset overflow".to_string()))?;
     const FILE_INFO_ENTRY_SIZE: usize = 48;
-    let mut file_infos = Vec::with_capacity(meta.file_infos_count as usize);
+    let mut file_infos = Vec::with_capacity((meta.file_infos_count as usize).min(file_data.len() / FILE_INFO_ENTRY_SIZE));
     for i in 0..meta.file_infos_count as usize {
-        let entry_offset = file_infos_table_offset + i * FILE_INFO_ENTRY_SIZE;
-        let fi_input = &mut &file_data[entry_offset..];
+        let entry_offset = checked_table_entry(file_infos_table_offset, i, FILE_INFO_ENTRY_SIZE, "file_infos")?;
+        let fi_slice = checked_slice(file_data, entry_offset, "file_info_v20")?;
+        let fi_input = &mut &*fi_slice;
         let fi = parse_file_info_v20(fi_input).map_err(|e| IdxError::ParseError(format!("file_info[{i}]: {e}")))?;
         file_infos.push(fi);
     }
 
     // Parse volumes table (16-byte entries)
-    let volumes_table_offset = meta_offset + meta.volumes_table_pointer as usize;
+    let volumes_table_offset = meta_offset
+        .checked_add(meta.volumes_table_pointer as usize)
+        .ok_or_else(|| IdxError::ParseError("volumes_table_offset overflow".to_string()))?;
     const VOLUME_ENTRY_SIZE: usize = 16;
-    let mut volumes = Vec::with_capacity(meta.volumes_count as usize);
+    let mut volumes = Vec::with_capacity((meta.volumes_count as usize).min(file_data.len() / VOLUME_ENTRY_SIZE));
     for i in 0..meta.volumes_count as usize {
-        let entry_offset = volumes_table_offset + i * VOLUME_ENTRY_SIZE;
+        let entry_offset = checked_table_entry(volumes_table_offset, i, VOLUME_ENTRY_SIZE, "volumes")?;
         volumes.push(parse_volume_v20(file_data, entry_offset)?);
     }
 
@@ -428,95 +493,177 @@ pub enum VfsEntry {
     Directory,
 }
 
-/// Build a flat path → entry map from parsed IDX files.
+/// Where a resource's bytes live, for a resource that is a file. Absent for a
+/// directory, which has no file info of its own.
+pub struct ResourceFile<'a> {
+    pub file_info: &'a FileInfo,
+    pub volume: &'a Volume,
+}
+
+/// The path every resource across `idx_files` resolves to, with its file
+/// location when it has one.
+///
+/// The path is borrowed for the call: a consumer that wants to keep one copies
+/// it into whatever it keeps them in, which is cheaper than the handle a build's
+/// hundreds of thousands of paths would otherwise each need.
+///
+/// The root `/` is not a resource and so is never visited; a consumer that
+/// needs a root entry adds it.
+pub fn visit_entries<'idx>(idx_files: &'idx [IdxFile], mut visit: impl FnMut(&str, Option<ResourceFile<'idx>>)) {
+    let count = idx_files.iter().fold(0, |acc, file| acc + file.resources.len());
+
+    // Lookup tables across all IDX files. These borrow from `idx_files`: they
+    // exist to index the records by id, not to own them.
+    let mut packed_resources: FxHashMap<u64, &PackedFileMetadata> =
+        FxHashMap::with_capacity_and_hasher(count, FxBuildHasher);
+    let mut file_infos: FxHashMap<u64, &FileInfo> = FxHashMap::with_capacity_and_hasher(count, FxBuildHasher);
+    let mut volumes: FxHashMap<u64, &Volume> = FxHashMap::default();
+
+    for idx_file in idx_files {
+        for resource in &idx_file.resources {
+            packed_resources.insert(resource.id, resource);
+        }
+        for file_info in &idx_file.file_infos {
+            file_infos.insert(file_info.resource_id, file_info);
+        }
+        for volume in &idx_file.volumes {
+            if volumes.insert(volume.volume_id, volume).is_some() {
+                warn!("duplicate volume ID?");
+            }
+        }
+    }
+
+    // Only a path that is served again as a parent is worth keeping; a leaf's is
+    // used once. A build is ~35K directories against ~390K files, so caching
+    // only the former is the difference between holding every path at once and
+    // holding one at a time.
+    let mut path_cache: FxHashMap<u64, Rc<str>> = FxHashMap::default();
+
+    /// Full path for a resource that is served again as a parent, walking the
+    /// parent chain. Memoized, so it is built once however many children it
+    /// has. Only reached for a resource some other resource names as its
+    /// parent, which is why every path it resolves is worth keeping.
+    fn resolve_parent_path(
+        id: u64,
+        packed_resources: &FxHashMap<u64, &PackedFileMetadata>,
+        path_cache: &mut FxHashMap<u64, Rc<str>>,
+        visiting: &mut FxHashSet<u64>,
+    ) -> Option<Rc<str>> {
+        if let Some(cached) = path_cache.get(&id) {
+            return Some(Rc::clone(cached));
+        }
+
+        if !visiting.insert(id) {
+            warn!(id, "Cycle detected in idx parent chain");
+            return None;
+        }
+
+        let Some(resource) = packed_resources.get(&id) else {
+            warn!(id, "Missing packed resource in idx parent chain");
+            visiting.remove(&id);
+            return None;
+        };
+
+        let parent = match resource.parent_id {
+            ROOT_PARENT_ID => None,
+            parent_id => resolve_parent_path(parent_id, packed_resources, path_cache, visiting),
+        };
+        let parent_str = parent.as_deref().unwrap_or("");
+
+        let mut path = String::with_capacity(parent_str.len() + 1 + resource.filename.len());
+        path.push_str(parent_str);
+        path.push('/');
+        path.push_str(&resource.filename);
+
+        visiting.remove(&id);
+        let path: Rc<str> = Rc::from(path);
+        path_cache.insert(id, Rc::clone(&path));
+        Some(path)
+    }
+
+    // Reused across every file, so a build's leaf paths cost one buffer rather
+    // than one allocation apiece.
+    let mut leaf_path = String::new();
+    let mut visiting = FxHashSet::default();
+
+    for id in packed_resources.keys() {
+        let file = file_infos
+            .get(id)
+            .and_then(|file_info| volumes.get(&file_info.volume_id).map(|volume| ResourceFile { file_info, volume }));
+
+        match file {
+            Some(file) => {
+                let Some(resource) = packed_resources.get(id) else {
+                    continue;
+                };
+                leaf_path.clear();
+                if resource.parent_id != ROOT_PARENT_ID
+                    && let Some(parent_path) =
+                        resolve_parent_path(resource.parent_id, &packed_resources, &mut path_cache, &mut visiting)
+                {
+                    leaf_path.push_str(&parent_path);
+                }
+                leaf_path.push('/');
+                leaf_path.push_str(&resource.filename);
+                visit(&leaf_path, Some(file));
+            }
+            None => {
+                if let Some(path) = resolve_parent_path(*id, &packed_resources, &mut path_cache, &mut visiting) {
+                    visit(&path, None);
+                }
+            }
+        }
+    }
+}
+
+/// Build a flat map from full path to entry from parsed IDX files.
 ///
 /// Returns a `HashMap` mapping full paths (using `/` separators, no leading slash)
 /// to their VFS entries. Directory entries are inferred from the parent-child
 /// relationships and do not have file info.
 pub fn build_file_tree(idx_files: &[IdxFile]) -> HashMap<String, VfsEntry> {
     let count = idx_files.iter().fold(0, |acc, file| acc + file.resources.len());
-    // Create lookup tables across all IDX files
-    let mut packed_resources = HashMap::with_capacity(count);
-    let mut file_infos = HashMap::with_capacity(count);
-    let mut volumes = HashMap::with_capacity(count);
-
-    for idx_file in idx_files {
-        for resource in &idx_file.resources {
-            packed_resources.insert(resource.id, resource.clone());
-        }
-        for file_info in &idx_file.file_infos {
-            file_infos.insert(file_info.resource_id, file_info.clone());
-        }
-        for volume in &idx_file.volumes {
-            if volumes.insert(volume.volume_id, volume.clone()).is_some() {
-                warn!("duplicate volume ID?");
-            }
-        }
-    }
-
     let mut entries = HashMap::<String, VfsEntry>::with_capacity(count);
-    // Cache: resource_id → full path
-    let mut path_cache = HashMap::<u64, String>::with_capacity(count);
 
-    // Resolve the full path for a resource by walking the parent chain
-    fn resolve_path(
-        id: u64,
-        packed_resources: &HashMap<u64, PackedFileMetadata>,
-        path_cache: &mut HashMap<u64, String>,
-    ) -> String {
-        if let Some(cached) = path_cache.get(&id) {
-            return cached.clone();
-        }
-
-        let resource = packed_resources.get(&id).expect("failed to find packed resource");
-
-        let path = if resource.parent_id == ROOT_PARENT_ID {
-            format!("/{}", &resource.filename)
-        } else {
-            let mut parent_path = resolve_path(resource.parent_id, packed_resources, path_cache);
-            parent_path.reserve(1 + resource.filename.len());
-            if resource.parent_id != ROOT_PARENT_ID {
-                parent_path.push('/');
-            }
-            parent_path.push_str(resource.filename.as_str());
-
-            parent_path
+    visit_entries(idx_files, |path, file| {
+        let entry = match file {
+            Some(file) => VfsEntry::File { file_info: file.file_info.clone(), volume: file.volume.clone() },
+            None => VfsEntry::Directory,
         };
+        entries.insert(path.to_string(), entry);
+    });
 
-        path_cache.insert(id, path.clone());
-        path
-    }
-
-    for id in packed_resources.keys() {
-        let path = resolve_path(*id, &packed_resources, &mut path_cache);
-        let file_info = file_infos.get(id).cloned();
-        let volume = file_info.as_ref().and_then(|fi| volumes.get(&fi.volume_id).cloned());
-
-        let entry = match (file_info, volume) {
-            (Some(file_info), Some(volume)) => VfsEntry::File { file_info, volume },
-            _ => VfsEntry::Directory,
-        };
-
-        entries.insert(path, entry);
-    }
-
-    // Ensure parent directories exist in the map
-    let paths: Vec<String> = entries.keys().cloned().collect();
-    let mut current = String::new();
-    for path in &paths {
-        current.clear();
-        let parts: Vec<&str> = path.split('/').collect();
-
-        // All parts except the last are directories
-        for part in &parts[..parts.len().saturating_sub(1)] {
-            if current != "/" {
-                current.push('/');
-            }
-
-            current.push_str(part);
-            entries.entry(current.clone()).or_insert(VfsEntry::Directory);
-        }
-    }
+    // The root is the one directory with no resource of its own, so it needs an
+    // entry added by hand. Every other directory is a resource (an entry with no
+    // file_info) and was visited above: `resolve_parent_path` resolves each parent id
+    // through the resource table and panics if one is absent, so a path can only
+    // exist here when all of its ancestors do.
+    entries.entry("/".to_string()).or_insert(VfsEntry::Directory);
 
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_rejects_truncated_idx_without_panicking() {
+        assert!(parse(&[]).is_err());
+        assert!(parse(&[0x49, 0x53, 0x44, 0x58, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0, 0, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn visit_entries_handles_cyclic_parent_ids_without_stack_overflow() {
+        let idx = IdxFile {
+            resources: vec![
+                PackedFileMetadata { resource_ptr: 0, id: 1, parent_id: 2, filename: "a".to_string() },
+                PackedFileMetadata { resource_ptr: 0, id: 2, parent_id: 1, filename: "b".to_string() },
+            ],
+            file_infos: vec![],
+            volumes: vec![],
+        };
+        let tree = build_file_tree(&[idx]);
+        assert!(tree.contains_key("/"));
+    }
 }

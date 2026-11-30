@@ -3,7 +3,7 @@ source: crates/wows-battle-world/tests/corpus_golden.rs
 expression: report_snapshot(filename)
 ---
 arena_id: ArenaId(5369952077623515)
-version: "Version { major: 13, minor: 2, patch: 0, build: 8151735 }"
+version: "Version { major: 13, minor: 2, patch: 0, build: Some(8151735) }"
 map_name: spaces/22_tierra_del_fuego
 game_mode: domination_2point
 game_type: Known(Random)
@@ -19,194 +19,218 @@ players:
     name: Moretti24
     entity_id: 1250318
     team_id: 1
-    meta_ship_id: 940058949
+    player_id: 940058949
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4276041424)
+    division: ~
   - account_id: 502666393
     name: jacenty11
     entity_id: 1250298
     team_id: 1
-    meta_ship_id: 805641487
+    player_id: 805641487
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4179572528)
+    division: ~
   - account_id: 505405863
     name: wiko04
     entity_id: 1250300
     team_id: 0
-    meta_ship_id: 805428496
+    player_id: 805428496
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4179506480)
+    division: A
   - account_id: 506289205
     name: BH860
     entity_id: 1250338
     team_id: 0
-    meta_ship_id: 805373309
+    player_id: 805373309
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(3445536752)
+    division: ~
   - account_id: 514013675
     name: Landmine0815
     entity_id: 1250312
     team_id: 0
-    meta_ship_id: 939980216
+    player_id: 939980216
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4075763504)
+    division: ~
   - account_id: 515485107
     name: Elveniasty
     entity_id: 1250306
     team_id: 0
-    meta_ship_id: 940041508
+    player_id: 940041508
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4273911792)
+    division: A
   - account_id: 519830231
     name: davyJ90
     entity_id: 1250310
     team_id: 0
-    meta_ship_id: 805458991
+    player_id: 805458991
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4074715120)
+    division: ~
   - account_id: 529204105
     name: ChineseTechAbuser
     entity_id: 1250326
     team_id: 1
-    meta_ship_id: 939554386
+    player_id: 939554386
     relation: Relation(0)
     is_bot: false
     vehicle_id: GameParamId(4178491376)
+    division: ~
   - account_id: 530097350
     name: woody_pysch
     entity_id: 1250314
     team_id: 1
-    meta_ship_id: 940021566
+    player_id: 940021566
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4282267344)
+    division: ~
   - account_id: 531257267
     name: Takinikt_
     entity_id: 1250292
     team_id: 0
-    meta_ship_id: 939670275
+    player_id: 939670275
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4178523952)
+    division: ~
   - account_id: 561538082
     name: WOLFSTAR67
     entity_id: 1250330
     team_id: 0
-    meta_ship_id: 940146531
+    player_id: 940146531
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(3760142288)
+    division: ~
   - account_id: 562350780
     name: Bulletmaniax
     entity_id: 1250322
     team_id: 1
-    meta_ship_id: 805560138
+    player_id: 805560138
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4178457808)
+    division: ~
   - account_id: 565298984
     name: The_Silent_B4ng
     entity_id: 1250332
     team_id: 1
-    meta_ship_id: 939857393
+    player_id: 939857393
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4178523984)
+    division: ~
   - account_id: 567142283
     name: xeon84_1
     entity_id: 1250296
     team_id: 0
-    meta_ship_id: 805887116
+    player_id: 805887116
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4180587952)
+    division: ~
   - account_id: 575737846
     name: ToadMilk
     entity_id: 1250308
     team_id: 1
-    meta_ship_id: 805355948
+    player_id: 805355948
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4282267344)
+    division: ~
   - account_id: 576060602
     name: Turrondejijonaentrepan
     entity_id: 1250302
     team_id: 0
-    meta_ship_id: 939676827
+    player_id: 939676827
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(3760076208)
+    division: ~
   - account_id: 576851064
     name: McKeen77
     entity_id: 1250328
     team_id: 1
-    meta_ship_id: 805557599
+    player_id: 805557599
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4074714928)
+    division: ~
   - account_id: 583638712
     name: Groetlinger
     entity_id: 1250304
     team_id: 1
-    meta_ship_id: 939693728
+    player_id: 939693728
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3760109296)
+    division: ~
   - account_id: 594992289
     name: BNHT47
     entity_id: 1250334
     team_id: 1
-    meta_ship_id: 940080505
+    player_id: 940080505
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3761190640)
+    division: ~
   - account_id: 600149885
     name: YAKUDZA75
     entity_id: 1250294
     team_id: 0
-    meta_ship_id: 939619461
+    player_id: 939619461
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4178458320)
+    division: ~
   - account_id: 619294473
     name: pipipis
     entity_id: 1250320
     team_id: 0
-    meta_ship_id: 805737415
+    player_id: 805737415
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4276041424)
+    division: ~
   - account_id: 619581623
     name: Sergant_VoVa
     entity_id: 1250324
     team_id: 0
-    meta_ship_id: 939900728
+    player_id: 939900728
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4178491184)
+    division: ~
   - account_id: 674955020
     name: CaptainDjango33
     entity_id: 1250316
     team_id: 1
-    meta_ship_id: 805361220
+    player_id: 805361220
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3760109008)
+    division: ~
   - account_id: 684369596
     name: hechi2
     entity_id: 1250336
     team_id: 1
-    meta_ship_id: 940136442
+    player_id: 940136442
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3750672176)
+    division: ~
 frags:
   - killer_account_id: 502666393
     killer_name: jacenty11
@@ -374,3 +398,6 @@ self_damage_stats:
     total: 66532
 active_consumable_avatars: 23
 active_consumable_total: 120
+burn_state_changes: 81
+presence_vehicles: 24
+presence_windows: 111

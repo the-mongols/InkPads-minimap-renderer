@@ -43,6 +43,18 @@ impl CasVfs {
     }
 }
 
+/// The filesystem a build's own game files are read through. Manifest hashes
+/// mean the bytes are in the shared store, which is every downloaded build and
+/// needs no materialized tree; no hashes means a legacy build whose `vfs/`
+/// tree is the only copy of the data.
+pub(crate) fn resolve_vfs(build_dir: &Path, cas_root: &Path, metadata: &BuildMetadata) -> VfsPath {
+    if metadata.has_file_hashes() {
+        VfsPath::new(CasVfs::new(cas_root.to_path_buf(), &metadata.files))
+    } else {
+        VfsPath::new(PhysicalFS::new(build_dir.join("vfs")))
+    }
+}
+
 /// Resolves how to read one downloaded build: a [`CasVfs`] over the manifest
 /// when the build is CAS-format, or a `PhysicalFS` over a legacy `vfs/` tree
 /// when the manifest carries no file hashes.
@@ -50,6 +62,7 @@ pub struct BuildCas {
     cas_root: PathBuf,
     dump_dir: PathBuf,
     metadata: BuildMetadata,
+    override_root: Option<PathBuf>,
 }
 
 impl BuildCas {
@@ -59,7 +72,25 @@ impl BuildCas {
     pub fn open(dump_dir: &Path) -> Option<Self> {
         let metadata = BuildMetadata::load(&dump_dir.join("metadata.toml"))?;
         let dump_base = dump_dir.parent()?;
-        Some(Self { cas_root: cas::cas_root(dump_base), dump_dir: dump_dir.to_path_buf(), metadata })
+        Some(Self {
+            cas_root: cas::cas_root(dump_base),
+            dump_dir: dump_dir.to_path_buf(),
+            metadata,
+            override_root: None,
+        })
+    }
+
+    /// Point this build at a writable directory whose contents shadow the
+    /// dump's derived artifacts.
+    ///
+    /// A dump is content-addressed and may be shared (the `wows-replay-data`
+    /// archive), so regenerating an artifact in place would change its hash and
+    /// make the dump diverge from the published one. An override directory is
+    /// local, and lets a derived artifact that no longer loads (a game-params
+    /// cache written before the current [`wowsunpack::game_params::cache`]
+    /// format version, say) be rebuilt once and reused, leaving the dump alone.
+    pub fn set_override_root(&mut self, root: PathBuf) {
+        self.override_root = Some(root);
     }
 
     /// The build's parsed metadata.
@@ -67,23 +98,26 @@ impl BuildCas {
         &self.metadata
     }
 
-    /// A VFS for the build. CAS-format builds get a [`CasVfs`] (and a one-time
-    /// prune of any stale symlinked tree); legacy builds get a `PhysicalFS`
-    /// over the real `vfs/` directory.
+    /// A VFS for the build. CAS-format builds get a [`CasVfs`] over the
+    /// manifest; legacy builds get a `PhysicalFS` over the real `vfs/`
+    /// directory. Reading never writes: the materialized tree, when a build has
+    /// one, is untouched.
     pub fn vfs(&self) -> VfsPath {
-        if self.metadata.has_file_hashes() {
-            self.prune_materialized_tree();
-            VfsPath::new(CasVfs::new(self.cas_root.clone(), &self.metadata.files))
-        } else {
-            VfsPath::new(PhysicalFS::new(self.dump_dir.join("vfs")))
-        }
+        resolve_vfs(&self.dump_dir, &self.cas_root, &self.metadata)
     }
 
     /// On-disk path for a derived artifact (e.g. `game_params.rkyv` or a
     /// `translations/.../global.mo`). CAS-format builds resolve it to a CAS
     /// object (a real file usable for mmap); legacy builds resolve it to the
     /// build-dir path when that file exists. `None` when not available.
+    /// An override, when one has been written, shadows the dump's own copy.
     pub fn derived_path(&self, rel: &str) -> Option<PathBuf> {
+        if let Some(root) = &self.override_root {
+            let path = root.join(rel);
+            if path.exists() {
+                return Some(path);
+            }
+        }
         if let Some(hash) = self.metadata.derived.get(rel) {
             return Some(cas::cas_path(&self.cas_root, hash));
         }
@@ -91,40 +125,79 @@ impl BuildCas {
         path.exists().then_some(path)
     }
 
-    /// Remove the redundant materialized tree a symlink-era download left behind:
-    /// the `vfs/` directory and any artifact named in `derived`. Only called for
-    /// CAS-format builds, where `common/` holds the real bytes.
+    /// Where to write an override for `rel`, creating its parent directory.
+    /// `None` when no override root is set or the directory cannot be created,
+    /// in which case the caller simply does not cache.
+    pub fn derived_write_path(&self, rel: &str) -> Option<PathBuf> {
+        let path = self.override_root.as_ref()?.join(rel);
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        Some(path)
+    }
+
+    /// Remove the build's materialized symlink tree: the `vfs/` directory and
+    /// any artifact named in `derived`, along with the directories that leaves
+    /// empty. The bytes live in `common/` and every reader resolves them
+    /// through `metadata.toml`, so the tree is a browsing convenience. Returns
+    /// the number of links removed.
     ///
     /// Conservative and best-effort: a path is deleted only when it is a symlink
-    /// that resolves into this build's CAS store (`common/`). Real files and
-    /// symlinks pointing elsewhere are left untouched, so user data is never
-    /// destroyed. Every deletion is fault-tolerant: if removing a link fails
-    /// (e.g. it requires elevated rights), the failure is logged and the link is
-    /// left in place rather than propagating an error. Idempotent.
-    fn prune_materialized_tree(&self) {
+    /// that resolves into this build's CAS store. Real files and symlinks
+    /// pointing elsewhere are left untouched, so user data is never destroyed.
+    /// A deletion that fails (an elevated-rights link, say) is logged and left
+    /// in place rather than propagating an error. Idempotent.
+    ///
+    /// A legacy build (no file hashes) is skipped entirely: its tree is the
+    /// only copy of its data.
+    pub fn prune_materialized_tree(&self) -> usize {
+        if !self.metadata.has_file_hashes() {
+            return 0;
+        }
+        let mut removed = 0;
         let vfs_dir = self.dump_dir.join("vfs");
         if vfs_dir.exists() {
-            self.prune_symlink_tree(&vfs_dir);
+            removed += self.prune_symlink_tree(&vfs_dir);
         }
         for rel in self.metadata.derived.keys() {
-            self.remove_if_cas_symlink(&self.dump_dir.join(rel));
+            let path = self.dump_dir.join(rel);
+            if self.remove_if_cas_symlink(&path) {
+                removed += 1;
+                self.remove_emptied_parents(&path);
+            }
+        }
+        removed
+    }
+
+    /// Remove the directories a removed link left empty, stopping at the build
+    /// directory. An empty `translations/<lang>/LC_MESSAGES/` beside a build
+    /// whose catalogs are all in the store reads as a dump that never
+    /// extracted them. A directory that still holds anything is left alone,
+    /// and the build directory itself is never removed.
+    fn remove_emptied_parents(&self, removed_link: &Path) {
+        let mut current = removed_link.parent();
+        while let Some(dir) = current {
+            if dir == self.dump_dir || !dir.starts_with(&self.dump_dir) || std::fs::remove_dir(dir).is_err() {
+                return;
+            }
+            current = dir.parent();
         }
     }
 
     /// Recursively prune CAS symlinks under `dir`, then remove directories left
     /// empty. Descends real subdirectories; never follows symlinks into the CAS.
-    fn prune_symlink_tree(&self, dir: &Path) {
+    /// Returns the number of links removed.
+    fn prune_symlink_tree(&self, dir: &Path) -> usize {
+        let mut removed = 0;
         let Ok(read) = std::fs::read_dir(dir) else {
-            return;
+            return removed;
         };
         for entry in read.flatten() {
             let Ok(file_type) = entry.file_type() else {
                 continue;
             };
             if file_type.is_symlink() {
-                self.remove_if_cas_symlink(&entry.path());
+                removed += usize::from(self.remove_if_cas_symlink(&entry.path()));
             } else if file_type.is_dir() {
-                self.prune_symlink_tree(&entry.path());
+                removed += self.prune_symlink_tree(&entry.path());
             }
             // Real files are left untouched.
         }
@@ -133,23 +206,27 @@ impl BuildCas {
         {
             tracing::debug!("leaving dir {} in place: {e}", dir.display());
         }
+        removed
     }
 
     /// Delete `path` only when it is a symlink resolving into this build's CAS
     /// store. Logs and continues on any error (including deletion requiring
-    /// elevated rights) so cleanup never fails a load.
-    fn remove_if_cas_symlink(&self, path: &Path) {
+    /// elevated rights) so cleanup never fails a load. Returns whether it
+    /// removed the link.
+    fn remove_if_cas_symlink(&self, path: &Path) -> bool {
         let is_symlink = path.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false);
         if !is_symlink {
-            return;
+            return false;
         }
         if !symlink_points_into(path, &self.cas_root) {
             tracing::warn!("not pruning symlink that does not point into the CAS: {}", path.display());
-            return;
+            return false;
         }
         if let Err(e) = std::fs::remove_file(path) {
             tracing::warn!("failed to prune symlink {} (left in place): {e}", path.display());
+            return false;
         }
+        true
     }
 }
 
@@ -157,8 +234,10 @@ impl BuildCas {
 /// the (possibly relative) link target against the link's own directory and
 /// compares canonicalized paths. A broken link (target already garbage
 /// collected) cannot be canonicalized, so it falls back to a lexical check that
-/// the target traverses the CAS directory name, keeping the prune conservative.
-fn symlink_points_into(link: &Path, cas_root: &Path) -> bool {
+/// the target traverses the CAS directory name, keeping the check conservative.
+/// Shared by the prune and by relink's stale-link removal: both must delete a
+/// link only when it resolves into THIS build's store, never another one.
+pub(crate) fn symlink_points_into(link: &Path, cas_root: &Path) -> bool {
     let Ok(target) = std::fs::read_link(link) else {
         return false;
     };
@@ -338,6 +417,40 @@ mod tests {
     }
 
     #[test]
+    fn resolve_vfs_reads_a_manifest_build_from_the_store() {
+        let base = tempfile::tempdir().unwrap();
+        let cas_root = cas::cas_root(base.path());
+        let hash = cas::store(&cas_root, b"pickled params").unwrap();
+        let build_dir = base.path().join("1.2.3_100");
+        let mut meta = BuildMetadata::new("1.2.3".into(), 100);
+        meta.files.insert("content/GameParams.data".into(), hash);
+
+        // No vfs/ tree exists: every downloaded build looks exactly like this.
+        let vfs = resolve_vfs(&build_dir, &cas_root, &meta);
+
+        let mut data = Vec::new();
+        vfs.join("content/GameParams.data").unwrap().open_file().unwrap().read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"pickled params");
+    }
+
+    #[test]
+    fn resolve_vfs_reads_a_legacy_build_from_its_tree() {
+        let base = tempfile::tempdir().unwrap();
+        let cas_root = cas::cas_root(base.path());
+        let build_dir = base.path().join("0.6.0_50");
+        std::fs::create_dir_all(build_dir.join("vfs/content")).unwrap();
+        std::fs::write(build_dir.join("vfs/content/GameParams.data"), b"legacy params").unwrap();
+        // No file hashes: the tree is the only copy of the data.
+        let meta = BuildMetadata::new("0.6.0".into(), 50);
+
+        let vfs = resolve_vfs(&build_dir, &cas_root, &meta);
+
+        let mut data = Vec::new();
+        vfs.join("content/GameParams.data").unwrap().open_file().unwrap().read_to_end(&mut data).unwrap();
+        assert_eq!(data, b"legacy params");
+    }
+
+    #[test]
     fn read_dir_lists_children() {
         let (_d, cas_root, manifest) = fixture(&[("gui/a.png", b"a"), ("gui/b.png", b"b"), ("content/x.dat", b"x")]);
         let vfs = VfsPath::new(CasVfs::new(cas_root, &manifest));
@@ -387,7 +500,7 @@ mod tests {
     /// Write a CAS-format build dir under a dump base and return its dump_dir.
     fn cas_build(base: &Path, files: &[(&str, &[u8])], derived: &[(&str, &[u8])]) -> PathBuf {
         let cas_root = base.join("common");
-        let mut meta = BuildMetadata { version: "1.2.3".into(), build: 100, ..Default::default() };
+        let mut meta = BuildMetadata::new("1.2.3".into(), 100);
         for (rel, bytes) in files {
             meta.files.insert((*rel).to_string(), cas::store(&cas_root, bytes).unwrap());
         }
@@ -437,7 +550,7 @@ mod tests {
         let dump_dir = base.path().join("0.6.0_50");
         std::fs::create_dir_all(dump_dir.join("vfs/content")).unwrap();
         std::fs::write(dump_dir.join("vfs/content/x.dat"), b"legacy").unwrap();
-        let meta = BuildMetadata { version: "0.6.0".into(), build: 50, ..Default::default() };
+        let meta = BuildMetadata::new("0.6.0".into(), 50);
         meta.save(&dump_dir.join("metadata.toml")).unwrap();
 
         let cas = BuildCas::open(&dump_dir).unwrap();
@@ -474,9 +587,10 @@ mod tests {
         assert!(try_symlink(&outside, &foreign));
 
         let cas = BuildCas::open(&dump_dir).unwrap();
-        let _ = cas.vfs();
+        let removed = cas.prune_materialized_tree();
 
         // CAS symlinks (vfs tree + derived) are pruned; the CAS objects survive.
+        assert_eq!(removed, 2);
         assert!(!vfs_file.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()));
         assert!(!derived_link.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()));
         assert!(x_target.exists());
@@ -486,8 +600,57 @@ mod tests {
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep me");
         // metadata.toml is never touched, and a second prune is a no-op.
         assert!(dump_dir.join("metadata.toml").exists());
-        let _ = cas.vfs();
+        assert_eq!(cas.prune_materialized_tree(), 0);
         assert!(dump_dir.join("metadata.toml").exists());
+    }
+
+    #[test]
+    fn buildcas_vfs_leaves_the_materialized_tree_alone() {
+        let base = tempfile::tempdir().unwrap();
+        let dump_dir = cas_build(base.path(), &[("content/x.dat", b"hi")], &[("game_params.rkyv", b"rkyv")]);
+        let cas_root = base.path().join("common");
+
+        let derived_link = dump_dir.join("game_params.rkyv");
+        let rkyv_target = cas::cas_path(&cas_root, &cas::hash_bytes(b"rkyv"));
+        if !try_symlink(&rkyv_target, &derived_link) {
+            eprintln!("skipping: cannot create symlinks on this platform/account");
+            return;
+        }
+
+        let cas = BuildCas::open(&dump_dir).unwrap();
+        let _ = cas.vfs();
+        let _ = cas.vfs();
+
+        // Reading a build is not a licence to edit it: metadata.toml is the record,
+        // the tree belongs to whoever is browsing it.
+        assert!(derived_link.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()));
+        assert_eq!(std::fs::read(&derived_link).unwrap(), b"rkyv");
+    }
+
+    /// An empty `translations/` skeleton beside a build whose catalogs are all
+    /// in the store reads as a dumper that never extracted them, which is
+    /// exactly the conclusion issue 45 reported.
+    #[test]
+    fn buildcas_prune_leaves_no_empty_directories_behind() {
+        let base = tempfile::tempdir().unwrap();
+        let dump_dir = cas_build(
+            base.path(),
+            &[("content/x.dat", b"hi")],
+            &[("translations/en/LC_MESSAGES/global.mo", b"catalog")],
+        );
+        let link = dump_dir.join("translations/en/LC_MESSAGES/global.mo");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        let target = cas::cas_path(&base.path().join("common"), &cas::hash_bytes(b"catalog"));
+        if !try_symlink(&target, &link) {
+            eprintln!("skipping: cannot create symlinks on this platform/account");
+            return;
+        }
+
+        let cas = BuildCas::open(&dump_dir).unwrap();
+        assert_eq!(cas.prune_materialized_tree(), 1);
+
+        assert!(!dump_dir.join("translations").exists(), "no empty skeleton survives the prune");
+        assert!(dump_dir.join("metadata.toml").exists(), "the build directory itself is never removed");
     }
 
     #[test]
@@ -500,7 +663,7 @@ mod tests {
         std::fs::write(&real, b"real bytes").unwrap();
 
         let cas = BuildCas::open(&dump_dir).unwrap();
-        let _ = cas.vfs();
+        let _ = cas.prune_materialized_tree();
         assert_eq!(std::fs::read(&real).unwrap(), b"real bytes");
     }
 

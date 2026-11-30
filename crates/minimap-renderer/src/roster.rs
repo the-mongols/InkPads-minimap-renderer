@@ -271,8 +271,8 @@ fn parse_roster_value(val: &serde_json::Value, map: &mut HashMap<i64, RosterEntr
 pub fn translate_cn_team_tag(raw: &str) -> &str {
     let s = raw
         .trim()
-        .trim_start_matches(|c| c == '[' || c == '【' || c == '(' || c == '（')
-        .trim_end_matches(|c| c == ']' || c == '】' || c == ')' || c == '）')
+        .trim_start_matches(['[', '【', '(', '（'])
+        .trim_end_matches([']', '】', ')', '）'])
         .trim();
 
     if s.contains("唐宋元明清") || s.eq_ignore_ascii_case("TSYMQ") {
@@ -301,8 +301,8 @@ pub fn translate_cn_team_tag(raw: &str) -> &str {
 pub fn clean_tag(raw: &str) -> String {
     let s = raw
         .trim()
-        .trim_start_matches(|c| c == '[' || c == '【')
-        .trim_end_matches(|c| c == ']' || c == '】')
+        .trim_start_matches(['[', '【'])
+        .trim_end_matches([']', '】'])
         .trim();
     translate_cn_team_tag(s).to_string()
 }

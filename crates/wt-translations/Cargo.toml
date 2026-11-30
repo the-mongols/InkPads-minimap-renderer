@@ -1,11 +1,16 @@
 [package]
+exclude = ["BUCK"]
 name = "wt-translations"
-version = "0.14.0"
+version = "0.18.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository = "https://github.com/landaire/wows-toolkit"
-description = "Translation key mappings, TextResolver trait, and language metadata for WoWs Toolkit"
+description = "Translation catalogs, the t! macro, and language metadata for WoWs Toolkit"
 
 [dependencies]
 wows-core = { workspace = true }
+fluent-bundle = { workspace = true }
+unic-langid = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

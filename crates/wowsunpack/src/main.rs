@@ -28,6 +28,7 @@ use wowsunpack::data::idx_vfs::IdxVfs;
 use wowsunpack::data::serialization;
 use wowsunpack::data::wrappers::mmap::MmapPkgSource;
 use wowsunpack::export::gltf_export;
+use wowsunpack::export::texture::TextureLod;
 use wowsunpack::game_params::convert::game_params_to_pickle;
 
 use clap::Parser;
@@ -223,6 +224,11 @@ enum Commands {
         #[arg(long)]
         damaged: bool,
 
+        /// Maximum texture dimension (e.g. 512, 1024). Reads the smallest stored
+        /// texture tier that meets the limit. Overrides the tier that --lod selects
+        #[arg(long)]
+        max_texture_size: Option<u32>,
+
         /// List available camouflage texture schemes, then exit
         #[arg(long)]
         list_textures: bool,
@@ -263,9 +269,29 @@ enum Commands {
         #[arg(long)]
         damaged: bool,
 
+        /// What to export: the visual mesh, the armor triangle soup, or both
+        #[arg(long, value_enum, default_value = "mesh")]
+        contents: ContentsArg,
+
+        /// Omit the empty nodes that mark each part's hardpoints
+        #[arg(long)]
+        no_hardpoints: bool,
+
+        /// Maximum texture dimension (e.g. 512, 1024). Reads the smallest stored
+        /// texture tier that meets the limit. Overrides the tier that --lod selects
+        #[arg(long)]
+        max_texture_size: Option<u32>,
+
         /// List available camouflage texture schemes, then exit
         #[arg(long)]
         list_textures: bool,
+
+        /// Camouflage scheme to embed, by display name. Repeat for several.
+        /// Omit for the stock appearance. Names come from --list-textures.
+        /// One name bakes it into the base material; several are exposed as
+        /// glTF material variants.
+        #[arg(long = "camo")]
+        camos: Vec<String>,
 
         /// Enable verbose debug output (UV decoding details, etc.)
         #[arg(long)]
@@ -315,8 +341,8 @@ enum Commands {
         #[arg(long)]
         no_textures: bool,
 
-        /// Maximum texture dimension (e.g. 512, 1024). Textures larger than this
-        /// are downsampled with box filtering. Reduces GLB file size significantly.
+        /// Maximum texture dimension (e.g. 512, 1024). Reads the smallest stored
+        /// texture tier that meets the limit. Overrides the tier that --lod selects
         #[arg(long)]
         max_texture_size: Option<u32>,
     },
@@ -375,6 +401,23 @@ enum MetadataFormat {
     Plain,
     Json,
     Csv,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum ContentsArg {
+    Mesh,
+    Armor,
+    Both,
+}
+
+impl From<ContentsArg> for wowsunpack::export::ship::ExportContents {
+    fn from(a: ContentsArg) -> Self {
+        match a {
+            ContentsArg::Mesh => Self::Mesh,
+            ContentsArg::Armor => Self::Armor,
+            ContentsArg::Both => Self::MeshAndArmor,
+        }
+    }
 }
 
 fn load_idx_file(path: PathBuf) -> Result<idx::IdxFile, Report> {
@@ -1065,19 +1108,34 @@ fn run() -> Result<(), Report> {
             let file_data = read_file_data(&file, no_vfs, vfs.as_ref())?;
             run_geometry(&file_data, &file.to_string_lossy(), decode)?;
         }
-        Commands::ExportModel { file, output, lod, no_textures, damaged, list_textures, no_vfs } => {
+        Commands::ExportModel { file, output, lod, no_textures, damaged, max_texture_size, list_textures, no_vfs } => {
             run_export_model(&ExportModelParams {
                 file: &file,
                 output: &output,
                 lod,
                 no_textures,
                 damaged,
+                texture_lod: resolve_texture_lod(max_texture_size, lod),
                 list_textures,
                 no_vfs,
                 vfs: vfs.as_ref(),
             })?;
         }
-        Commands::ExportShip { name, output, lod, list_upgrades, hull, no_textures, damaged, list_textures, debug } => {
+        Commands::ExportShip {
+            name,
+            output,
+            lod,
+            list_upgrades,
+            hull,
+            no_textures,
+            damaged,
+            contents,
+            no_hardpoints,
+            max_texture_size,
+            list_textures,
+            camos,
+            debug,
+        } => {
             let Some(vfs) = &vfs else {
                 bail!("VFS required for export-ship. Use --game-dir to specify a game install.");
             };
@@ -1093,7 +1151,11 @@ fn run() -> Result<(), Report> {
                 hull.as_deref(),
                 no_textures,
                 damaged,
+                contents,
+                no_hardpoints,
+                max_texture_size,
                 list_textures,
+                &camos,
                 debug,
             )?;
         }
@@ -1295,7 +1357,7 @@ fn run_geometry(file_data: &[u8], name: &str, decode: bool) -> Result<(), Report
 
     println!("Collision models: {}", geom.collision_models.len());
     for (i, cm) in geom.collision_models.iter().enumerate() {
-        println!("  [{i}] name=\"{}\" size={}", cm.name, cm.size_in_bytes);
+        println!("  [{i}] name=\"{}\" size={}", cm.name, cm.data.len());
     }
     println!();
 
@@ -1459,7 +1521,7 @@ fn run_assets_bin(
 
     println!("PathsStorage: {} entries", db.paths_storage.len());
     let mut shown = 0;
-    for entry in &db.paths_storage {
+    for entry in db.paths_storage.iter() {
         let matches = filter.map(|f| entry.name.contains(f)).unwrap_or(true);
         if !matches {
             continue;
@@ -1497,13 +1559,15 @@ struct ExportModelParams<'a> {
     lod: usize,
     no_textures: bool,
     damaged: bool,
+    texture_lod: TextureLod,
     list_textures: bool,
     no_vfs: bool,
     vfs: Option<&'a VfsPath>,
 }
 
 fn run_export_model(params: &ExportModelParams<'_>) -> Result<(), Report> {
-    let ExportModelParams { file, output, lod, no_textures, damaged, list_textures, no_vfs, vfs } = *params;
+    let ExportModelParams { file, output, lod, no_textures, damaged, texture_lod, list_textures, no_vfs, vfs } =
+        *params;
     use wowsunpack::export::gltf_export;
     use wowsunpack::export::ship::build_texture_set;
     use wowsunpack::export::ship::collect_mfm_info;
@@ -1575,9 +1639,9 @@ fn run_export_model(params: &ExportModelParams<'_>) -> Result<(), Report> {
     // 3. If we have a visual, use the full export pipeline.
     if let (Some(vp), Some(db), Some(vfs)) = (&resolved_visual, &db, vfs) {
         if list_textures {
-            let mfm_infos = collect_mfm_info(vp, db);
+            let mfm_infos = collect_mfm_info(vp, db, &db.build_self_id_index());
             let stems: Vec<String> = mfm_infos.iter().map(|i| i.stem.clone()).collect();
-            let schemes = texture::discover_texture_schemes(vfs, &stems);
+            let schemes = texture::discover_texture_schemes(vfs, &stems, &HashSet::new());
             if schemes.is_empty() {
                 println!("No camouflage textures found for this model.");
             } else {
@@ -1592,8 +1656,8 @@ fn run_export_model(params: &ExportModelParams<'_>) -> Result<(), Report> {
         let texture_set = if no_textures {
             gltf_export::TextureSet::empty()
         } else {
-            let mfm_infos = collect_mfm_info(vp, db);
-            build_texture_set(&mfm_infos, vfs)
+            let mfm_infos = collect_mfm_info(vp, db, &db.build_self_id_index());
+            build_texture_set(&mfm_infos, vfs, texture_lod)
         };
 
         let mut out_file = std::fs::File::create(output).context("Failed to create output file")?;
@@ -1649,6 +1713,18 @@ fn parse_lightmap_path(xml: &str) -> Option<String> {
     if path.is_empty() || path == "null" { None } else { Some(path.to_string()) }
 }
 
+/// Resolve the texture detail for an export from its two controls.
+///
+/// An explicit `--max-texture-size` wins, since a pixel budget is a deliberate
+/// answer. Otherwise `--lod` carries over: mesh LOD `k` takes the `k`-th texture
+/// tier down, pairing each geometry level with the textures shipped for it.
+fn resolve_texture_lod(max_texture_size: Option<u32>, lod: usize) -> TextureLod {
+    match max_texture_size {
+        Some(_) => TextureLod::from_max_edge(max_texture_size),
+        None => TextureLod::from_mesh_lod(lod),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_export_map(
     space_dir: &Path,
@@ -1664,6 +1740,7 @@ fn run_export_map(
     no_textures: bool,
     max_texture_size: Option<u32>,
 ) -> Result<(), Report> {
+    let texture_lod = resolve_texture_lod(max_texture_size, lod);
     use wowsunpack::export::gltf_export;
     use wowsunpack::export::texture;
     use wowsunpack::models::assets_bin;
@@ -1857,7 +1934,7 @@ fn run_export_map(
                                         read_file_data(&PathBuf::from(&dd0_path), no_vfs, vfs)
                                     })
                                     .ok()?;
-                                texture::dds_to_png_resized(&tex_data, max_texture_size).ok()
+                                texture::dds_to_png(&tex_data, texture_lod).ok()
                             } else {
                                 None
                             };
@@ -1916,7 +1993,7 @@ fn run_export_map(
         vfs: vfs_for_textures,
         env: &env,
         bounds: bounds.clone(),
-        max_texture_size,
+        texture_lod,
         vegetation: vegetation_data.as_ref(),
         vegetation_density,
     })
@@ -1944,9 +2021,15 @@ fn run_export_ship(
     hull_selection: Option<&str>,
     no_textures: bool,
     damaged: bool,
+    contents: ContentsArg,
+    no_hardpoints: bool,
+    max_texture_size: Option<u32>,
     list_textures: bool,
+    camos: &[String],
     debug: bool,
 ) -> Result<(), Report> {
+    use wowsunpack::export::camo_textures;
+    use wowsunpack::export::ship::CamoSelection;
     use wowsunpack::export::ship::ShipAssets;
     use wowsunpack::export::ship::ShipExportOptions;
 
@@ -2000,18 +2083,43 @@ fn run_export_ship(
         hull: hull_selection.map(|s| s.to_string()),
         textures: !no_textures,
         damaged,
+        contents: contents.into(),
+        texture_lod: resolve_texture_lod(max_texture_size, lod),
+        hardpoints: !no_hardpoints,
         ..Default::default()
     };
+
+    let mut ids = Vec::with_capacity(camos.len());
+    if !camos.is_empty() {
+        let probe_options = ShipExportOptions { textures: false, ..options.clone() };
+        let probe = assets.load_ship(name, &probe_options)?;
+        let source = probe.camo_texture_source()?;
+        for camo_name in camos {
+            let id = source
+                .resolve_display_name(camo_name)
+                .ok_or_else(|| Report::new(camo_textures::CamoDecodeError::UnknownName { name: camo_name.clone() }))?;
+            ids.push(id);
+        }
+    }
+    let selection = match ids.len() {
+        0 => CamoSelection::BaseOnly,
+        1 => CamoSelection::Baked(ids[0]),
+        _ => CamoSelection::Variants(ids),
+    };
+    let options = ShipExportOptions { camos: selection, ..options };
     let ctx = assets.load_ship(name, &options)?;
 
     println!(
-        "Found {} hull parts, {} mounts ({} unique turrets)",
+        "Found {} hull parts, {} mounts ({} unique turrets), {} misc parts ({} unique models)",
         ctx.hull_part_names().len(),
         ctx.mount_count(),
-        ctx.unique_turret_count()
+        ctx.unique_turret_count(),
+        ctx.misc_count(),
+        ctx.unique_misc_count()
     );
 
-    let has_armor = ctx.armor_map().is_some() || ctx.hull_splash_bytes().is_some();
+    let exported_armor =
+        options.contents.includes_armor() && (ctx.armor_map().is_some() || ctx.hull_splash_bytes().is_some());
 
     wowsunpack::export::set_debug(debug);
     let mut file = std::fs::File::create(output).context("Failed to create output file")?;
@@ -2020,7 +2128,7 @@ fn run_export_ship(
     let file_size = std::fs::metadata(output).map(|m| m.len()).unwrap_or(0);
     println!("Exported to {} ({} bytes)", output.display(), file_size);
 
-    if has_armor {
+    if exported_armor {
         print_armor_legend();
     }
 
@@ -2295,11 +2403,10 @@ fn run_armor(
             continue; // skip hull
         }
         // Key by (material_id, model_index) to show per-layer thickness.
-        let mut mat_summary: std::collections::BTreeMap<(u8, u32, String), (usize, f32)> = Default::default();
+        let mut mat_summary: std::collections::BTreeMap<(u8, u32, &str), (usize, f32)> = Default::default();
         for ti in &mesh.triangle_info {
-            let entry = mat_summary
-                .entry((ti.material_id, ti.model_index, ti.material_name.clone()))
-                .or_insert((0, ti.thickness_mm));
+            let entry =
+                mat_summary.entry((ti.material_id, ti.model_index, ti.material.name())).or_insert((0, ti.thickness_mm));
             entry.0 += 1;
         }
         println!("  {}:", mesh.name);
@@ -2423,8 +2530,8 @@ fn run_dump_uvs(
             let idx_size = ibuf.index_size as usize;
             let total_indices = decoded_i.len() / idx_size;
             let max_idx: u32 = match idx_size {
-                2 => decoded_i.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as u32).max().unwrap_or(0),
-                4 => decoded_i.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).max().unwrap_or(0),
+                2 => decoded_i.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) as u32).max().unwrap_or(0),
+                4 => decoded_i.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).max().unwrap_or(0),
                 _ => continue,
             };
             println!("    Index buf {}: {} indices, max_idx={}", bi, total_indices, max_idx);
@@ -2437,21 +2544,13 @@ fn run_dump_uvs(
                 }
                 let idx_slice = &decoded_i[idx_start..idx_end];
                 let max_i: u32 = match idx_size {
-                    2 => idx_slice.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as u32).max().unwrap_or(0),
-                    4 => idx_slice
-                        .chunks_exact(4)
-                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .max()
-                        .unwrap_or(0),
+                    2 => idx_slice.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) as u32).max().unwrap_or(0),
+                    4 => idx_slice.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).max().unwrap_or(0),
                     _ => continue,
                 };
                 let min_i: u32 = match idx_size {
-                    2 => idx_slice.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as u32).min().unwrap_or(0),
-                    4 => idx_slice
-                        .chunks_exact(4)
-                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .min()
-                        .unwrap_or(0),
+                    2 => idx_slice.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) as u32).min().unwrap_or(0),
+                    4 => idx_slice.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).min().unwrap_or(0),
                     _ => continue,
                 };
                 println!(

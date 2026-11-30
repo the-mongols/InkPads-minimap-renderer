@@ -10,6 +10,8 @@
 //! values) then factory (apply the formulas, unit conversions, and the
 //! equipped-modifier pipeline). Public entry: [`ship_stats`] / [`ship_stats_stock`].
 
+pub mod anti_air;
+pub mod armor_material;
 pub mod armor_materials;
 pub mod attribution_render;
 pub mod components;
@@ -25,6 +27,7 @@ pub mod orchestration;
 pub mod provenance;
 pub mod render;
 pub mod selection;
+pub mod special_abilities;
 pub mod weapon_tables;
 
 pub use attribution_render::AttributionLine;
@@ -32,11 +35,13 @@ pub use attribution_render::ContributorLine;
 pub use attribution_render::render_attributions;
 pub use effects::Effect;
 pub use effects::EffectActivation;
+pub use effects::EffectCoeff;
 pub use effects::EffectId;
 pub use effects::EffectKind;
 pub use effects::EffectiveModifiers;
 pub use effects::Effects;
 pub use effects::EffectsState;
+pub use effects::HEALTH_SCALED_RELOAD_STEP;
 pub use effects::HealthFraction;
 pub use effects::Loadout;
 pub use effects::ReloadCoeffs;

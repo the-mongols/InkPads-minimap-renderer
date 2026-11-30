@@ -24,6 +24,7 @@ use wows_replays::types::TeamId;
 use wows_replays::types::WorldPos;
 use wowsunpack::game_params::types::BigWorldDistance;
 use wowsunpack::game_params::types::Param;
+use wowsunpack::game_types::Direction;
 use wowsunpack::game_types::PlaneId;
 use wowsunpack::game_types::WeaponType;
 use wowsunpack::game_types::WorldPos2D;
@@ -31,7 +32,7 @@ use wowsunpack::recognized::Recognized;
 
 use crate::units::Degrees;
 use crate::units::Radians;
-use crate::units::VisibilityFlags;
+use wowsunpack::game_types::VisibilityFlags;
 
 // -- Kind markers (zero-sized, tag the archetype) --
 
@@ -99,6 +100,13 @@ pub struct Transform3d {
     pub last_updated: GameClock,
 }
 
+/// Velocity between the last two world position fixes of an entity, per
+/// second of game clock and in position units, so it combines directly with
+/// a torpedo's `direction`. Removed when the fixes are too far apart in time
+/// to describe current motion.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct ObservedVelocity(pub Direction);
+
 /// Last known minimap position and visibility state.
 #[derive(Component, Debug, Clone)]
 pub struct MinimapPlacement {
@@ -106,8 +114,9 @@ pub struct MinimapPlacement {
     /// Heading in degrees.
     pub heading: Degrees,
     pub visible: bool,
-    /// Bitmask of special detection reasons (radar, hydro, etc.).
-    pub visibility_flags: VisibilityFlags,
+    /// Why the entity is detected. `None` on builds predating the
+    /// `visibilityFlags` property, which is not the same as undetected.
+    pub visibility_flags: Option<VisibilityFlags>,
     /// True when the entity is invisible (e.g. submarine submerged).
     pub is_invisible: bool,
     pub last_updated: GameClock,
@@ -162,7 +171,7 @@ pub struct Division {
 /// Captain (crew) resolved at EntityCreate time; never updated on later property changes.
 ///
 /// Mirrors the BattleController: captain is frozen from the create-time crew params id.
-/// None when the params_id is 0 (common for the self player before crewModifiersCompactParams arrives).
+/// None when no crew params id has arrived (common for the self player before crewModifiersCompactParams arrives).
 #[derive(Component, Debug, Clone)]
 pub struct Captain(pub Option<Rc<Param>>);
 
@@ -176,7 +185,7 @@ pub struct BuildingState {
     pub is_hidden: bool,
     pub is_suppressed: bool,
     pub team_id: TeamId,
-    pub params_id: GameParamId,
+    pub params_id: Option<GameParamId>,
 }
 
 impl From<&BuildingEntity> for BuildingState {
@@ -195,14 +204,15 @@ impl From<&BuildingEntity> for BuildingState {
 /// State for a smoke screen entity (drops the redundant id field).
 #[derive(Component, Debug, Clone)]
 pub struct SmokeScreenState {
-    pub radius: BigWorldDistance,
+    /// `None` when the smoke's create packet names no radius.
+    pub radius: Option<BigWorldDistance>,
     pub position: WorldPos,
     pub points: Vec<WorldPos>,
 }
 
 impl From<&SmokeScreenEntity> for SmokeScreenState {
     fn from(s: &SmokeScreenEntity) -> Self {
-        Self { radius: s.radius, position: s.position, points: s.points.clone() }
+        Self { radius: Some(s.radius), position: s.position, points: s.points.clone() }
     }
 }
 

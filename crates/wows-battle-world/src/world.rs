@@ -21,6 +21,8 @@ use crate::ids::ShotTracking;
 use crate::ids::SourceTeam;
 use crate::resources::ActiveShotOrder;
 use crate::resources::ActiveTorpedoOrder;
+use crate::resources::BurnFlagsObserved;
+use crate::resources::BurnStateLog;
 use crate::resources::CapturePointOrder;
 use crate::resources::CapturedBuffs;
 use crate::resources::ChatLog;
@@ -30,6 +32,8 @@ use crate::resources::CombatInstructionLedger;
 use crate::resources::DamageLedger;
 use crate::resources::DeadShips;
 use crate::resources::EntityIndex;
+use crate::resources::HitHistoryLog;
+use crate::resources::Hydrophone;
 use crate::resources::InteractiveZoneIndex;
 use crate::resources::KillLog;
 use crate::resources::MatchState;
@@ -37,11 +41,15 @@ use crate::resources::MetadataPlayers;
 use crate::resources::PendingDropParams;
 use crate::resources::PlaneIndex;
 use crate::resources::PlayerIndex;
+use crate::resources::PresenceLog;
 use crate::resources::ReplayVehicles;
+use crate::resources::RibbonLog;
+use crate::resources::SalvoLog;
 use crate::resources::ScoringRules;
 use crate::resources::SelfStats;
 use crate::resources::ShotHitLog;
 use crate::resources::TeamScores;
+use crate::resources::TorpedoSightingLog;
 use crate::resources::WardIndex;
 use crate::resources::WeatherZoneOrder;
 
@@ -49,7 +57,11 @@ pub struct BattleWorld<'res, 'replay, G: ResourceLoader> {
     world: World,
     meta: &'replay ReplayMeta,
     resources: &'res G,
-    constants: Option<&'res GameConstants>,
+    /// Caller-supplied constants with the default fallback applied.
+    resolved_constants: &'res GameConstants,
+    /// Built once; constructing it per packet is wasted work (its docs say
+    /// "create once per replay").
+    packet_decoder: wows_replays::analyzer::decoder::PacketDecoder<'res>,
     version: Version,
     options: IngestOptions,
     /// Cached read-side query states, built on the first `view` call.
@@ -63,7 +75,27 @@ impl<'res, 'replay, G: ResourceLoader> BattleWorld<'res, 'replay, G> {
         insert_empty_resources(&mut world);
         seed_metadata_players(&mut world, meta, resources);
         world.resource_mut::<ReplayVehicles>().0 = meta.vehicles.clone();
-        Self { world, meta, resources, constants, version, options: IngestOptions::default(), query_cache: None }
+        // DEFAULT_GAME_CONSTANTS is the correct fallback for replays that were
+        // recorded without extracting constants from the game install.
+        let resolved_constants = constants.unwrap_or_else(|| &*wows_replays::game_constants::DEFAULT_GAME_CONSTANTS);
+        let packet_decoder = wows_replays::analyzer::decoder::PacketDecoder::builder()
+            .version(version)
+            .battle_constants(resolved_constants.battle())
+            .common_constants(resolved_constants.common())
+            .ships_constants(resolved_constants.ships())
+            .player_member_map(resolved_constants.player_num_member_map())
+            .bot_member_map(resolved_constants.bot_num_member_map())
+            .build();
+        Self {
+            world,
+            meta,
+            resources,
+            resolved_constants,
+            packet_decoder,
+            version,
+            options: IngestOptions::default(),
+            query_cache: None,
+        }
     }
 
     /// Reset all mutable state for seeking (re-parse from start).
@@ -73,6 +105,7 @@ impl<'res, 'replay, G: ResourceLoader> BattleWorld<'res, 'replay, G> {
     /// BattleController::reset_consumable_inventory_state (charges_used=0, active_until=None).
     /// Call clear_consumable_inventories before reset to drop them entirely.
     pub fn reset(&mut self) {
+        self.query_cache = None;
         // Snapshot seeded slot definitions before wiping the world.
         let inventory_snapshot: Vec<(
             EntityId,
@@ -109,6 +142,28 @@ impl<'res, 'replay, G: ResourceLoader> BattleWorld<'res, 'replay, G> {
 
     pub fn set_source_team(&mut self, team: Option<wows_replays::types::TeamId>) {
         self.options.source_team = SourceTeam(team);
+    }
+
+    /// Accumulate every resolved hit in `HitHistoryLog` for the whole parse.
+    ///
+    /// Off by default because renderers only need the current frame's hits and
+    /// should not pay the memory. Any consumer that reads
+    /// `BattleReport::hit_history` must turn it on before feeding packets: the
+    /// log is otherwise empty, which reads as "no hits" rather than "not
+    /// recorded". `ShotTracking::Untracked` suppresses it regardless, since no
+    /// `ResolvedShotHit` is constructed at all in that mode.
+    pub fn set_record_hit_history(&mut self, record: bool) {
+        self.options.record_hit_history = record;
+    }
+
+    /// Accumulate every artillery salvo fired in `SalvoLog` for the whole parse.
+    ///
+    /// Off by default because only a shots-fired statistic reads it. Any
+    /// consumer of `BattleReport::salvos` must turn it on before feeding
+    /// packets: the log is otherwise empty, which reads as "nothing fired"
+    /// rather than "not recorded".
+    pub fn set_record_salvo_history(&mut self, record: bool) {
+        self.options.record_salvo_history = record;
     }
 
     /// Replace the consumable inventory for one entity.
@@ -193,7 +248,16 @@ impl<'res, 'replay, G: ResourceLoader> BattleWorld<'res, 'replay, G> {
     /// smoke screens and buff zones are despawned on EntityLeave. This helper is
     /// the single site that removes from EntityIndex; callers are responsible for
     /// applying the correct policy.
+    ///
+    /// Any open `PresenceLog` window for `id` is closed at the current `Clock`.
+    /// A despawned entity can no longer be observed, and a window left open
+    /// would keep answering `continuously_observed` with true for every range
+    /// after the despawn. `Clock` rather than a raw `packet.clock` because
+    /// `despawn` is not driven by a packet; the two agree once the match clock
+    /// has advanced past zero.
     pub fn despawn(&mut self, id: EntityId) {
+        let clock = self.world.resource::<Clock>().0;
+        crate::ingest::entities::close_presence(&mut self.world, id, clock);
         if let Some(entity) = self.world.resource_mut::<EntityIndex>().remove(id)
             && self.world.get_entity(entity).is_ok()
         {
@@ -229,6 +293,7 @@ fn insert_empty_resources(world: &mut World) {
     world.insert_resource(ActiveShotOrder::default());
     world.insert_resource(ActiveTorpedoOrder::default());
     world.insert_resource(SelfStats::default());
+    world.insert_resource(Hydrophone::default());
     world.insert_resource(CapturePointOrder::default());
     world.insert_resource(WeatherZoneOrder::default());
     world.insert_resource(InteractiveZoneIndex::default());
@@ -239,6 +304,13 @@ fn insert_empty_resources(world: &mut World) {
     world.insert_resource(DeadShips::default());
     world.insert_resource(PlayerIndex::default());
     world.insert_resource(ReplayVehicles::default());
+    world.insert_resource(BurnStateLog::default());
+    world.insert_resource(BurnFlagsObserved::default());
+    world.insert_resource(RibbonLog::default());
+    world.insert_resource(PresenceLog::default());
+    world.insert_resource(HitHistoryLog::default());
+    world.insert_resource(SalvoLog::default());
+    world.insert_resource(TorpedoSightingLog::default());
 }
 
 /// Build MetadataPlayers from the replay vehicles list.
@@ -279,26 +351,14 @@ impl<'res, 'replay, G: ResourceLoader> wows_replays::analyzer::Analyzer for Batt
             self.world.resource_mut::<ShotHitLog>().0.clear();
         }
 
-        // DEFAULT_GAME_CONSTANTS is the correct fallback for replays that were
-        // recorded without extracting constants from the game install.
-        let default_constants = &*wows_replays::game_constants::DEFAULT_GAME_CONSTANTS;
-        let constants = self.constants.unwrap_or(default_constants);
-
-        let packet_decoder = wows_replays::analyzer::decoder::PacketDecoder::builder()
-            .version(self.version)
-            .battle_constants(constants.battle())
-            .common_constants(constants.common())
-            .ships_constants(constants.ships())
-            .build();
-
-        let decoded = packet_decoder.decode(packet);
+        let decoded = self.packet_decoder.decode(packet);
         let clock: GameClock = packet.clock;
 
         crate::ingest::dispatch(
             decoded.payload,
             &mut self.world,
             self.resources,
-            constants,
+            self.resolved_constants,
             self.version,
             &self.options,
             clock,
@@ -307,5 +367,180 @@ impl<'res, 'replay, G: ResourceLoader> wows_replays::analyzer::Analyzer for Batt
 
     fn finish(&mut self) {
         // Finalization (report assembly, derived state) lands in a later task.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wows_replays::Rc;
+    use wows_replays::analyzer::decoder::HitType;
+    use wows_replays::analyzer::decoder::Recognized;
+    use wows_replays::analyzer::decoder::ShotHit;
+    use wows_replays::types::AvatarId;
+    use wows_replays::types::EntityId;
+    use wows_replays::types::GameClock;
+    use wows_replays::types::ShotId;
+    use wows_replays::types::WorldPos;
+
+    use crate::resources::HitHistoryLog;
+    use crate::resources::PlayerIndex;
+    use crate::resources::PresenceLog;
+    use crate::resources::PresenceWindow;
+    use crate::resources::SalvoLog;
+    use crate::test_support::StubResources;
+    use crate::test_support::fixture_param;
+    use crate::test_support::minimal_meta;
+    use crate::test_support::self_player;
+    use crate::world::BattleWorld;
+
+    /// A despawned entity is gone, so its presence window must not keep
+    /// answering `continuously_observed` with true. A false "yes" there lets
+    /// the fire analysis accept a sample for a vehicle that no longer exists.
+    #[test]
+    fn despawn_closes_an_open_presence_window() {
+        let meta = minimal_meta();
+        let resources = StubResources(fixture_param());
+        let mut world = BattleWorld::new(&meta, &resources, None);
+        let id = EntityId::from(31u32);
+
+        let entity = world.spawn_or_get(id);
+        assert!(world.world().get_entity(entity).is_ok());
+        world
+            .world_mut()
+            .resource_mut::<PresenceLog>()
+            .windows
+            .entry(id)
+            .or_default()
+            .push(PresenceWindow { entered: GameClock(10.0), left: None });
+        world.world_mut().resource_mut::<crate::resources::Clock>().0 = GameClock(60.0);
+
+        world.despawn(id);
+
+        let log = world.world().resource::<PresenceLog>();
+        assert_eq!(log.windows[&id][0].left, Some(GameClock(60.0)));
+        assert!(!log.continuously_observed(id, GameClock(20.0), GameClock(90.0)));
+        assert!(log.continuously_observed(id, GameClock(20.0), GameClock(50.0)));
+    }
+
+    fn a_hit() -> ShotHit {
+        ShotHit {
+            owner_id: EntityId::from(3u32),
+            hit_type: HitType {
+                collision: Recognized::Unknown("0".to_string()),
+                shell_hit: Recognized::Unknown("0".to_string()),
+                raw: 0,
+            },
+            shot_id: ShotId::from(1u32),
+            position: WorldPos::new(0.0, 0.0, 0.0),
+            terminal_ballistics: None,
+        }
+    }
+
+    /// A three-shell salvo from entity 7.
+    fn a_salvo() -> wows_replays::analyzer::decoder::ArtillerySalvo {
+        use wows_replays::analyzer::decoder::ArtilleryShotData;
+        use wows_replays::types::GameParamId;
+
+        let shot = |id: u32| ArtilleryShotData {
+            origin: WorldPos::new(0.0, 0.0, 0.0),
+            pitch: 0.1,
+            speed: 800.0,
+            target: WorldPos::new(100.0, 0.0, 0.0),
+            shot_id: ShotId::from(id),
+            gun_barrel_id: 0,
+            server_time_left: 5.0,
+            shooter_height: 10.0,
+            hit_distance: 100.0,
+        };
+        wows_replays::analyzer::decoder::ArtillerySalvo {
+            owner_id: EntityId::from(7u32),
+            params_id: GameParamId::from(42u32),
+            salvo_id: 1,
+            shots: vec![shot(1), shot(2), shot(3)],
+        }
+    }
+
+    /// The hit history is what every fire-chance measurement divides by, and it
+    /// is off by default, so an unset flag reads as "no hits" rather than "not
+    /// recorded". Drives the setter through the ingest handler that consults
+    /// it, so a setter wired to the wrong field fails here.
+    #[test]
+    fn recording_the_hit_history_is_off_until_it_is_set() {
+        for (record, expected) in [(false, 0usize), (true, 1usize)] {
+            let meta = minimal_meta();
+            let resources = StubResources(fixture_param());
+            let mut world = BattleWorld::new(&meta, &resources, None);
+            let (entity_id, player) = self_player(&resources);
+            world.world_mut().resource_mut::<PlayerIndex>().0.insert(entity_id, Rc::new(player));
+
+            world.set_record_hit_history(record);
+            // Copied because `handle_shot_kills` takes the ECS world mutably;
+            // `IngestOptions` is `Copy`, so this is the same value dispatch
+            // would hand it.
+            let options = world.options;
+            crate::ingest::projectiles::handle_shot_kills(
+                AvatarId::from(1u32),
+                vec![a_hit()],
+                GameClock(10.0),
+                world.world_mut(),
+                &options,
+            );
+
+            assert_eq!(world.world().resource::<HitHistoryLog>().0.len(), expected, "record_hit_history = {record}");
+        }
+    }
+
+    /// The salvo log is the fired side of the shell accounting and is likewise
+    /// off by default, so an unset flag reads as "nothing fired". Driven
+    /// through the ingest handler for the same reason as the hit-history test.
+    #[test]
+    fn recording_the_salvo_history_is_off_until_it_is_set() {
+        for (record, expected) in [(false, 0usize), (true, 1usize)] {
+            let meta = minimal_meta();
+            let resources = StubResources(fixture_param());
+            let mut world = BattleWorld::new(&meta, &resources, None);
+
+            world.set_record_salvo_history(record);
+            let options = world.options;
+            crate::ingest::projectiles::handle_artillery_shots(
+                AvatarId::from(1u32),
+                vec![a_salvo()],
+                GameClock(10.0),
+                world.world_mut(),
+                &options,
+            );
+
+            let log = world.world().resource::<SalvoLog>();
+            assert_eq!(log.0.len(), expected, "record_salvo_history = {record}");
+            if record {
+                assert_eq!(log.0[0].shots, 3, "the salvo's full width is recorded, not the shells that landed");
+                assert_eq!(log.0[0].owner_id, EntityId::from(7u32));
+            }
+        }
+    }
+
+    /// A salvo that never produced a hit is still logged: that is the whole
+    /// reason the log exists, since the hit path can only see salvos that
+    /// landed.
+    #[test]
+    fn a_salvo_that_lands_nothing_is_still_recorded() {
+        let meta = minimal_meta();
+        let resources = StubResources(fixture_param());
+        let mut world = BattleWorld::new(&meta, &resources, None);
+        world.set_record_salvo_history(true);
+        world.set_shot_tracking(crate::ids::ShotTracking::Untracked);
+        let options = world.options;
+
+        crate::ingest::projectiles::handle_artillery_shots(
+            AvatarId::from(1u32),
+            vec![a_salvo()],
+            GameClock(10.0),
+            world.world_mut(),
+            &options,
+        );
+
+        assert!(world.world().resource::<crate::resources::ActiveShotOrder>().0.is_empty());
+        assert!(world.world().resource::<HitHistoryLog>().0.is_empty());
+        assert_eq!(world.world().resource::<SalvoLog>().0.len(), 1);
     }
 }

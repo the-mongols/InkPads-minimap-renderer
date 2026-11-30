@@ -1,43 +1,21 @@
 //! TTX data model: stat newtypes plus the `ShipStats` struct tree.
 //!
-//! Distance units (`Meters`, `Millimeters`, ...) are reused from `wows-core`
-//! (re-exported by `game_params::types`). The newtypes defined here cover the
-//! remaining TTX quantities. Leaf structs hold `Option` fields (absent when not
+//! Distance and speed units (`Meters`, `Millimeters`, `Knots`, ...) are reused
+//! from `wows-core`. The newtypes defined here cover the remaining TTX
+//! quantities. Leaf structs hold `Option` fields (absent when not
 //! computable); per-species fields are filled in by later milestones.
 
 use crate::game_params::ttx::consumables::ConsumableCard;
 use crate::game_params::ttx::labels::TtxStat;
+use crate::game_params::types::ConsumableCapacity;
 use crate::game_params::types::Km;
 use crate::game_params::types::Meters;
 use crate::game_params::types::MetersPerSecond;
 use crate::game_params::types::Millimeters;
 
-// `Knots`, `Seconds`, `Hp`, `DegreesPerSecond` are defined below in this module.
+pub use wows_core::units::Knots;
 
-/// Speed in knots.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
-pub struct Knots(f32);
-
-impl Knots {
-    pub fn value(&self) -> f32 {
-        self.0
-    }
-}
-
-impl From<f32> for Knots {
-    fn from(v: f32) -> Self {
-        Self(v)
-    }
-}
-
-/// Conventional English-port rounding: one decimal place plus the `kn` symbol.
-impl std::fmt::Display for Knots {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:.1} kn", self.0)
-    }
-}
+// `Seconds`, `Hp`, `DegreesPerSecond` are defined below in this module.
 
 /// Duration in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -163,8 +141,7 @@ impl std::fmt::Display for AmmoCount {
 
 /// A kind-tagged stat value: the displayed quantity plus the unit it carries.
 /// `Count` is a dimensionless integer (gun/barrel counts); `Float` is a
-/// dimensionless real (submarine dive pool/rate, no real-world unit); `Bool` is
-/// a yes/no flag.
+/// dimensionless real; `Bool` is a yes/no flag.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StatValue {
     Hp(Hp),
@@ -172,12 +149,15 @@ pub enum StatValue {
     Seconds(Seconds),
     Meters(Meters),
     MetersPerSecond(MetersPerSecond),
+    /// Dive and ascent speed, shown to a tenth as the port does.
+    VerticalSpeed(MetersPerSecond),
     Km(Km),
     Millimeters(Millimeters),
     Percent(Percent),
     DegreesPerSecond(DegreesPerSecond),
     Count(u32),
     Float(f32),
+    DiveCapacityRate(DiveCapacityRate),
     Ammo(AmmoCount),
     Bool(bool),
 }
@@ -192,12 +172,14 @@ impl std::fmt::Display for StatValue {
             StatValue::Seconds(v) => write!(f, "{v}"),
             StatValue::Meters(v) => write!(f, "{v}"),
             StatValue::MetersPerSecond(v) => write!(f, "{v}"),
+            StatValue::VerticalSpeed(v) => write!(f, "{:.1} m/s", v.value()),
             StatValue::Km(v) => write!(f, "{v}"),
             StatValue::Millimeters(v) => write!(f, "{v}"),
             StatValue::Percent(v) => write!(f, "{v}"),
             StatValue::DegreesPerSecond(v) => write!(f, "{v}"),
             StatValue::Count(n) => write!(f, "{n}"),
             StatValue::Float(v) => write!(f, "{v:.1}"),
+            StatValue::DiveCapacityRate(v) => write!(f, "{v}"),
             StatValue::Ammo(v) => write!(f, "{v}"),
             StatValue::Bool(b) => write!(f, "{}", if *b { "yes" } else { "no" }),
         }
@@ -214,13 +196,14 @@ impl StatValue {
             StatValue::Knots(v) => Some(v.value()),
             StatValue::Seconds(v) => Some(v.value()),
             StatValue::Meters(v) => Some(v.value()),
-            StatValue::MetersPerSecond(v) => Some(v.value()),
+            StatValue::MetersPerSecond(v) | StatValue::VerticalSpeed(v) => Some(v.value()),
             StatValue::Km(v) => Some(v.value()),
             StatValue::Millimeters(v) => Some(v.value()),
             StatValue::Percent(v) => Some(v.value()),
             StatValue::DegreesPerSecond(v) => Some(v.value()),
             StatValue::Count(n) => Some(*n as f32),
             StatValue::Float(v) => Some(*v),
+            StatValue::DiveCapacityRate(v) => Some(v.value()),
             StatValue::Ammo(AmmoCount::Finite(n)) => Some(*n as f32),
             StatValue::Ammo(AmmoCount::Infinite) => None,
             StatValue::Bool(_) => None,
@@ -291,6 +274,8 @@ impl From<AmmoCount> for StatValue {
 pub struct ShipStats {
     pub durability: Option<Durability>,
     pub mobility: Option<Mobility>,
+    /// Hulls that can dive only.
+    pub underwater_mobility: Option<UnderwaterMobility>,
     pub armor: Option<Armor>,
     pub battery: Option<Battery>,
     /// Main battery: guns + shells.
@@ -321,8 +306,8 @@ impl ShipStats {
     /// field order). Absent fields are skipped.
     ///
     /// Every [`TtxStat`] variant is reachable: shell muzzle speed maps to
-    /// [`StatValue::MetersPerSecond`], the submarine dive pool/rate to the
-    /// dimensionless [`StatValue::Float`].
+    /// [`StatValue::MetersPerSecond`], the submarine dive capacity to
+    /// [`StatValue::Seconds`] and its recharge to [`StatValue::DiveCapacityRate`].
     pub fn rows(&self) -> Vec<StatRow> {
         let mut rows = Vec::new();
 
@@ -346,13 +331,19 @@ impl ShipStats {
             scalar(&mut rows, TtxStat::TurningRadius, m.turning_radius.map(StatValue::Meters));
             scalar(&mut rows, TtxStat::RudderTime, m.rudder_time.map(StatValue::Seconds));
         }
+        if let Some(u) = &self.underwater_mobility {
+            scalar(&mut rows, TtxStat::PeriscopeSpeed, u.periscope_speed.map(StatValue::Knots));
+            scalar(&mut rows, TtxStat::SubmergedSpeed, u.speed.map(StatValue::Knots));
+            scalar(&mut rows, TtxStat::DivingPlaneShiftTime, u.rudder_time.map(StatValue::Seconds));
+            scalar(&mut rows, TtxStat::DiveSpeed, u.buoyancy_speed.map(StatValue::VerticalSpeed));
+        }
         if let Some(a) = &self.armor {
             scalar(&mut rows, TtxStat::ArmorMin, a.min.map(StatValue::Millimeters));
             scalar(&mut rows, TtxStat::ArmorMax, a.max.map(StatValue::Millimeters));
         }
         if let Some(b) = &self.battery {
-            scalar(&mut rows, TtxStat::BatteryCapacity, b.capacity.map(StatValue::Float));
-            scalar(&mut rows, TtxStat::BatteryRegeneration, b.regeneration.map(StatValue::Float));
+            scalar(&mut rows, TtxStat::BatteryCapacity, b.capacity.map(StatValue::Seconds));
+            scalar(&mut rows, TtxStat::BatteryRegeneration, b.regeneration.map(StatValue::DiveCapacityRate));
         }
 
         push_artillery_rows(&mut rows, self.artillery.as_ref(), ArtilleryKind::Main, &scalar, &item);
@@ -371,8 +362,8 @@ impl ShipStats {
                 item(&mut rows, TtxStat::LauncherRotationTime, &q, launcher.rotation_time.map(StatValue::Seconds));
                 item(&mut rows, TtxStat::LauncherNumBarrels, &q, launcher.num_barrels.map(StatValue::Count));
             }
-            for (idx, torp) in t.torpedoes.iter().enumerate() {
-                let q = torpedo_qualifier(torp, idx);
+            for torp in &t.torpedoes {
+                let q = torp.name.clone();
                 item(&mut rows, TtxStat::TorpedoDamage, &q, torp.damage.map(StatValue::Hp));
                 item(&mut rows, TtxStat::TorpedoSpeed, &q, torp.speed.map(StatValue::Knots));
                 item(&mut rows, TtxStat::TorpedoRange, &q, torp.range.map(StatValue::Km));
@@ -417,18 +408,9 @@ enum ArtilleryKind {
 }
 
 /// The ammo-kind qualifier for a shell row: the resolved `ammo_kind` string,
-/// falling back to the projectile `name`, then the index.
-fn shell_qualifier(shell: &ShellStats, idx: usize) -> String {
-    shell
-        .ammo_kind
-        .clone()
-        .or_else(|| (!shell.name.is_empty()).then(|| shell.name.clone()))
-        .unwrap_or_else(|| idx.to_string())
-}
-
-/// The qualifier for a torpedo row: the projectile `name`, else the index.
-fn torpedo_qualifier(torp: &TorpedoStats, idx: usize) -> String {
-    if torp.name.is_empty() { idx.to_string() } else { torp.name.clone() }
+/// falling back to the projectile `name`.
+pub fn shell_qualifier(shell: &ShellStats) -> String {
+    shell.ammo_kind.clone().unwrap_or_else(|| shell.name.clone())
 }
 
 /// Emit the per-shell rows for one shell under `qualifier`, mapping each
@@ -481,8 +463,8 @@ fn push_artillery_rows(
         scalar(rows, s.gun_rotation_time, gun.rotation_time.map(StatValue::Seconds));
     }
 
-    for (idx, shell) in a.shells.iter().enumerate() {
-        let q = shell_qualifier(shell, idx);
+    for shell in &a.shells {
+        let q = shell_qualifier(shell);
         push_shell_rows(rows, &s, shell, &q, item);
     }
 }
@@ -524,10 +506,16 @@ fn push_consumable_rows(
         let q = c.label.as_str();
         let s = &c.stats;
         item(rows, TtxStat::ConsumableReloadTime, q, Some(StatValue::Seconds(s.reload_time)));
-        item(rows, TtxStat::ConsumablePreparationTime, q, Some(StatValue::Seconds(s.preparation_time)));
-        item(rows, TtxStat::ConsumableCharges, q, Some(StatValue::Ammo(s.charges)));
+        item(rows, TtxStat::ConsumablePreparationTime, q, s.preparation_time.map(StatValue::Seconds));
+        item(rows, TtxStat::ConsumableCharges, q, s.charges.map(StatValue::Ammo));
         item(rows, TtxStat::ConsumableWorkTime, q, s.work_time.map(StatValue::Seconds));
-        item(rows, TtxStat::ConsumableMaxCapacity, q, s.max_capacity.map(StatValue::Float));
+        // The client labels an unlimited pool as infinite capacity
+        // (`IDS_PARAMS_MODIFIER_CONSUMABLES_INFINITY_CAPACITY`).
+        let capacity = s.max_capacity.map(|capacity| match capacity {
+            ConsumableCapacity::Seconds(seconds) => StatValue::Seconds(Seconds::from(seconds)),
+            ConsumableCapacity::Unlimited => StatValue::Ammo(AmmoCount::Infinite),
+        });
+        item(rows, TtxStat::ConsumableMaxCapacity, q, capacity);
         item(rows, TtxStat::ConsumableDetectionRadius, q, s.detection_radius.map(StatValue::Meters));
         item(rows, TtxStat::ConsumableRegenerationHpSpeed, q, s.regeneration_hp_speed.map(StatValue::Float));
         item(rows, TtxStat::ConsumableSmokeRadius, q, s.smoke_radius.map(StatValue::Km));
@@ -633,6 +621,20 @@ pub struct Mobility {
     pub rudder_time: Option<Seconds>,
 }
 
+/// Submarine maneuvering below the surface (`FactoryUnderwaterMobility`), plus
+/// the periscope depth speed the port does not list.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct UnderwaterMobility {
+    pub periscope_speed: Option<Knots>,
+    /// Maximum submerged speed, at the fastest of operating and maximum depth.
+    pub speed: Option<Knots>,
+    /// Diving plane shift time.
+    pub rudder_time: Option<Seconds>,
+    /// Maximum dive and ascent speed.
+    pub buoyancy_speed: Option<MetersPerSecond>,
+}
+
 /// Armor thickness extremes (`FactoryArmor`).
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -641,12 +643,39 @@ pub struct Armor {
     pub max: Option<Millimeters>,
 }
 
-/// Submarine battery stats (`FactoryBattery`).
+/// Submarine battery stats (`FactoryBattery`). The battery drains 1 unit per
+/// second at periscope depth and below, at any speed (`BASE_BATTERY_SPEND_RATE`,
+/// m63fc2621.py:99; `BATTERY_SPENDING_STATES`, BuoyancyCommon.py:37), so the
+/// capacity is the seconds a full battery lasts underwater.
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Battery {
-    pub capacity: Option<f32>,
-    pub regeneration: Option<f32>,
+    pub capacity: Option<Seconds>,
+    pub regeneration: Option<DiveCapacityRate>,
+}
+
+/// Dive capacity regained per second on the surface, in seconds of
+/// underwater time (ModifiersApply.py:898-899).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DiveCapacityRate(f32);
+
+impl DiveCapacityRate {
+    pub fn value(&self) -> f32 {
+        self.0
+    }
+}
+
+impl From<f32> for DiveCapacityRate {
+    fn from(v: f32) -> Self {
+        Self(v)
+    }
+}
+
+impl std::fmt::Display for DiveCapacityRate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:.1}/s", self.0)
+    }
 }
 
 /// Main-battery gun mount stats (`MainGunTTX`, FactoryArtillery.py:70-76 +
@@ -667,7 +696,7 @@ pub struct MainGun {
 }
 
 /// Per-shell stats (`ArtilleryAmmoTTX`, createAmmoTTX, FactoryArtillery.py:147-190).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShellStats {
     /// Projectile GameParams name (`ammoParams.name`, FactoryArtillery.py:152).
@@ -680,9 +709,10 @@ pub struct ShellStats {
     pub caliber: Option<Millimeters>,
     /// `bulletSpeed * timeFactor` in m/s (PreprocessedAmmo.py:16).
     pub speed: Option<MetersPerSecond>,
-    /// HE `floor(alphaPiercingHE * GMPenetrationCoeffHE)` (FactoryArtillery.py:182),
-    /// CS `floor(alphaPiercingCS)` (FactoryArtillery.py:185). AP is a ballistic sim
-    /// (no closed-form `piercing` in the deob), left `None`.
+    /// HE `floor(alphaPiercingHE * penetration coefficient)` (FactoryArtillery.py:182).
+    /// Current builds use a battery-specific GM/GS coefficient; historical builds use
+    /// `penetrationCoeffHE`. CS is `floor(alphaPiercingCS)` (line 185). AP is a
+    /// ballistic simulation with no closed-form `piercing`, so it is `None`.
     pub penetration: Option<Millimeters>,
     /// HE/AP `calculateBurnChance(...)` as a percent (FactoryArtillery.py:171/188).
     pub burn_chance: Option<Percent>,
@@ -747,6 +777,8 @@ pub struct SecondaryMount {
     pub dispersion: Meters,
     pub dispersion_vertical: Meters,
     pub shell: ShellStats,
+    /// Hardpoints of the group's mounts, e.g. `HP_JGS_2`.
+    pub hardpoints: Vec<String>,
 }
 
 /// Torpedo launcher + ammo stats (`FactoryTorpedoes.py` `createTorpedoesTTX`).
@@ -777,7 +809,7 @@ pub struct Launcher {
 }
 
 /// Per-ammo torpedo stats (`TorpedoTTX`, FactoryTorpedoes.py:82-122).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TorpedoStats {
     /// Projectile GameParams name (`ammoParams.name`, FactoryTorpedoes.py:89).
@@ -790,8 +822,9 @@ pub struct TorpedoStats {
     pub range: Option<Km>,
     /// `visibilityFactor * torpedoVisibilityFactor` (FactoryTorpedoes.py:92).
     pub visibility: Option<Km>,
-    /// `distanceOfMaxDamage` (FactoryTorpedoes.py:119); arming-distance piece needs
-    /// data absent here (`armingTime`/`maneuverDist`), so left `None` (see factory note).
+    /// `distanceOfMaxDamage` (FactoryTorpedoes.py:131-147): the arming run plus
+    /// the distance of the largest `distanceOfDamage` coefficient. `None`
+    /// without `distanceOfDamage`.
     pub distance_of_max_damage: Option<Km>,
     /// `isDamageIncreasing` (FactoryTorpedoes.py:120).
     pub is_damage_increasing: Option<bool>,
@@ -831,6 +864,22 @@ pub struct Visibility {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shell with only its identity set.
+    fn bare_shell(name: &str, ammo_kind: &str) -> ShellStats {
+        ShellStats {
+            name: name.to_owned(),
+            ammo_kind: Some(ammo_kind.to_owned()),
+            damage: None,
+            caliber: None,
+            speed: None,
+            penetration: None,
+            burn_chance: None,
+            flood_chance: None,
+            max_ammo: None,
+            disabled_underwater: None,
+        }
+    }
 
     #[test]
     fn ship_stats_default_is_empty() {
@@ -920,18 +969,8 @@ mod tests {
             artillery: Some(Artillery {
                 reload_time: Some(Seconds::from(30.0)),
                 shells: vec![
-                    ShellStats {
-                        name: "PHEShell".to_string(),
-                        ammo_kind: Some("HE".to_string()),
-                        damage: Some(Hp::from(5000.0)),
-                        ..Default::default()
-                    },
-                    ShellStats {
-                        name: "PAPShell".to_string(),
-                        ammo_kind: Some("AP".to_string()),
-                        damage: Some(Hp::from(11900.0)),
-                        ..Default::default()
-                    },
+                    ShellStats { damage: Some(Hp::from(5000.0)), ..bare_shell("PHEShell", "HE") },
+                    ShellStats { damage: Some(Hp::from(11900.0)), ..bare_shell("PAPShell", "AP") },
                 ],
                 ..Default::default()
             }),
@@ -989,7 +1028,6 @@ mod tests {
         use crate::game_params::ttx::labels::TtxStat as T;
 
         let shell = || ShellStats {
-            ammo_kind: Some("HE".to_string()),
             damage: Some(Hp::from(1.0)),
             caliber: Some(Millimeters::from(1.0)),
             speed: Some(MetersPerSecond::from(1.0)),
@@ -998,7 +1036,7 @@ mod tests {
             flood_chance: Some(Percent::from(1.0)),
             max_ammo: Some(AmmoCount::Finite(1)),
             disabled_underwater: Some(true),
-            ..Default::default()
+            ..bare_shell("S", "HE")
         };
         let gun = || {
             Some(MainGun {
@@ -1023,17 +1061,19 @@ mod tests {
         use crate::game_params::ttx::consumables::EffectiveConsumable;
         use crate::recognized::Recognized;
 
-        // A card with all 14 EffectiveConsumable fields present so every
+        // A card with every EffectiveConsumable field present so every
         // Consumable* TtxStat variant is reachable from rows().
         let full_consumable = ConsumableCard {
             consumable: Recognized::Unknown("test".to_string()),
             label: "test".to_string(),
             stats: EffectiveConsumable {
                 reload_time: Seconds::from(1.0),
-                preparation_time: Seconds::from(1.0),
-                charges: AmmoCount::Finite(1),
+                preparation_time: Some(Seconds::from(1.0)),
+                charges: Some(AmmoCount::Finite(1)),
                 work_time: Some(Seconds::from(1.0)),
-                max_capacity: Some(1.0),
+                max_capacity: Some(ConsumableCapacity::Seconds(1.0)),
+                min_work_time: Some(Seconds::from(1.0)),
+                capacity_regen: Some(1.0),
                 detection_radius: Some(Meters::from(1.0)),
                 regeneration_hp_speed: Some(1.0),
                 smoke_radius: Some(Km::from(1.0)),
@@ -1053,8 +1093,17 @@ mod tests {
                 turning_radius: Some(Meters::from(1.0)),
                 rudder_time: Some(Seconds::from(1.0)),
             }),
+            underwater_mobility: Some(UnderwaterMobility {
+                periscope_speed: Some(Knots::from(1.0)),
+                speed: Some(Knots::from(1.0)),
+                rudder_time: Some(Seconds::from(1.0)),
+                buoyancy_speed: Some(MetersPerSecond::from(1.0)),
+            }),
             armor: Some(Armor { min: Some(Millimeters::from(1.0)), max: Some(Millimeters::from(1.0)) }),
-            battery: Some(Battery { capacity: Some(1.0), regeneration: Some(1.0) }),
+            battery: Some(Battery {
+                capacity: Some(Seconds::from(1.0)),
+                regeneration: Some(DiveCapacityRate::from(1.0)),
+            }),
             artillery: Some(artillery()),
             secondaries: Some(SecondaryBattery {
                 range: Km::from(1.0),
@@ -1069,6 +1118,7 @@ mod tests {
                     dispersion: Meters::from(1.0),
                     dispersion_vertical: Meters::from(1.0),
                     shell: shell(),
+                    hardpoints: vec!["HP_1".to_string()],
                 }],
             }),
             torpedoes: Some(Torpedoes {
@@ -1111,13 +1161,12 @@ mod tests {
     #[test]
     fn rows_emit_speed_and_battery() {
         let stats = ShipStats {
-            battery: Some(Battery { capacity: Some(240.0), regeneration: Some(1.2) }),
+            battery: Some(Battery {
+                capacity: Some(Seconds::from(240.0)),
+                regeneration: Some(DiveCapacityRate::from(1.2)),
+            }),
             artillery: Some(Artillery {
-                shells: vec![ShellStats {
-                    ammo_kind: Some("HE".to_string()),
-                    speed: Some(MetersPerSecond::from(820.0)),
-                    ..Default::default()
-                }],
+                shells: vec![ShellStats { speed: Some(MetersPerSecond::from(820.0)), ..bare_shell("S", "HE") }],
                 ..Default::default()
             }),
             ..Default::default()
@@ -1132,12 +1181,12 @@ mod tests {
 
         let capacity = rows.iter().find(|r| r.stat == TtxStat::BatteryCapacity).unwrap();
         assert_eq!(capacity.qualifier, None);
-        assert_eq!(capacity.value, StatValue::Float(240.0));
-        assert_eq!(capacity.value.to_string(), "240.0");
+        assert_eq!(capacity.value, StatValue::Seconds(Seconds::from(240.0)));
+        assert_eq!(capacity.value.to_string(), "240.0 s");
 
         let regen = rows.iter().find(|r| r.stat == TtxStat::BatteryRegeneration).unwrap();
         assert_eq!(regen.qualifier, None);
-        assert_eq!(regen.value.to_string(), "1.2");
+        assert_eq!(regen.value.to_string(), "1.2/s");
     }
 
     #[test]
@@ -1151,10 +1200,12 @@ mod tests {
             label: "Damage Control Party".to_string(),
             stats: EffectiveConsumable {
                 reload_time: Seconds::from(120.0),
-                preparation_time: Seconds::from(0.0),
-                charges: AmmoCount::Infinite,
+                preparation_time: Some(Seconds::from(0.0)),
+                charges: Some(AmmoCount::Infinite),
                 work_time: Some(Seconds::from(15.0)),
                 max_capacity: None,
+                min_work_time: None,
+                capacity_regen: None,
                 detection_radius: None,
                 regeneration_hp_speed: None,
                 smoke_radius: None,

@@ -62,30 +62,39 @@ fn rgb_to_pixmap(img: &RgbImage) -> Pixmap {
     pm
 }
 
+/// Write a tiny-skia Pixmap (premultiplied RGBA) into an interleaved RGB buffer.
+fn write_pixmap_to_rgb(pm: &Pixmap, out: &mut Vec<u8>) {
+    let w = pm.width() as usize;
+    let h = pm.height() as usize;
+    let needed = w * h * 3;
+    out.resize(needed, 0);
+    let data = pm.data();
+    for (src, dst) in data.chunks_exact(4).zip(out.chunks_exact_mut(3)) {
+        let a = src[3];
+        if a == 255 {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        } else if a == 0 {
+            dst[0] = 0;
+            dst[1] = 0;
+            dst[2] = 0;
+        } else {
+            let inv_a = 255.0 / a as f32;
+            dst[0] = (src[0] as f32 * inv_a).min(255.0) as u8;
+            dst[1] = (src[1] as f32 * inv_a).min(255.0) as u8;
+            dst[2] = (src[2] as f32 * inv_a).min(255.0) as u8;
+        }
+    }
+}
+
 /// Convert a tiny-skia Pixmap (premultiplied RGBA) back to an RGB image.
 fn pixmap_to_rgb(pm: &Pixmap) -> RgbImage {
     let w = pm.width();
     let h = pm.height();
-    let data = pm.data();
-    let mut img = RgbImage::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let idx = (y * w + x) as usize * 4;
-            let a = data[idx + 3] as f32 / 255.0;
-            // Unpremultiply alpha
-            let (r, g, b) = if a > 0.001 {
-                (
-                    (data[idx] as f32 / a).min(255.0) as u8,
-                    (data[idx + 1] as f32 / a).min(255.0) as u8,
-                    (data[idx + 2] as f32 / a).min(255.0) as u8,
-                )
-            } else {
-                (0, 0, 0)
-            };
-            img.put_pixel(x, y, Rgb([r, g, b]));
-        }
-    }
-    img
+    let mut buf = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    write_pixmap_to_rgb(pm, &mut buf);
+    RgbImage::from_raw(w, h, buf).expect("rgb buffer size matches dimensions")
 }
 
 /// Convert an RGBA image to a tiny-skia Pixmap (premultiplied alpha).
@@ -1208,10 +1217,10 @@ fn draw_pre_battle_countdown(
 /// Keys correspond to the base name portion of `icon_frag_{key}.png` files
 /// in `gui/battle_hud/icon_frag/`.
 fn death_cause_icon_key(
-    cause: &wows_replays::analyzer::decoder::Recognized<wows_replays::analyzer::decoder::DeathCause>,
+    cause: Option<&wows_replays::analyzer::decoder::Recognized<wows_replays::analyzer::decoder::DeathCause>>,
 ) -> &'static str {
     use wows_replays::analyzer::decoder::DeathCause;
-    match cause.known() {
+    match cause.and_then(|c| c.known()) {
         Some(DeathCause::Artillery | DeathCause::ApShell | DeathCause::HeShell | DeathCause::CsShell) => "main_caliber",
         Some(DeathCause::Secondaries) => "atba",
         Some(DeathCause::Torpedo | DeathCause::AerialTorpedo) => "torpedo",
@@ -1258,14 +1267,18 @@ fn draw_kill_feed(
         let icon_y = y + (text_h - icon_size) / 2;
 
         // Get death cause icon key
-        let cause_key = death_cause_icon_key(&entry.cause);
+        let cause_key = death_cause_icon_key(entry.cause.as_ref());
         let has_cause_icon = death_cause_icons.contains_key(cause_key);
         let cause_w = if has_cause_icon { cause_icon_size } else { 0 } as u32;
 
         // Measure all text segments with CJK fallback support
         let killer_ship = entry.killer_ship_name.as_deref().unwrap_or("");
         let victim_ship = entry.victim_ship_name.as_deref().unwrap_or("");
-        let (killer_name_w, _) = text_size_fonts(fonts, 12.0, &entry.killer_name);
+        let (killer_name_w, _) = if !entry.killer_name.is_empty() {
+            text_size_fonts(fonts, 12.0, &entry.killer_name)
+        } else {
+            (0, 0)
+        };
         let (killer_ship_w, _) =
             if !killer_ship.is_empty() { text_size_fonts(fonts, 12.0, killer_ship) } else { (0, 0) };
         let (victim_name_w, _) = text_size_fonts(fonts, 12.0, &entry.victim_name);
@@ -1277,19 +1290,23 @@ fn draw_kill_feed(
             entry.killer_species.is_some() && ship_icons.contains_key(entry.killer_species.as_ref().unwrap());
         let has_victim_icon =
             entry.victim_species.is_some() && ship_icons.contains_key(entry.victim_species.as_ref().unwrap());
+        let has_killer = killer_name_w > 0 || has_killer_icon || killer_ship_w > 0;
 
         // Total width calculation:
         // killer_name [gap icon gap] killer_ship gap cause gap victim_name [gap icon gap] victim_ship
         let mut total_w = killer_name_w as i32;
         if has_killer_icon {
             total_w += gap + icon_size + gap;
-        } else if killer_ship_w > 0 {
+        } else if killer_ship_w > 0 && killer_name_w > 0 {
             total_w += gap;
         }
         if killer_ship_w > 0 {
             total_w += killer_ship_w as i32;
         }
-        total_w += gap * 2 + cause_w as i32 + gap * 2;
+        if has_killer {
+            total_w += gap * 2;
+        }
+        total_w += cause_w as i32 + gap * 2;
         total_w += victim_name_w as i32;
         if has_victim_icon {
             total_w += gap + icon_size + gap;
@@ -1308,8 +1325,10 @@ fn draw_kill_feed(
         let mut x = start_x + left_margin;
 
         // Killer name (team-colored)
-        draw_text_shadow_fonts(pm, entry.killer_color, x, y, fonts, 12.0, &entry.killer_name);
-        x += killer_name_w as i32;
+        if killer_name_w > 0 {
+            draw_text_shadow_fonts(pm, entry.killer_color, x, y, fonts, 12.0, &entry.killer_name);
+            x += killer_name_w as i32;
+        }
 
         // Killer ship icon (friendly=left, enemy=right)
         if has_killer_icon {
@@ -1317,7 +1336,7 @@ fn draw_kill_feed(
             let icon = &ship_icons[entry.killer_species.as_ref().unwrap()];
             draw_kill_feed_icon(pm, icon, x, icon_y, icon_size, entry.killer_color, !entry.killer_is_friendly);
             x += icon_size + gap;
-        } else if killer_ship_w > 0 {
+        } else if killer_ship_w > 0 && killer_name_w > 0 {
             x += gap;
         }
 
@@ -1328,7 +1347,9 @@ fn draw_kill_feed(
         }
 
         // Death cause icon (or fallback gap)
-        x += gap * 2;
+        if has_killer {
+            x += gap * 2;
+        }
         if let Some(cause_icon) = death_cause_icons.get(cause_key) {
             let cause_center_y = icon_y + cause_icon_size / 2;
             draw_icon(pm, cause_icon, (x + cause_icon_size / 2) as f32, cause_center_y as f32);
@@ -2112,6 +2133,11 @@ impl ImageTarget {
         pixmap_to_rgb(&self.canvas)
     }
 
+    /// Write the current frame as packed RGB bytes into `out`, reusing its capacity.
+    pub fn write_rgb_frame(&self, out: &mut Vec<u8>) {
+        write_pixmap_to_rgb(&self.canvas, out);
+    }
+
     /// Canvas dimensions.
     pub fn canvas_size(&self) -> (u32, u32) {
         (self.canvas.width(), self.canvas.height())
@@ -2120,7 +2146,7 @@ impl ImageTarget {
 
 impl RenderTarget for ImageTarget {
     fn begin_frame(&mut self) {
-        self.canvas = self.base_canvas.clone();
+        self.canvas.data_mut().copy_from_slice(self.base_canvas.data());
         self.placed_labels.clear();
         self.ship_label_bottoms.clear();
     }
@@ -3326,7 +3352,7 @@ impl RenderTarget for ImageTarget {
                             && self.ship_icons.contains_key(kill.killer_species.as_ref().unwrap());
                         let has_victim_icon = kill.victim_species.is_some()
                             && self.ship_icons.contains_key(kill.victim_species.as_ref().unwrap());
-                        let cause_key = death_cause_icon_key(&kill.cause);
+                        let cause_key = death_cause_icon_key(kill.cause.as_ref());
                         let has_cause_icon = self.death_cause_icons.contains_key(cause_key);
 
                         let mut icons_w = 0i32;
@@ -3364,8 +3390,18 @@ impl RenderTarget for ImageTarget {
                         cx += pw as i32;
 
                         // Killer name
-                        draw_text_shadow_fonts(&mut self.canvas, kill.killer_color, cx, ky, &self.fonts, kill_font_size, &killer_display);
-                        cx += kw as i32 + gap;
+                        if !kill.killer_name.is_empty() {
+                            draw_text_shadow_fonts(
+                                &mut self.canvas,
+                                kill.killer_color,
+                                cx,
+                                ky,
+                                &self.fonts,
+                                kill_font_size,
+                                &killer_display,
+                            );
+                            cx += kw as i32 + gap;
+                        }
 
                         // Killer ship icon
                         if has_killer_icon {
@@ -3797,11 +3833,13 @@ fn draw_inkpads_inline_feeds(
             let victim_short = truncate_to_fit_fonts(&kill.victim_name, (left_w / 2 - 16) as u32, fonts, font_size);
 
             let mut cx = kill_x;
-            draw_text_shadow_fonts(pm, kill.killer_color, cx, ky, fonts, font_size, &killer_short);
-            let (kw, _) = text_size_fonts(fonts, font_size, &killer_short);
-            cx += kw as i32 + 6;
+            if !killer_short.is_empty() {
+                draw_text_shadow_fonts(pm, kill.killer_color, cx, ky, fonts, font_size, &killer_short);
+                let (kw, _) = text_size_fonts(fonts, font_size, &killer_short);
+                cx += kw as i32 + 6;
+            }
 
-            let cause_key = death_cause_icon_key(&kill.cause);
+            let cause_key = death_cause_icon_key(kill.cause.as_ref());
             if let Some(cause_icon) = death_cause_icons.get(cause_key) {
                 draw_icon(pm, cause_icon, (cx + kill_icon_size / 2) as f32, (ky + kill_icon_size / 2) as f32);
                 cx += kill_icon_size + 6;

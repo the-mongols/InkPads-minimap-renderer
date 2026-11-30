@@ -4,9 +4,10 @@
 #[macro_use]
 mod variant_accessors;
 
-/// Utilities for resolving raw battle results arrays into named JSON objects.
-#[cfg(feature = "json")]
-pub mod battle_results;
+/// Shell ballistics: trajectory simulation, penetration, and the per-plate
+/// armor interaction chain.
+#[cfg(feature = "parsing")]
+pub mod ballistics;
 /// Per-version consumable id -> name tables recovered by static analysis of game scripts.
 #[cfg(feature = "parsing")]
 pub mod consumable_versions;
@@ -39,6 +40,8 @@ pub use wows_core::game_types;
 /// 3D model formats (geometry, visual, etc.)
 #[cfg(feature = "parsing")]
 pub mod models;
+/// Which battle types a performance rating applies to. Lives in `wows-core`.
+pub use wows_core::rating_scope;
 /// Generic wrapper for values that may or may not match a known variant.
 /// Lives in `wows-core`; re-exported here so existing `wowsunpack::recognized`
 /// paths keep working.

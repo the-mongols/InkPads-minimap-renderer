@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map::Entry;
 use std::io::Read;
 use std::io::Write;
 
@@ -13,6 +14,7 @@ use json::validation::USize64;
 use rootcause::Report;
 use thiserror::Error;
 
+use crate::game_params::ttx::armor_material::ArmorMaterial;
 use crate::game_params::types::ArmorMap;
 use crate::models::assets_bin::PrototypeDatabase;
 use crate::models::geometry::MergedGeometry;
@@ -23,8 +25,15 @@ use crate::models::terrain::Terrain;
 use crate::models::vertex_format;
 use crate::models::vertex_format::AttributeSemantic;
 use crate::models::vertex_format::VertexFormat;
+use crate::models::visual::RenderSet;
 use crate::models::visual::VisualPrototype;
 
+use super::hardpoint::mat4_linear_determinant;
+use super::material_alpha::AlphaMode;
+use super::part_group::PartGroup;
+use super::ship_parts::ShipPartKey;
+use super::surface_maps::GltfSurfacePngs;
+use super::surface_maps::SurfaceMapPaths;
 use super::texture;
 
 #[derive(Debug, Error)]
@@ -51,6 +60,8 @@ pub enum ExportError {
     Serialize(String),
     #[error("I/O error: {0}")]
     Io(String),
+    #[error("baked camo buffer is {pixels} bytes, which does not match {width}x{height}")]
+    BakedCamoDimensions { width: u32, height: u32, pixels: usize },
 }
 
 /// Decoded primitive data ready for glTF export.
@@ -114,9 +125,11 @@ pub fn export_glb(
     let mut bin_data: Vec<u8> = Vec::new();
     let mut gltf_primitives = Vec::new();
     let mut mat_cache = MaterialCache::new();
+    let mut image_cache = ImageCache::new();
 
     for prim in &primitives {
-        let gltf_prim = add_primitive_to_root(&mut root, &mut bin_data, prim, texture_set, &mut mat_cache)?;
+        let gltf_prim =
+            add_primitive_to_root(&mut root, &mut bin_data, prim, texture_set, &mut mat_cache, &mut image_cache)?;
         gltf_primitives.push(gltf_prim);
     }
 
@@ -229,7 +242,7 @@ pub struct MapEnvironment<'a> {
 pub struct MapMesh {
     /// Human-readable name (e.g. render set name or "Terrain").
     pub name: String,
-    /// Vertex positions (right-handed: Z negated).
+    /// Vertex positions, right-handed.
     pub positions: Vec<[f32; 3]>,
     /// Vertex normals (same length as positions).
     pub normals: Vec<[f32; 3]>,
@@ -239,12 +252,25 @@ pub struct MapMesh {
     pub indices: Vec<u32>,
     /// Index into [`MapScene::textures`] for the albedo texture, if any.
     pub albedo_texture: Option<usize>,
+    pub surface: MapSurfaceTextures,
     /// Base color factor (used when no texture). RGBA linear.
     pub base_color: [f32; 4],
     /// Alpha blending mode: false = opaque, true = blend.
     pub alpha_blend: bool,
     /// Alpha cutoff for mask mode (e.g. `Some(0.5)` for leaf transparency).
     pub alpha_cutoff: Option<f32>,
+}
+
+/// Indices into [`MapScene::textures`] of a mesh's glTF-encoded surface maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MapSurfaceTextures {
+    pub normal: Option<usize>,
+    pub metal_roughness: Option<usize>,
+}
+
+impl MapSurfaceTextures {
+    /// A mesh with no surface map.
+    pub const NONE: Self = Self { normal: None, metal_roughness: None };
 }
 
 /// A positioned model instance in the map.
@@ -264,7 +290,8 @@ pub struct MapScene {
     pub model_meshes: Vec<MapMesh>,
     /// Positioned model instances referencing `model_meshes` by range.
     pub model_instances: Vec<MapModelInstance>,
-    /// Shared albedo textures (PNG bytes). Meshes reference these by index.
+    /// Shared textures (PNG bytes): albedos and glTF-encoded surface maps.
+    /// Meshes reference these by index.
     pub textures: Vec<Vec<u8>>,
     /// Terrain mesh, if generated.
     pub terrain: Option<MapMesh>,
@@ -283,6 +310,7 @@ pub struct MapScene {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct MapMaterialKey {
     albedo_texture: Option<usize>,
+    surface: MapSurfaceTextures,
     base_color_bits: [u32; 4],
     alpha_blend: bool,
     alpha_cutoff_bits: Option<u32>,
@@ -320,7 +348,7 @@ pub struct BuildMapSceneParams<'a> {
     pub vfs: Option<&'a vfs::VfsPath>,
     pub env: &'a MapEnvironment<'a>,
     pub bounds: SpaceBounds,
-    pub max_texture_size: Option<u32>,
+    pub texture_lod: texture::TextureLod,
     pub vegetation: Option<&'a VegetationData>,
     pub vegetation_density: f32,
 }
@@ -335,7 +363,7 @@ pub fn build_map_scene(params: &BuildMapSceneParams<'_>) -> Result<MapScene, Rep
         vfs,
         env,
         ref bounds,
-        max_texture_size,
+        texture_lod,
         vegetation,
         vegetation_density,
     } = *params;
@@ -343,8 +371,10 @@ pub fn build_map_scene(params: &BuildMapSceneParams<'_>) -> Result<MapScene, Rep
 
     // Shared texture storage: each unique texture is stored once.
     let mut textures: Vec<Vec<u8>> = Vec::new();
-    // Cache: MFM full path → Option<texture index>
-    let mut texture_cache: HashMap<String, Option<usize>> = HashMap::new();
+    // Cache: MFM full path -> texture index and the alpha its material draws.
+    let mut texture_cache: HashMap<String, Option<(usize, AlphaMode)>> = HashMap::new();
+    // Cache: MFM full path -> its surface maps in `textures`.
+    let mut surface_cache: HashMap<String, MapSurfaceTextures> = HashMap::new();
 
     // Build path_id → model index map for instance lookups.
     let path_to_model: HashMap<u64, usize> = merged.models.iter().enumerate().map(|(i, r)| (r.path_id, i)).collect();
@@ -376,7 +406,7 @@ pub fn build_map_scene(params: &BuildMapSceneParams<'_>) -> Result<MapScene, Rep
         for prim in primitives {
             // Load texture on demand via full MFM path (deduplicated).
             // Falls back to TILEDLAND baking for terrain materials.
-            let albedo_texture = if let Some(vfs) = vfs
+            let albedo = if let Some(vfs) = vfs
                 && let Some(mfm_path) = &prim.mfm_full_path
             {
                 *texture_cache.entry(mfm_path.clone()).or_insert_with(|| {
@@ -386,16 +416,34 @@ pub fn build_map_scene(params: &BuildMapSceneParams<'_>) -> Result<MapScene, Rep
                         prim.mfm_path_id,
                         db,
                         self_id_index.as_ref(),
-                        max_texture_size,
+                        texture_lod,
                     )
-                    .map(|png_bytes| {
+                    .and_then(|albedo| {
+                        let png = albedo.to_png().ok()?;
                         let idx = textures.len();
-                        textures.push(png_bytes);
-                        idx
+                        textures.push(png);
+                        Some((idx, albedo.alpha))
                     })
                 })
             } else {
                 None
+            };
+            let alpha = albedo.map_or(AlphaMode::Opaque, |(_, alpha)| alpha);
+            let surface = match (vfs, db, &self_id_index, &prim.mfm_full_path) {
+                (Some(vfs), Some(db), Some(self_id_index), Some(mfm_path)) => {
+                    *surface_cache.entry(mfm_path.clone()).or_insert_with(|| {
+                        let paths = texture::parse_mfm_from_db(db, prim.mfm_path_id)
+                            .map_or(SurfaceMapPaths::NONE, |m| SurfaceMapPaths::of_material(&m, db, self_id_index));
+                        match paths.load(vfs, texture_lod).to_gltf_pngs() {
+                            Ok(pngs) => push_surface_pngs(&mut textures, pngs),
+                            Err(e) => {
+                                eprintln!("  Warning: failed to encode surface maps for {mfm_path}: {e}");
+                                MapSurfaceTextures::NONE
+                            }
+                        }
+                    })
+                }
+                _ => MapSurfaceTextures::NONE,
             };
 
             model_meshes.push(MapMesh {
@@ -404,10 +452,14 @@ pub fn build_map_scene(params: &BuildMapSceneParams<'_>) -> Result<MapScene, Rep
                 normals: prim.normals,
                 uvs: prim.uvs,
                 indices: prim.indices,
-                albedo_texture,
+                albedo_texture: albedo.map(|(idx, _)| idx),
+                surface,
                 base_color: [1.0, 1.0, 1.0, 1.0],
-                alpha_blend: false,
-                alpha_cutoff: None,
+                alpha_blend: alpha == AlphaMode::Blend,
+                alpha_cutoff: match alpha {
+                    AlphaMode::Mask { cutoff } => Some(cutoff),
+                    AlphaMode::Opaque | AlphaMode::Blend => None,
+                },
             });
         }
 
@@ -457,11 +509,11 @@ pub fn build_map_scene(params: &BuildMapSceneParams<'_>) -> Result<MapScene, Rep
                 if buf.is_empty() { None } else { Some(buf) }
             })();
             match dds_bytes {
-                Some(dds_bytes) => match texture::dds_to_png_resized(&dds_bytes, max_texture_size) {
+                Some(dds_bytes) => match texture::dds_to_png(&dds_bytes, texture_lod) {
                     Ok(mut png_bytes) => {
                         // Force alpha=255: the lightmap DDS stores shadow data in
                         // the alpha channel which causes terrain transparency in viewers.
-                        texture::force_png_opaque(&mut png_bytes);
+                        texture::apply_png_alpha(&mut png_bytes, AlphaMode::Opaque);
                         let idx = textures.len();
                         textures.push(png_bytes);
                         mesh.albedo_texture = Some(idx);
@@ -505,6 +557,7 @@ pub fn build_map_scene(params: &BuildMapSceneParams<'_>) -> Result<MapScene, Rep
                 uvs: species.mesh.uvs.clone(),
                 indices: species.mesh.indices.clone(),
                 albedo_texture,
+                surface: MapSurfaceTextures::NONE,
                 base_color: [1.0, 1.0, 1.0, 1.0],
                 alpha_blend: false,
                 alpha_cutoff: Some(0.5),
@@ -559,10 +612,12 @@ pub fn build_map_scene(params: &BuildMapSceneParams<'_>) -> Result<MapScene, Rep
         );
     }
 
-    let tex_tried = texture_cache.len();
-    let tex_loaded = textures.len();
+    let albedos_tried = texture_cache.len();
+    let albedos_loaded = texture_cache.values().filter(|albedo| albedo.is_some()).count();
+    let with_surface_maps = surface_cache.values().filter(|surface| **surface != MapSurfaceTextures::NONE).count();
     eprintln!(
-        "Map scene: {} model meshes, {} instances, {tex_loaded}/{tex_tried} textures loaded",
+        "Map scene: {} model meshes, {} instances, {albedos_loaded}/{albedos_tried} albedos and \
+         {with_surface_maps} materials' surface maps loaded",
         model_meshes.len(),
         model_instances.len(),
     );
@@ -582,6 +637,20 @@ pub fn build_map_scene(params: &BuildMapSceneParams<'_>) -> Result<MapScene, Rep
         bounds: bounds.clone(),
         vegetation_instances,
     })
+}
+
+/// Appends a material's glTF-encoded surface maps to the scene textures.
+fn push_surface_pngs(textures: &mut Vec<Vec<u8>>, pngs: GltfSurfacePngs) -> MapSurfaceTextures {
+    let mut push = |png: Option<Vec<u8>>| {
+        png.map(|png| {
+            textures.push(png);
+            textures.len() - 1
+        })
+    };
+    let normal = push(pngs.normal);
+    let metal_roughness = push(pngs.metal_roughness);
+
+    MapSurfaceTextures { normal, metal_roughness }
 }
 
 /// Generate a terrain mesh from the heightmap.
@@ -727,6 +796,7 @@ fn generate_terrain_mesh(cfg: &TerrainConfig<'_>) -> MapMesh {
         uvs,
         indices,
         albedo_texture: None,
+        surface: MapSurfaceTextures::NONE,
         base_color: [0.3, 0.35, 0.25, 1.0],
         alpha_blend: false,
         alpha_cutoff: None,
@@ -758,6 +828,7 @@ fn generate_water_mesh(cfg: &WaterConfig<'_>) -> MapMesh {
         uvs,
         indices,
         albedo_texture: None,
+        surface: MapSurfaceTextures::NONE,
         base_color: [0.1, 0.3, 0.5, 0.85],
         alpha_blend: true,
         alpha_cutoff: None,
@@ -1166,22 +1237,25 @@ fn build_map_mesh_primitive(
         attributes.insert(Valid(json::mesh::Semantic::TexCoords(0)), uv);
     }
 
-    // Material: deduplicate by (texture index, base color, alpha blend, alpha cutoff).
+    // Material: deduplicate by (textures, base color, alpha blend, alpha cutoff).
     // Encode base_color as [u32; 4] for HashMap key (f32 isn't Hash).
     let mat_key = MapMaterialKey {
         albedo_texture: mesh.albedo_texture,
+        surface: mesh.surface,
         base_color_bits: mesh.base_color.map(|c| c.to_bits()),
         alpha_blend: mesh.alpha_blend,
         alpha_cutoff_bits: mesh.alpha_cutoff.map(|c| c.to_bits()),
     };
 
     let material = *mat_cache.entry(mat_key).or_insert_with(|| {
-        if let Some(tex_idx) = mesh.albedo_texture
+        let material = if let Some(tex_idx) = mesh.albedo_texture
             && let Some(&gltf_tex) = gltf_texture_cache.get(&tex_idx)
         {
             // Textured material: reference the shared glTF Texture.
             let (alpha_mode, alpha_cutoff_val, double_sided) = if let Some(cutoff) = mesh.alpha_cutoff {
                 (Valid(json::material::AlphaMode::Mask), Some(json::material::AlphaCutoff(cutoff)), true)
+            } else if mesh.alpha_blend {
+                (Valid(json::material::AlphaMode::Blend), None, true)
             } else {
                 (Valid(json::material::AlphaMode::Opaque), None, false)
             };
@@ -1221,7 +1295,16 @@ fn build_map_mesh_primitive(
                 },
                 ..Default::default()
             })
-        }
+        };
+        let shared = |index: Option<usize>| index.and_then(|index| gltf_texture_cache.get(&index).copied());
+        set_material_surface_textures(
+            root,
+            material,
+            shared(mesh.surface.normal),
+            shared(mesh.surface.metal_roughness),
+        );
+
+        material
     });
 
     json::mesh::Primitive {
@@ -1260,6 +1343,7 @@ pub fn export_merged_models_glb(
 
     let mut bin_data: Vec<u8> = Vec::new();
     let mut mat_cache = MaterialCache::new();
+    let mut image_cache = ImageCache::new();
     let empty_textures = TextureSet::empty();
     let mut scene_nodes = Vec::new();
     let mut exported = 0usize;
@@ -1277,7 +1361,8 @@ pub fn export_merged_models_glb(
     let build_mesh = |model_idx: usize,
                       root: &mut json::Root,
                       bin_data: &mut Vec<u8>,
-                      mat_cache: &mut MaterialCache|
+                      mat_cache: &mut MaterialCache,
+                      image_cache: &mut ImageCache|
      -> Result<Option<json::Index<json::Mesh>>, Report<ExportError>> {
         let record = &merged.models[model_idx];
         let vp = &record.visual_proto;
@@ -1301,7 +1386,7 @@ pub fn export_merged_models_glb(
 
         let mut gltf_primitives = Vec::new();
         for prim in &primitives {
-            let gltf_prim = add_primitive_to_root(root, bin_data, prim, &empty_textures, mat_cache)?;
+            let gltf_prim = add_primitive_to_root(root, bin_data, prim, &empty_textures, mat_cache, image_cache)?;
             gltf_primitives.push(gltf_prim);
         }
 
@@ -1327,7 +1412,7 @@ pub fn export_merged_models_glb(
             let mesh = if let Some(&cached) = mesh_cache.get(&model_idx) {
                 cached
             } else {
-                match build_mesh(model_idx, &mut root, &mut bin_data, &mut mat_cache)? {
+                match build_mesh(model_idx, &mut root, &mut bin_data, &mut mat_cache, &mut image_cache)? {
                     Some(m) => {
                         mesh_cache.insert(model_idx, m);
                         m
@@ -1350,7 +1435,7 @@ pub fn export_merged_models_glb(
     } else {
         // Prototype mode: one node per model at origin (no transforms).
         for (i, _record) in merged.models.iter().enumerate() {
-            let Some(mesh) = build_mesh(i, &mut root, &mut bin_data, &mut mat_cache)? else {
+            let Some(mesh) = build_mesh(i, &mut root, &mut bin_data, &mut mat_cache, &mut image_cache)? else {
                 continue;
             };
 
@@ -1411,7 +1496,8 @@ pub fn export_merged_models_glb(
 ///
 /// Pairs `vertices_mapping[i]` with `indices_mapping[i]` by array index. Each
 /// pair becomes a separate glTF primitive. No material names, textures, or LOD
-/// filtering are available without the visual.
+/// filtering are available without the visual, nor the blend bones that show
+/// a skinned mesh is stored reflected, so every mesh is taken as left-handed.
 pub fn export_geometry_raw(geometry: &MergedGeometry, writer: &mut impl Write) -> Result<(), Report<ExportError>> {
     let pair_count = geometry.vertices_mapping.len().min(geometry.indices_mapping.len());
 
@@ -1512,16 +1598,17 @@ pub fn export_geometry_raw(geometry: &MergedGeometry, writer: &mut impl Write) -
         let idx_slice = &decoded_indices[idx_start..idx_end];
 
         // Parse indices as u32.
-        let indices: Vec<u32> = match index_size {
-            2 => idx_slice.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as u32).collect(),
-            4 => idx_slice.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+        let mut indices: Vec<u32> = match index_size {
+            2 => idx_slice.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) as u32).collect(),
+            4 => idx_slice.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect(),
             _ => {
                 eprintln!("Warning: primitive {i}: unsupported index size {index_size}, skipping");
                 continue;
             }
         };
 
-        let verts = unpack_vertices(vert_slice, stride, &format);
+        let verts = unpack_vertices(vert_slice, stride, &format, VertexHandedness::Left);
+        wind_counterclockwise(&mut indices);
 
         // Build a DecodedPrimitive for reuse with add_primitive_to_root.
         let prim = DecodedPrimitive {
@@ -1537,7 +1624,9 @@ pub fn export_geometry_raw(geometry: &MergedGeometry, writer: &mut impl Write) -
 
         let empty_textures = TextureSet::empty();
         let mut mat_cache = MaterialCache::new();
-        let gltf_prim = add_primitive_to_root(&mut root, &mut bin_data, &prim, &empty_textures, &mut mat_cache)?;
+        let mut image_cache = ImageCache::new();
+        let gltf_prim =
+            add_primitive_to_root(&mut root, &mut bin_data, &prim, &empty_textures, &mut mat_cache, &mut image_cache)?;
         gltf_primitives.push(gltf_prim);
     }
 
@@ -1600,13 +1689,15 @@ pub fn export_geometry_raw(geometry: &MergedGeometry, writer: &mut impl Write) -
 /// BigWorld ship visuals contain both intact and damaged geometry in the same
 /// file. Crack geometry (`_crack_`) shows jagged fracture edges for the damaged
 /// state, while patch geometry (`_patch_`) covers those seams when intact.
-/// The `_hide` geometry is context-dependent and hidden by default.
-const INTACT_EXCLUDE: &[&str] = &["_crack_", "_hide"];
+/// The `_hide` geometry is close-up detail (boats, davits, fittings) that the
+/// engine shows in the near LODs and removes when the section is destroyed, so
+/// it belongs in the intact model and is only dropped in the damaged state.
+pub(crate) const INTACT_EXCLUDE: &[&str] = &["_crack_"];
 
 /// Render set name substrings to exclude for damaged-state export.
 ///
 /// In the damaged state, patch geometry is hidden and crack geometry is shown.
-const DAMAGED_EXCLUDE: &[&str] = &["_patch_", "_hide"];
+pub(crate) const DAMAGED_EXCLUDE: &[&str] = &["_patch_", "_hide"];
 
 /// Collect and decode all render set primitives for a given LOD.
 ///
@@ -1730,9 +1821,9 @@ fn collect_primitives(
         let idx_slice = &decoded_indices[idx_start..idx_end];
 
         // Parse indices as u32.
-        let indices: Vec<u32> = match index_size {
-            2 => idx_slice.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as u32).collect(),
-            4 => idx_slice.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+        let mut indices: Vec<u32> = match index_size {
+            2 => idx_slice.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) as u32).collect(),
+            4 => idx_slice.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect(),
             _ => {
                 return Err(Report::new(ExportError::IndexDecode(format!("unsupported index size: {index_size}"))));
             }
@@ -1742,11 +1833,14 @@ fn collect_primitives(
         // (items_offset is applied when extracting the vertex slice).
 
         // Unpack vertex attributes.
-        let mut verts = unpack_vertices(vert_slice, stride, &format);
+        let handedness = VertexHandedness::of_render_set(visual, rs);
+        let mut verts = unpack_vertices(vert_slice, stride, &format, handedness);
+        wind_counterclockwise(&mut indices);
+        place_on_node(visual, rs, &mut verts, &mut indices);
 
         // Apply per-vertex barrel pitch rotation if configured.
         if let Some(bp) = barrel_pitch {
-            apply_barrel_pitch(&mut verts.positions, &mut verts.normals, vert_slice, stride, &format, bp);
+            apply_barrel_pitch(&mut verts.positions, &mut verts.normals, vert_slice, stride, &format, bp, handedness);
         }
 
         // Material name for this render set.
@@ -1787,14 +1881,189 @@ fn collect_primitives(
     Ok(result)
 }
 
+/// Vertex/index totals and the distinct MFM stems reached, for one sub-model
+/// at one LoD. Produced by `primitive_summary_from_metadata` in production
+/// (reads mapping metadata only, no decode) and by the `#[cfg(test)]`
+/// `primitive_summary` (a `collect_primitives` decode pass), which exists
+/// solely to prove the two agree.
+///
+/// A stem whose only render sets are excluded (e.g. `_crack_` in an intact
+/// export) is absent from `mfm_stems`: it never reaches
+/// [`add_primitive_to_root`], which creates a material (and pays for its
+/// texture) lazily per surviving primitive. Pricing every stem
+/// `collect_mfm_info` finds, unconditionally, would charge for textures the
+/// export never embeds.
+///
+/// Counts and stems are produced together, not by two separate passes, so a
+/// caller pricing many instances of a shared model (`ShipModelContext::
+/// model_summary`) only pays for this once per unique model.
+pub(crate) struct PrimitiveSummary {
+    pub counts: super::size_estimate::MeshCounts,
+    pub mfm_stems: HashSet<String>,
+}
+
+/// Decode-based counterpart to [`primitive_summary_from_metadata`], kept only
+/// to prove the metadata path counts identically (see
+/// `ship::tests::metadata_counting_matches_decode_based_counting`).
+/// `ShipModelContext::model_summary` no longer calls this in production: it
+/// paid for a meshopt decode of every vertex/index buffer purely to take
+/// `.len()`, when the mapping metadata already carries the counts.
+#[cfg(test)]
+pub(crate) fn primitive_summary(
+    visual: &VisualPrototype,
+    geometry: &MergedGeometry,
+    db: &PrototypeDatabase<'_>,
+    self_id_index: &HashMap<u64, usize>,
+    lod: &crate::models::visual::Lod,
+    damaged: bool,
+) -> Result<PrimitiveSummary, Report<ExportError>> {
+    let prims = collect_primitives(visual, geometry, Some(db), Some(self_id_index), lod, damaged, None)?;
+    let counts = super::size_estimate::MeshCounts {
+        vertices: prims.iter().map(|p| p.positions.len() as u64).sum(),
+        indices: prims.iter().map(|p| p.indices.len() as u64).sum(),
+    };
+    let mfm_stems = prims.into_iter().filter_map(|p| p.mfm_stem).collect();
+    Ok(PrimitiveSummary { counts, mfm_stems })
+}
+
+/// Metadata-only counterpart to `primitive_summary` (the `#[cfg(test)]`
+/// decode-based path -- not an intra-doc link, since that item does not
+/// exist outside `cfg(test)` and a link to it would resolve to nothing under
+/// `cargo doc`): takes vertex/index counts straight from the mapping
+/// metadata (`items_count`) and reads the vertex format by name, without
+/// decoding any buffer. Mirrors `collect_primitives`'s render-set resolution
+/// and exclusion filter exactly, including the one quirk that affects
+/// counting: `unpack_vertices` only pushes a position per vertex when the
+/// format carries a Position attribute, so a render set without one
+/// contributes zero vertices, not `items_count`. Proven to count identically
+/// to the decode-based path by
+/// `ship::tests::metadata_counting_matches_decode_based_counting`.
+///
+/// Unlike the decode path, this cannot fail on a malformed vertex/index
+/// buffer (it never reads the buffer contents, only the mapping metadata
+/// around it), so a corrupt buffer that would make `collect_primitives`
+/// error now yields a count that includes geometry the real export will
+/// still fail on, rather than no size line at all. Acceptable for a
+/// best-effort estimate -- the export itself is the source of truth and
+/// still fails loudly -- but worth knowing.
+pub(crate) fn primitive_summary_from_metadata(
+    visual: &VisualPrototype,
+    geometry: &MergedGeometry,
+    db: &PrototypeDatabase<'_>,
+    self_id_index: &HashMap<u64, usize>,
+    lod: &crate::models::visual::Lod,
+    damaged: bool,
+) -> Result<PrimitiveSummary, Report<ExportError>> {
+    let mut counts = super::size_estimate::MeshCounts { vertices: 0, indices: 0 };
+    let mut mfm_stems = HashSet::new();
+    let exclude = if damaged { DAMAGED_EXCLUDE } else { INTACT_EXCLUDE };
+
+    for &rs_name_id in &lod.render_set_names {
+        let rs = visual
+            .render_sets
+            .iter()
+            .find(|rs| rs.name_id == rs_name_id)
+            .ok_or_else(|| Report::new(ExportError::RenderSetNotFound(rs_name_id)))?;
+
+        if let Some(rs_name) = db.strings.get_string_by_id(rs_name_id)
+            && exclude.iter().any(|sub| rs_name.contains(sub))
+        {
+            continue;
+        }
+
+        let vert_mapping = geometry
+            .vertices_mapping
+            .iter()
+            .find(|m| m.mapping_id == rs.vertices_mapping_id)
+            .ok_or_else(|| Report::new(ExportError::VerticesMappingNotFound { id: rs.vertices_mapping_id }))?;
+        let idx_mapping = geometry
+            .indices_mapping
+            .iter()
+            .find(|m| m.mapping_id == rs.indices_mapping_id)
+            .ok_or_else(|| Report::new(ExportError::IndicesMappingNotFound { id: rs.indices_mapping_id }))?;
+
+        let vbuf_idx = vert_mapping.merged_buffer_index as usize;
+        let vert_proto = geometry.merged_vertices.get(vbuf_idx).ok_or_else(|| {
+            Report::new(ExportError::BufferIndexOutOfRange { index: vbuf_idx, count: geometry.merged_vertices.len() })
+        })?;
+        let ibuf_idx = idx_mapping.merged_buffer_index as usize;
+        if ibuf_idx >= geometry.merged_indices.len() {
+            return Err(Report::new(ExportError::BufferIndexOutOfRange {
+                index: ibuf_idx,
+                count: geometry.merged_indices.len(),
+            }));
+        }
+
+        // `unpack_vertices` only pushes a position when the format carries
+        // one, so a Position-less render set contributes zero vertices to
+        // `positions.len()` on the decode path even though `items_count` is
+        // nonzero. Mirror that here or the counts can diverge.
+        let format = vertex_format::parse_vertex_format(&vert_proto.format_name);
+        if format.attributes.iter().any(|a| a.semantic == AttributeSemantic::Position) {
+            counts.vertices += vert_mapping.items_count as u64;
+        }
+        counts.indices += idx_mapping.items_count as u64;
+
+        if rs.material_mfm_path_id != 0
+            && let Some(&idx) = self_id_index.get(&rs.material_mfm_path_id)
+        {
+            let leaf = &db.paths_storage[idx].name;
+            mfm_stems.insert(leaf.strip_suffix(".mfm").unwrap_or(leaf).to_string());
+        }
+    }
+
+    Ok(PrimitiveSummary { counts, mfm_stems })
+}
+
+/// The handedness a render set stores its vertices in. Static meshes are
+/// left-handed like the engine. A skinned mesh whose blend bones reflect it
+/// at rest is stored mirrored, which is already the right-handed shape the
+/// engine draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VertexHandedness {
+    Left,
+    Right,
+}
+
+impl VertexHandedness {
+    /// The handedness of `rs`, from the rest transform of its first blend
+    /// bone. A bone the skeleton does not hold reflects nothing.
+    fn of_render_set(visual: &VisualPrototype, rs: &RenderSet) -> Self {
+        if !rs.skinned {
+            return Self::Left;
+        }
+
+        let reflected = rs
+            .node_name_ids
+            .first()
+            .and_then(|&name_id| visual.find_node_index_by_name_id(name_id))
+            .and_then(|node| visual.node_world_matrix(node))
+            .is_some_and(|rest| mat4_linear_determinant(&rest) < 0.0);
+        if reflected { Self::Right } else { Self::Left }
+    }
+
+    /// A stored position or normal in right-handed coordinates.
+    fn to_right_handed(self, [x, y, z]: [f32; 3]) -> [f32; 3] {
+        match self {
+            Self::Left => [x, y, -z],
+            Self::Right => [x, y, z],
+        }
+    }
+}
+
 struct UnpackedVertices {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
 }
 
-/// Unpack vertex data into separate position, normal, and UV arrays.
-fn unpack_vertices(data: &[u8], stride: usize, format: &VertexFormat) -> UnpackedVertices {
+/// Unpack vertex data into separate right-handed position, normal, and UV arrays.
+fn unpack_vertices(
+    data: &[u8],
+    stride: usize,
+    format: &VertexFormat,
+    handedness: VertexHandedness,
+) -> UnpackedVertices {
     let count = data.len() / stride;
     let mut positions = Vec::with_capacity(count);
     let mut normals = Vec::with_capacity(count);
@@ -1814,17 +2083,14 @@ fn unpack_vertices(data: &[u8], stride: usize, format: &VertexFormat) -> Unpacke
             let x = f32::from_le_bytes(data[off..off + 4].try_into().unwrap());
             let y = f32::from_le_bytes(data[off + 4..off + 8].try_into().unwrap());
             let z = f32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap());
-            // Negate Z: converts left-handed (BigWorld) to right-handed (glTF).
-            // This implicitly reverses triangle winding and flips normals consistently.
-            positions.push([x, y, -z]);
+            positions.push(handedness.to_right_handed([x, y, z]));
         }
 
-        // Normal: packed 4 bytes — negate Z to match position space.
+        // Normal: packed 4 bytes.
         if let Some(attr) = norm_attr {
             let off = base + attr.offset;
             let packed = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
-            let [nx, ny, nz] = vertex_format::unpack_normal(packed);
-            normals.push([nx, ny, -nz]);
+            normals.push(handedness.to_right_handed(vertex_format::unpack_normal(packed)));
         }
 
         // UV: packed 4 bytes (2 x float16)
@@ -1863,6 +2129,7 @@ fn apply_barrel_pitch(
     stride: usize,
     format: &VertexFormat,
     bp: &BarrelPitch,
+    handedness: VertexHandedness,
 ) {
     use crate::models::vertex_format::AttributeSemantic;
 
@@ -1871,7 +2138,12 @@ fn apply_barrel_pitch(
         return; // No bone data — can't split
     };
 
-    let m = &bp.pitch_matrix;
+    // The pitch matrix acts on Z-negated vertices; right-handed ones are not negated.
+    let m = match handedness {
+        VertexHandedness::Left => bp.pitch_matrix,
+        VertexHandedness::Right => negate_z_transform(bp.pitch_matrix),
+    };
+
     let count = positions.len();
     for i in 0..count {
         let base = i * stride;
@@ -1900,6 +2172,83 @@ fn apply_barrel_pitch(
     }
 }
 
+/// Swaps two corners of every triangle. Stored triangles wind clockwise seen
+/// from outside once their vertices are right-handed; glTF and the viewer take
+/// counterclockwise as the front face.
+fn wind_counterclockwise(indices: &mut [u32]) {
+    for triangle in indices.as_chunks_mut::<3>().0 {
+        triangle.swap(1, 2);
+    }
+}
+
+/// Moves a static render set from the space of the node it is bound to into
+/// the visual's. Static render sets are stored relative to their node (an
+/// aircraft's propeller disc sits at the origin of its `disc` node, below
+/// `propeller_mod`; a director exported in centimetres carries a 0.01 scale
+/// on its node). Skinned render sets are stored in the visual's space.
+/// `verts` are right-handed and `indices` counterclockwise on entry.
+fn place_on_node(visual: &VisualPrototype, rs: &RenderSet, verts: &mut UnpackedVertices, indices: &mut [u32]) {
+    const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+    if rs.skinned {
+        return;
+    }
+    let world = rs
+        .node_name_ids
+        .first()
+        .and_then(|&name_id| visual.find_node_index_by_name_id(name_id))
+        .and_then(|node| visual.node_world_matrix(node));
+    let Some(world) = world.filter(|world| *world != IDENTITY) else {
+        return;
+    };
+
+    let m = negate_z_transform(world);
+    for position in &mut verts.positions {
+        let [x, y, z] = *position;
+        *position = [
+            m[0] * x + m[4] * y + m[8] * z + m[12],
+            m[1] * x + m[5] * y + m[9] * z + m[13],
+            m[2] * x + m[6] * y + m[10] * z + m[14],
+        ];
+    }
+
+    // Normals take the cofactor matrix, the inverse transpose scaled by the
+    // determinant; the determinant's sign is put back before normalizing.
+    let determinant = mat4_linear_determinant(&m);
+    let sign = determinant.signum();
+    let cofactor = [
+        [m[5] * m[10] - m[9] * m[6], m[9] * m[2] - m[1] * m[10], m[1] * m[6] - m[5] * m[2]],
+        [m[8] * m[6] - m[4] * m[10], m[0] * m[10] - m[8] * m[2], m[4] * m[2] - m[0] * m[6]],
+        [m[4] * m[9] - m[8] * m[5], m[8] * m[1] - m[0] * m[9], m[0] * m[5] - m[4] * m[1]],
+    ];
+    for normal in &mut verts.normals {
+        let n = *normal;
+        let transformed = cofactor.map(|row| sign * (row[0] * n[0] + row[1] * n[1] + row[2] * n[2]));
+        let length = transformed.iter().map(|c| c * c).sum::<f32>().sqrt();
+        if length > 0.0 {
+            *normal = transformed.map(|c| c / length);
+        }
+    }
+
+    // A reflecting node turns the triangles over.
+    if determinant < 0.0 {
+        wind_counterclockwise(indices);
+    }
+}
+
+/// Where a camo scheme came from, for UI grouping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CamoOrigin {
+    /// The ship's own permanent camo (permoflage/skin).
+    ShipSpecific,
+    /// Universal tile camo (MSkin + isTileflage), available to all ships.
+    Universal,
+    /// Expendable Camouflage-species camo, available to all ships.
+    Expendable,
+    /// Discovered by the legacy VFS filename scan.
+    LegacyScan,
+}
+
 /// All texture data for a ship export: base albedo + camouflage variants.
 pub struct TextureSet {
     /// Base albedo PNGs keyed by MFM stem — the default ship appearance.
@@ -1910,11 +2259,27 @@ pub struct TextureSet {
     /// UV scale/offset for tiled camo schemes. Key = `(scheme_index, mfm_stem)`.
     /// Only present for tiled camos; non-tiled camos use default UVs.
     pub tiled_uv_transforms: HashMap<(usize, String), [f32; 4]>,
+    /// UV scale/offset for a baked tiled camo, by MFM stem. A baked camo has no
+    /// variant material to carry `KHR_texture_transform`, so it rides the default.
+    pub base_uv_transforms: HashMap<String, [f32; 4]>,
+    /// The alpha mode of each base albedo whose material tests or blends
+    /// alpha, by MFM stem. A stem not listed draws opaque.
+    pub base_alpha: HashMap<String, AlphaMode>,
+    /// Normal and metallic-roughness maps in glTF's channel layout, by MFM
+    /// stem. Camo variants share them with the base material.
+    pub base_surface: HashMap<String, GltfSurfacePngs>,
 }
 
 impl TextureSet {
     pub fn empty() -> Self {
-        Self { base: HashMap::new(), camo_schemes: Vec::new(), tiled_uv_transforms: HashMap::new() }
+        Self {
+            base: HashMap::new(),
+            camo_schemes: Vec::new(),
+            tiled_uv_transforms: HashMap::new(),
+            base_uv_transforms: HashMap::new(),
+            base_alpha: HashMap::new(),
+            base_surface: HashMap::new(),
+        }
     }
 }
 
@@ -1938,43 +2303,88 @@ impl MaterialCache {
     }
 }
 
-/// Embed a PNG image in the glTF binary buffer and create a textured material.
-/// Returns the material index.
+/// Deduplicates embedded images by content. The same texture path backs many
+/// parts, and every camo scheme repeats that, so without this the identical PNG
+/// is embedded once per part per scheme. Keyed by a content hash rather than the
+/// bytes themselves: the `TextureSet` already owns the bytes for the whole export,
+/// so keying by an owned `Vec<u8>` copy would hold a second copy of every distinct
+/// PNG in RAM alongside it. `ImageContentKey` pairs a 64-bit hash with the byte
+/// length; both would have to collide for two distinct PNGs to be merged, which
+/// is not a practical risk at the few-hundred-image scale one export handles
+/// (birthday bound on a 64-bit space), and the cache does not outlive the export
+/// that built it.
+struct ImageCache {
+    images: HashMap<ImageContentKey, json::Index<json::Image>>,
+}
+
+impl ImageCache {
+    fn new() -> Self {
+        Self { images: HashMap::new() }
+    }
+}
+
+/// A cheap stand-in for a PNG's bytes, used only as an [`ImageCache`] key.
+/// `DefaultHasher` (SipHash) is not guaranteed stable across Rust releases,
+/// which is irrelevant here: the key never leaves the process and never
+/// outlives the single export that computed it.
+#[derive(PartialEq, Eq, Hash)]
+struct ImageContentKey {
+    hash: u64,
+    len: usize,
+}
+
+impl ImageContentKey {
+    fn new(bytes: &[u8]) -> Self {
+        use std::hash::Hash;
+        use std::hash::Hasher;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        Self { hash: hasher.finish(), len: bytes.len() }
+    }
+}
+
+/// Embed a PNG image in the glTF binary buffer and create a texture sampling it.
 ///
-/// `uv_transform` is an optional `[scale_x, scale_y, offset_x, offset_y]` applied
-/// via `KHR_texture_transform` for tiled camouflage textures.
-fn create_textured_material(
+/// Images are deduplicated by content via `image_cache`: a byte-identical PNG
+/// is embedded once and reused across parts and camo schemes.
+fn embed_png_texture(
     root: &mut json::Root,
     bin_data: &mut Vec<u8>,
+    image_cache: &mut ImageCache,
     png_bytes: &[u8],
-    material_name: &str,
     image_name: Option<String>,
-    uv_transform: Option<[f32; 4]>,
-) -> json::Index<json::Material> {
-    let byte_offset = bin_data.len();
-    bin_data.extend_from_slice(png_bytes);
-    pad_to_4(bin_data);
-    let byte_length = png_bytes.len();
+) -> json::Index<json::Texture> {
+    let key = ImageContentKey::new(png_bytes);
+    let image = match image_cache.images.get(&key) {
+        Some(existing) => *existing,
+        None => {
+            let byte_offset = bin_data.len();
+            bin_data.extend_from_slice(png_bytes);
+            pad_to_4(bin_data);
 
-    let bv = root.push(json::buffer::View {
-        buffer: json::Index::new(0),
-        byte_length: USize64::from(byte_length),
-        byte_offset: Some(USize64::from(byte_offset)),
-        byte_stride: None,
-        target: None,
-        name: None,
-        extensions: Default::default(),
-        extras: Default::default(),
-    });
+            let bv = root.push(json::buffer::View {
+                buffer: json::Index::new(0),
+                byte_length: USize64::from(png_bytes.len()),
+                byte_offset: Some(USize64::from(byte_offset)),
+                byte_stride: None,
+                target: None,
+                name: None,
+                extensions: Default::default(),
+                extras: Default::default(),
+            });
 
-    let image = root.push(json::Image {
-        buffer_view: Some(bv),
-        mime_type: Some(json::image::MimeType("image/png".to_string())),
-        uri: None,
-        name: image_name,
-        extensions: Default::default(),
-        extras: Default::default(),
-    });
+            let image = root.push(json::Image {
+                buffer_view: Some(bv),
+                mime_type: Some(json::image::MimeType("image/png".to_string())),
+                uri: None,
+                name: image_name,
+                extensions: Default::default(),
+                extras: Default::default(),
+            });
+            image_cache.images.insert(key, image);
+            image
+        }
+    };
 
     let sampler = root.push(json::texture::Sampler {
         mag_filter: Some(Valid(json::texture::MagFilter::Linear)),
@@ -1986,13 +2396,32 @@ fn create_textured_material(
         extras: Default::default(),
     });
 
-    let texture = root.push(json::Texture {
+    root.push(json::Texture {
         source: image,
         sampler: Some(sampler),
         name: None,
         extensions: Default::default(),
         extras: Default::default(),
-    });
+    })
+}
+
+/// Embed a PNG image (see [`embed_png_texture`]) and create a material with it
+/// as the base color. Returns the material index.
+///
+/// `uv_transform` is an optional `[scale_x, scale_y, offset_x, offset_y]` applied
+/// via `KHR_texture_transform` for tiled camouflage textures. Because the transform
+/// lives on the glTF texture (not the image), a shared image still gets its own
+/// texture per distinct transform.
+fn create_textured_material(
+    root: &mut json::Root,
+    bin_data: &mut Vec<u8>,
+    image_cache: &mut ImageCache,
+    png_bytes: &[u8],
+    material_name: &str,
+    image_name: Option<String>,
+    uv_transform: Option<[f32; 4]>,
+) -> json::Index<json::Material> {
+    let texture = embed_png_texture(root, bin_data, image_cache, png_bytes, image_name);
 
     let tex_transform_ext = uv_transform.map(|t| json::extensions::texture::Info {
         texture_transform: Some(json::extensions::texture::TextureTransform {
@@ -2017,6 +2446,64 @@ fn create_textured_material(
     })
 }
 
+/// Sets `material`'s glTF alpha mode. A tested or blended material is drawn
+/// from both sides, as the game draws propeller discs, glass and nets.
+fn set_material_alpha(root: &mut json::Root, material: json::Index<json::Material>, alpha: AlphaMode) {
+    let material = &mut root.materials[material.value()];
+    let (mode, cutoff) = match alpha {
+        AlphaMode::Opaque => (json::material::AlphaMode::Opaque, None),
+        AlphaMode::Mask { cutoff } => (json::material::AlphaMode::Mask, Some(json::material::AlphaCutoff(cutoff))),
+        AlphaMode::Blend => (json::material::AlphaMode::Blend, None),
+    };
+    material.alpha_mode = Valid(mode);
+    material.alpha_cutoff = cutoff;
+    material.double_sided = alpha != AlphaMode::Opaque;
+}
+
+/// Embeds a stem's glTF-encoded surface maps and sets them on `material`.
+fn set_material_surface_pngs(
+    root: &mut json::Root,
+    bin_data: &mut Vec<u8>,
+    image_cache: &mut ImageCache,
+    material: json::Index<json::Material>,
+    pngs: &GltfSurfacePngs,
+    stem: &str,
+) {
+    let normal =
+        pngs.normal.as_ref().map(|png| embed_png_texture(root, bin_data, image_cache, png, Some(format!("{stem}_n"))));
+    let metal_roughness = pngs
+        .metal_roughness
+        .as_ref()
+        .map(|png| embed_png_texture(root, bin_data, image_cache, png, Some(format!("{stem}_mr"))));
+
+    set_material_surface_textures(root, material, normal, metal_roughness);
+}
+
+/// Sets `material`'s normal and metallic-roughness textures. The metallic
+/// and roughness factors stay at their default of one, so the texture alone
+/// decides both.
+fn set_material_surface_textures(
+    root: &mut json::Root,
+    material: json::Index<json::Material>,
+    normal: Option<json::Index<json::Texture>>,
+    metal_roughness: Option<json::Index<json::Texture>>,
+) {
+    let material = &mut root.materials[material.value()];
+    if let Some(index) = normal {
+        material.normal_texture = Some(json::material::NormalTexture {
+            index,
+            scale: 1.0,
+            tex_coord: 0,
+            extensions: Default::default(),
+            extras: Default::default(),
+        });
+    }
+    if let Some(index) = metal_roughness {
+        material.pbr_metallic_roughness.metallic_roughness_texture =
+            Some(json::texture::Info { index, tex_coord: 0, extensions: None, extras: Default::default() });
+    }
+}
+
 /// Create an untextured material.
 fn create_untextured_material(root: &mut json::Root, material_name: &str) -> json::Index<json::Material> {
     root.push(json::Material { name: Some(material_name.to_string()), ..Default::default() })
@@ -2030,6 +2517,7 @@ fn add_primitive_to_root(
     prim: &DecodedPrimitive,
     texture_set: &TextureSet,
     mat_cache: &mut MaterialCache,
+    image_cache: &mut ImageCache,
 ) -> Result<json::mesh::Primitive, Report<ExportError>> {
     let mut attributes = BTreeMap::new();
 
@@ -2206,9 +2694,25 @@ fn add_primitive_to_root(
     let cache_key = prim.mfm_stem.clone().unwrap_or_else(|| prim.material_name.clone());
 
     if !mat_cache.materials.contains_key(&cache_key) {
-        // Create the default material (base albedo or untextured).
-        let default_mat = if let Some(png_bytes) = prim.mfm_stem.as_ref().and_then(|stem| texture_set.base.get(stem)) {
-            create_textured_material(root, bin_data, png_bytes, &prim.material_name, prim.mfm_stem.clone(), None)
+        // Create the default material (base albedo or untextured). A baked tiled camo
+        // has no variant material to carry its `KHR_texture_transform`, so it rides here.
+        let default_mat = if let Some((stem, png_bytes)) =
+            prim.mfm_stem.as_ref().and_then(|stem| texture_set.base.get(stem).map(|png| (stem, png)))
+        {
+            let material = create_textured_material(
+                root,
+                bin_data,
+                image_cache,
+                png_bytes,
+                &prim.material_name,
+                Some(stem.clone()),
+                texture_set.base_uv_transforms.get(stem).copied(),
+            );
+            if let Some(&alpha) = texture_set.base_alpha.get(stem) {
+                set_material_alpha(root, material, alpha);
+            }
+
+            material
         } else {
             create_untextured_material(root, &prim.material_name)
         };
@@ -2225,6 +2729,7 @@ fn add_primitive_to_root(
                     Some(create_textured_material(
                         root,
                         bin_data,
+                        image_cache,
                         png_bytes,
                         &format!("{} [{}]", prim.material_name, scheme_name),
                         Some(format!("{stem}_{scheme_name}")),
@@ -2233,6 +2738,14 @@ fn add_primitive_to_root(
                 })
             })
             .collect();
+
+        if let Some((stem, pngs)) =
+            prim.mfm_stem.as_ref().and_then(|stem| texture_set.base_surface.get(stem).map(|pngs| (stem, pngs)))
+        {
+            for material in std::iter::once(default_mat).chain(variant_mats.iter().flatten().copied()) {
+                set_material_surface_pngs(root, bin_data, image_cache, material, pngs, stem);
+            }
+        }
 
         mat_cache.materials.insert(cache_key.clone(), CachedMaterial { default_mat, variant_mats });
     }
@@ -2506,8 +3019,8 @@ pub struct ArmorTriangleInfo {
     pub triangle_index: u32,
     /// Collision material ID (0–255) from the BVH node header.
     pub material_id: u8,
-    /// Human-readable material name (e.g. "Cit_Belt", "Bow_Bottom").
-    pub material_name: String,
+    /// Collision material, e.g. `Cit_Belt`; serialized as that key.
+    pub material: ArmorMaterial,
     /// Zone classification (e.g. "Citadel", "Bow", "Superstructure").
     pub zone: String,
     /// Total armor thickness in millimeters (sum of all layers).
@@ -2601,7 +3114,8 @@ impl InteractiveArmorMesh {
         let mut triangle_info = Vec::with_capacity(tri_count);
 
         for (ti, tri) in armor.triangles.iter().enumerate() {
-            let mat_name = collision_material_name(tri.material_id);
+            let material = ArmorMaterial::from_id(tri.material_id);
+            let mat_name = material.name();
             let zone = zone_from_material_name(mat_name).to_string();
 
             let mat_id = tri.material_id as u32;
@@ -2627,7 +3141,7 @@ impl InteractiveArmorMesh {
                 model_index: layer,
                 triangle_index: ti as u32,
                 material_id: tri.material_id,
-                material_name: mat_name.to_string(),
+                material,
                 zone,
                 thickness_mm,
                 layers: if all_layers.len() > 1 { all_layers } else { vec![thickness_mm] },
@@ -2637,6 +3151,16 @@ impl InteractiveArmorMesh {
         }
 
         Self { name: armor.name.clone(), positions, normals, indices, colors, triangle_info, transform: None }
+    }
+
+    /// Places a mount's mesh at its hardpoint and names it after it.
+    /// `hardpoint_transform` is column-major in the hull's own (left-handed)
+    /// space.
+    pub fn placed_at_mount(mut self, hp_name: &str, hardpoint_transform: [f32; 16]) -> Self {
+        self.transform = Some(negate_z_transform(hardpoint_transform));
+        self.name = format!("{} [{hp_name}]", self.name);
+
+        self
     }
 }
 
@@ -2707,22 +3231,44 @@ pub struct InteractiveHullMesh {
     pub indices: Vec<u32>,
     /// Full VFS path to the .mfm material file (for texture lookup).
     pub mfm_path: Option<String>,
-    /// Baked per-vertex colors from albedo texture (same length as positions, or empty for fallback).
-    pub colors: Vec<[f32; 4]>,
+    /// The material MFM path id (0 if none); used to bake TILEDLAND albedos.
+    pub mfm_path_id: u64,
     /// Optional world-space transform (column-major 4x4) for turret mounts.
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub transform: Option<[f32; 16]>,
+    /// Category this mesh is listed under. [`collect_hull_meshes`] cannot know it,
+    /// so it defaults to [`PartGroup::Hull`] and the ship loader assigns the real
+    /// group alongside the mount transform.
+    pub group: PartGroup,
+    /// The ship part the mesh draws, set by the ship loader. `None` for a
+    /// mesh of a model loaded on its own.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    pub part: Option<ShipPartKey>,
 }
 
 /// Collect hull visual meshes (render sets) from a visual prototype and geometry.
 ///
 /// Each render set becomes one `InteractiveHullMesh` with decoded
-/// positions, normals, UVs, and indices. The caller is responsible for
-/// baking textures into vertex colors using the `mfm_path` field.
+/// positions, normals, UVs, and indices. `mfm_path` names the material its
+/// textures are looked up by.
 pub fn collect_hull_meshes(
     visual: &VisualPrototype,
     geometry: &MergedGeometry,
     db: &PrototypeDatabase<'_>,
+    lod: usize,
+    damaged: bool,
+    barrel_pitch: Option<&BarrelPitch>,
+) -> Result<Vec<InteractiveHullMesh>, Report<ExportError>> {
+    collect_hull_meshes_indexed(visual, geometry, db, &db.build_self_id_index(), lod, damaged, barrel_pitch)
+}
+
+/// [`collect_hull_meshes`] over a `self_id_index` the caller already built,
+/// for callers that collect several visuals from one database.
+pub(crate) fn collect_hull_meshes_indexed(
+    visual: &VisualPrototype,
+    geometry: &MergedGeometry,
+    db: &PrototypeDatabase<'_>,
+    self_id_index: &HashMap<u64, usize>,
     lod: usize,
     damaged: bool,
     barrel_pitch: Option<&BarrelPitch>,
@@ -2736,7 +3282,10 @@ pub fn collect_hull_meshes(
 
     let exclude = if damaged { DAMAGED_EXCLUDE } else { INTACT_EXCLUDE };
 
-    let self_id_index = db.build_self_id_index();
+    // Render sets slice ranges out of shared merged buffers, so each buffer
+    // is decoded once rather than once per render set.
+    let mut vertex_buffers: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut index_buffers: HashMap<usize, Vec<u8>> = HashMap::new();
 
     for &rs_name_id in &lod_entry.render_set_names {
         let rs = visual
@@ -2784,10 +3333,17 @@ pub fn collect_hull_meshes(
         }
         let idx_proto = &geometry.merged_indices[ibuf_idx];
 
-        let decoded_vertices =
-            vert_proto.data.decode().map_err(|e| Report::new(ExportError::VertexDecode(format!("{e:?}"))))?;
-        let decoded_indices =
-            idx_proto.data.decode().map_err(|e| Report::new(ExportError::IndexDecode(format!("{e:?}"))))?;
+        let decoded_vertices: &Vec<u8> = match vertex_buffers.entry(vbuf_idx) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(
+                vert_proto.data.decode().map_err(|e| Report::new(ExportError::VertexDecode(format!("{e:?}"))))?,
+            ),
+        };
+        let decoded_indices: &Vec<u8> = match index_buffers.entry(ibuf_idx) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry
+                .insert(idx_proto.data.decode().map_err(|e| Report::new(ExportError::IndexDecode(format!("{e:?}"))))?),
+        };
 
         let format = vertex_format::parse_vertex_format(&vert_proto.format_name);
         let stride = vert_proto.stride_in_bytes as usize;
@@ -2823,24 +3379,27 @@ pub fn collect_hull_meshes(
         }
         let idx_slice = &decoded_indices[idx_start..idx_end];
 
-        let indices: Vec<u32> = match index_size {
-            2 => idx_slice.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as u32).collect(),
-            4 => idx_slice.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
+        let mut indices: Vec<u32> = match index_size {
+            2 => idx_slice.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c) as u32).collect(),
+            4 => idx_slice.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect(),
             _ => {
                 return Err(Report::new(ExportError::IndexDecode(format!("unsupported index size: {index_size}"))));
             }
         };
 
-        let mut verts = unpack_vertices(vert_slice, stride, &format);
+        let handedness = VertexHandedness::of_render_set(visual, rs);
+        let mut verts = unpack_vertices(vert_slice, stride, &format, handedness);
+        wind_counterclockwise(&mut indices);
+        place_on_node(visual, rs, &mut verts, &mut indices);
 
         // Apply per-vertex barrel pitch rotation if configured.
         if let Some(bp) = barrel_pitch {
-            apply_barrel_pitch(&mut verts.positions, &mut verts.normals, vert_slice, stride, &format, bp);
+            apply_barrel_pitch(&mut verts.positions, &mut verts.normals, vert_slice, stride, &format, bp, handedness);
         }
 
         // Resolve full MFM path for texture lookup.
         let mfm_path = if rs.material_mfm_path_id != 0 {
-            self_id_index.get(&rs.material_mfm_path_id).map(|&idx| db.reconstruct_path(idx, &self_id_index))
+            self_id_index.get(&rs.material_mfm_path_id).map(|&idx| db.reconstruct_path(idx, self_id_index))
         } else {
             None
         };
@@ -2852,8 +3411,10 @@ pub fn collect_hull_meshes(
             uvs: verts.uvs,
             indices,
             mfm_path,
-            colors: Vec::new(),
+            mfm_path_id: rs.material_mfm_path_id,
             transform: None,
+            group: PartGroup::Hull,
+            part: None,
         });
     }
 
@@ -3109,9 +3670,12 @@ pub fn armor_sub_models_by_zone(
             let mut colors = Vec::with_capacity(vert_count);
 
             for (vi, (tri, color)) in tris.iter().enumerate() {
+                // Negate Z for left-to-right-handed conversion, as the visual meshes are.
                 for v in 0..3 {
-                    positions.push(tri.vertices[v]);
-                    normals.push(tri.normals[v]);
+                    let [px, py, pz] = tri.vertices[v];
+                    positions.push([px, py, -pz]);
+                    let [nx, ny, nz] = tri.normals[v];
+                    normals.push([nx, ny, -nz]);
                     indices.push((vi * 3 + v) as u32);
                     colors.push(*color);
                 }
@@ -3130,8 +3694,8 @@ pub struct SubModel<'a> {
     /// Optional world-space transform (column-major 4x4 matrix).
     /// If `None`, the sub-model is placed at the origin.
     pub transform: Option<[f32; 16]>,
-    /// Group name for Blender outliner hierarchy (e.g. "Hull", "Main Battery").
-    pub group: &'static str,
+    /// Category this sub-model is listed under in the scene hierarchy.
+    pub group: PartGroup,
     /// If set, apply a pitch rotation to vertices weighted to barrel bones.
     pub barrel_pitch: Option<BarrelPitch>,
 }
@@ -3141,10 +3705,26 @@ pub struct SubModel<'a> {
 /// position and normal transformed by `pitch_matrix` (turret-local space).
 #[derive(Clone)]
 pub struct BarrelPitch {
-    /// 4x4 column-major pitch rotation matrix (around Rotate_X pivot).
+    /// 4x4 column-major pitch rotation matrix (around Rotate_X pivot), for
+    /// Z-negated vertices.
     pub pitch_matrix: [f32; 16],
     /// Bone indices (into the render set's blend bone list) that are barrel bones.
     pub barrel_bone_indices: Vec<u8>,
+}
+
+/// The hardpoints of one part, written as empty nodes under a node named
+/// `name` inside the scene's `Hardpoints` node.
+pub struct HardpointSet<'a> {
+    pub name: String,
+    /// Right-handed, in the scene's space.
+    pub hardpoints: &'a [super::hardpoint::Hardpoint],
+}
+
+/// The LoD a sub-model actually renders at. Parts author shallower ladders than
+/// the hull, so a deep request clamps into each part's own ladder; `None` means
+/// the part authors no LoD at all and there is nothing to clamp to.
+fn clamped_lod(requested: usize, authored: usize) -> Option<usize> {
+    authored.checked_sub(1).map(|deepest| requested.min(deepest))
 }
 
 /// Export multiple sub-models as a single GLB with separate named meshes/nodes.
@@ -3152,13 +3732,17 @@ pub struct BarrelPitch {
 /// Each sub-model becomes a separate selectable object in Blender.
 /// `texture_set` contains base albedo + camo variant PNGs for material textures.
 /// `armor_models` are added as additional untextured semi-transparent meshes.
+/// `hardpoint_sets` become empty nodes named as the hardpoints.
+#[allow(clippy::too_many_arguments)]
 pub fn export_ship_glb(
     sub_models: &[SubModel<'_>],
     armor_models: &[ArmorSubModel],
     db: &PrototypeDatabase<'_>,
+    contents: super::ship::ExportContents,
     lod: usize,
     texture_set: &TextureSet,
     damaged: bool,
+    hardpoint_sets: &[HardpointSet<'_>],
     writer: &mut impl Write,
 ) -> Result<(), Report<ExportError>> {
     let mut root = json::Root {
@@ -3172,64 +3756,68 @@ pub fn export_ship_glb(
 
     let mut bin_data: Vec<u8> = Vec::new();
     let mut mat_cache = MaterialCache::new();
+    let mut image_cache = ImageCache::new();
 
     // Collect mesh nodes grouped by category.
-    let mut grouped_nodes: BTreeMap<&str, Vec<json::Index<json::Node>>> = BTreeMap::new();
+    let mut grouped_nodes: BTreeMap<PartGroup, Vec<json::Index<json::Node>>> = BTreeMap::new();
 
     let self_id_index = db.build_self_id_index();
 
-    for sub in sub_models {
-        // Validate LOD — skip sub-models that don't have enough LODs.
-        if sub.visual.lods.is_empty() || lod >= sub.visual.lods.len() {
-            eprintln!(
-                "Warning: sub-model '{}' has {} LODs, skipping (requested LOD {})",
-                sub.name,
-                sub.visual.lods.len(),
-                lod
-            );
-            continue;
+    if contents.includes_mesh() {
+        for sub in sub_models {
+            let Some(sub_lod) = clamped_lod(lod, sub.visual.lods.len()) else {
+                eprintln!("Warning: sub-model '{}' has no LODs, skipping", sub.name);
+                continue;
+            };
+
+            let lod_entry = &sub.visual.lods[sub_lod];
+            let primitives = collect_primitives(
+                sub.visual,
+                sub.geometry,
+                Some(db),
+                Some(&self_id_index),
+                lod_entry,
+                damaged,
+                sub.barrel_pitch.as_ref(),
+            )?;
+
+            if primitives.is_empty() {
+                eprintln!("Warning: sub-model '{}' has no primitives for LOD {sub_lod}", sub.name);
+                continue;
+            }
+
+            let mut gltf_primitives = Vec::new();
+            for prim in &primitives {
+                let gltf_prim = add_primitive_to_root(
+                    &mut root,
+                    &mut bin_data,
+                    prim,
+                    texture_set,
+                    &mut mat_cache,
+                    &mut image_cache,
+                )?;
+                gltf_primitives.push(gltf_prim);
+            }
+
+            // Create a mesh named after the sub-model.
+            let mesh = root.push(json::Mesh {
+                primitives: gltf_primitives,
+                weights: None,
+                name: Some(sub.name.clone()),
+                extensions: Default::default(),
+                extras: Default::default(),
+            });
+
+            // Create a node named after the sub-model, referencing the mesh.
+            let node = root.push(json::Node {
+                mesh: Some(mesh),
+                name: Some(sub.name.clone()),
+                matrix: sub.transform.map(negate_z_transform),
+                ..Default::default()
+            });
+
+            grouped_nodes.entry(sub.group).or_default().push(node);
         }
-
-        let lod_entry = &sub.visual.lods[lod];
-        let primitives = collect_primitives(
-            sub.visual,
-            sub.geometry,
-            Some(db),
-            Some(&self_id_index),
-            lod_entry,
-            damaged,
-            sub.barrel_pitch.as_ref(),
-        )?;
-
-        if primitives.is_empty() {
-            eprintln!("Warning: sub-model '{}' has no primitives for LOD {lod}", sub.name);
-            continue;
-        }
-
-        let mut gltf_primitives = Vec::new();
-        for prim in &primitives {
-            let gltf_prim = add_primitive_to_root(&mut root, &mut bin_data, prim, texture_set, &mut mat_cache)?;
-            gltf_primitives.push(gltf_prim);
-        }
-
-        // Create a mesh named after the sub-model.
-        let mesh = root.push(json::Mesh {
-            primitives: gltf_primitives,
-            weights: None,
-            name: Some(sub.name.clone()),
-            extensions: Default::default(),
-            extras: Default::default(),
-        });
-
-        // Create a node named after the sub-model, referencing the mesh.
-        let node = root.push(json::Node {
-            mesh: Some(mesh),
-            name: Some(sub.name.clone()),
-            matrix: sub.transform.map(negate_z_transform),
-            ..Default::default()
-        });
-
-        grouped_nodes.entry(sub.group).or_default().push(node);
     }
 
     // Add armor meshes grouped under "Armor".
@@ -3259,18 +3847,45 @@ pub fn export_ship_glb(
         armor_nodes.push(node);
     }
     if !armor_nodes.is_empty() {
-        grouped_nodes.insert("Armor", armor_nodes);
+        grouped_nodes.insert(PartGroup::Armor, armor_nodes);
     }
 
     // Build scene hierarchy: one parent node per group.
     let mut scene_nodes = Vec::new();
-    for (group_name, children) in &grouped_nodes {
+    for (group, children) in &grouped_nodes {
         let parent = root.push(json::Node {
             children: Some(children.clone()),
-            name: Some(group_name.to_string()),
+            name: Some(group.display_name().to_string()),
             ..Default::default()
         });
         scene_nodes.push(parent);
+    }
+
+    let mut hardpoint_parents = Vec::new();
+    for set in hardpoint_sets.iter().filter(|set| !set.hardpoints.is_empty()) {
+        let empties = set
+            .hardpoints
+            .iter()
+            .map(|hardpoint| {
+                root.push(json::Node {
+                    name: Some(hardpoint.name.to_string()),
+                    matrix: Some(hardpoint.transform),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        hardpoint_parents.push(root.push(json::Node {
+            children: Some(empties),
+            name: Some(set.name.clone()),
+            ..Default::default()
+        }));
+    }
+    if !hardpoint_parents.is_empty() {
+        scene_nodes.push(root.push(json::Node {
+            children: Some(hardpoint_parents),
+            name: Some("Hardpoints".to_string()),
+            ..Default::default()
+        }));
     }
 
     // Pad binary data to 4-byte alignment.
@@ -3317,4 +3932,132 @@ pub fn export_ship_glb(
     glb.to_writer(writer).map_err(|e| Report::new(ExportError::Io(e.to_string())))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_identical_pngs_share_one_image() {
+        let mut root = json::Root::default();
+        let mut bin = Vec::new();
+        let mut cache = ImageCache::new();
+        let png = vec![1u8, 2, 3, 4];
+
+        let a = create_textured_material(&mut root, &mut bin, &mut cache, &png, "hull", None, None);
+        let b = create_textured_material(&mut root, &mut bin, &mut cache, &png, "deckhouse", None, None);
+
+        assert_ne!(a.value(), b.value(), "each part keeps its own material");
+        assert_eq!(root.images.len(), 1, "byte-identical pngs share one image");
+        assert_eq!(bin.len(), 4, "the bytes are embedded once");
+    }
+
+    #[test]
+    fn distinct_pngs_get_their_own_images() {
+        let mut root = json::Root::default();
+        let mut bin = Vec::new();
+        let mut cache = ImageCache::new();
+
+        create_textured_material(&mut root, &mut bin, &mut cache, &[1u8, 2, 3, 4], "hull", None, None);
+        create_textured_material(&mut root, &mut bin, &mut cache, &[5u8, 6, 7, 8], "deckhouse", None, None);
+
+        assert_eq!(root.images.len(), 2, "distinct bytes are distinct images");
+        assert_eq!(bin.len(), 8);
+    }
+
+    #[test]
+    fn a_shared_image_still_gets_its_own_uv_transform() {
+        let mut root = json::Root::default();
+        let mut bin = Vec::new();
+        let mut cache = ImageCache::new();
+        let png = vec![1u8, 2, 3, 4];
+
+        create_textured_material(&mut root, &mut bin, &mut cache, &png, "plain", None, None);
+        create_textured_material(&mut root, &mut bin, &mut cache, &png, "tiled", None, Some([4.0, 4.0, 0.0, 0.0]));
+
+        assert_eq!(root.images.len(), 1, "the image is shared");
+        assert_eq!(root.textures.len(), 2, "a uv transform lives on the texture, so it needs its own");
+    }
+
+    #[test]
+    fn a_part_with_fewer_lods_clamps_to_its_deepest() {
+        assert_eq!(clamped_lod(4, 2), Some(1), "a 2-lod part uses its deepest, not nothing");
+    }
+
+    #[test]
+    fn a_part_with_enough_lods_uses_the_requested_one() {
+        assert_eq!(clamped_lod(1, 4), Some(1));
+        assert_eq!(clamped_lod(0, 4), Some(0));
+    }
+
+    #[test]
+    fn a_part_with_no_lods_has_nothing_to_clamp_to() {
+        assert_eq!(clamped_lod(0, 0), None);
+    }
+
+    #[test]
+    fn zone_armor_is_right_handed_like_the_visual_meshes() {
+        let triangle = crate::models::geometry::ArmorTriangle {
+            vertices: [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, -9.0]],
+            normals: [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, -1.0]],
+            material_id: 1,
+            layer_index: 1,
+        };
+        let armor = crate::models::geometry::ArmorModel { name: "CM_PA_united".to_string(), triangles: vec![triangle] };
+
+        let zones = armor_sub_models_by_zone(&armor, None, None);
+        let interactive = InteractiveArmorMesh::from_armor_model(&armor, None, None);
+
+        assert_eq!(zones.len(), 1);
+        assert_eq!(zones[0].positions, [[1.0, 2.0, -3.0], [4.0, 5.0, -6.0], [7.0, 8.0, 9.0]]);
+        assert_eq!(zones[0].normals, [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 1.0]]);
+        assert_eq!(zones[0].positions, interactive.positions, "export and viewer armor agree");
+    }
+
+    #[test]
+    fn a_skin_its_blend_bones_reflect_is_stored_right_handed() {
+        use crate::data::parser_utils::BoundingBox;
+        use crate::data::parser_utils::Matrix4x4;
+        use crate::models::visual::VisualNodes;
+
+        const ROOT: u32 = 1;
+        const BONE: u32 = 2;
+        const BLEND_BONE: u32 = 3;
+        let rotation = [0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let reflection = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        // The blend bone hangs under a rotated bone, so only its own matrix reflects.
+        let visual = VisualPrototype {
+            nodes: VisualNodes {
+                name_map_name_ids: vec![ROOT, BONE, BLEND_BONE],
+                name_map_node_ids: vec![0, 1, 2],
+                name_ids: vec![ROOT, BONE, BLEND_BONE],
+                matrices: vec![Matrix4x4(rotation), Matrix4x4(rotation), Matrix4x4(reflection)],
+                parent_ids: vec![0xFFFF, 0, 1],
+            },
+            merged_geometry_path_id: 0,
+            underwater_model: false,
+            abovewater_model: true,
+            bounding_box: BoundingBox { min: [0.0; 3], max: [0.0; 3] },
+            render_sets: Vec::new(),
+            lods: Vec::new(),
+        };
+        let render_set = |skinned: bool, bone: u32| RenderSet {
+            name_id: 0,
+            material_name_id: 0,
+            vertices_mapping_id: 0,
+            indices_mapping_id: 0,
+            material_mfm_path_id: 0,
+            skinned,
+            node_name_ids: vec![bone],
+        };
+
+        assert_eq!(VertexHandedness::of_render_set(&visual, &render_set(true, BLEND_BONE)), VertexHandedness::Right);
+        assert_eq!(VertexHandedness::of_render_set(&visual, &render_set(true, BONE)), VertexHandedness::Left);
+        assert_eq!(
+            VertexHandedness::of_render_set(&visual, &render_set(false, BLEND_BONE)),
+            VertexHandedness::Left,
+            "a static mesh is not skinned to the bones it names"
+        );
+    }
 }

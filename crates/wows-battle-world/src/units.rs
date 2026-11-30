@@ -2,17 +2,13 @@
 
 use wows_replays::types::TeamId;
 
-/// An angle in radians.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Radians(pub f32);
-
-/// An angle in degrees.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Degrees(pub f32);
-
-/// The Vehicle.visibilityFlags radar/hydro bitmask.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct VisibilityFlags(pub u32);
+/// Angle newtypes. Defined in `wows-core` alongside the distance units.
+pub use wows_core::units::Degrees;
+/// Angle newtypes. Defined in `wows-core` alongside the distance units.
+pub use wows_core::units::Radians;
+/// A duration in seconds, on the same scale as `GameClock`. Defined in
+/// `wows-core`.
+pub use wows_core::units::Seconds;
 
 /// Seconds left in the match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

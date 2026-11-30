@@ -231,7 +231,7 @@ impl VideoEncoder {
         let frame_duration = self.window_duration() / total_frames as f32;
         let target_frame = ((new_clock.seconds() - self.start_clock.seconds()) / frame_duration) as i64;
 
-        let mut writer = BufWriter::new(stdout().lock());
+        let needs_stdout = (self.dump_all_mode || self.dump_mode.is_some()) && self.output_path.is_none();
 
         while self.last_rendered_frame < target_frame {
             self.last_rendered_frame += 1;
@@ -255,9 +255,14 @@ impl VideoEncoder {
 
                 match &self.output_path {
                     None => {
+                        let mut writer = BufWriter::new(stdout().lock());
                         let encoder = PngEncoder::new(&mut writer);
                         if let Err(e) = target.frame().write_with_encoder(encoder) {
                             error!(error = %e, "Failed to write frame to stdout");
+                            return;
+                        }
+                        if let Err(e) = writer.flush() {
+                            error!(error = %e, "Failed to flush frame to stdout");
                             return;
                         }
                     }
@@ -292,9 +297,14 @@ impl VideoEncoder {
 
                     match &self.output_path {
                         None => {
+                            let mut writer = BufWriter::new(stdout().lock());
                             let encoder = PngEncoder::new(&mut writer);
                             if let Err(e) = target.frame().write_with_encoder(encoder) {
                                 error!(error = %e, "Failed to write frame to stdout");
+                                return;
+                            }
+                            if let Err(e) = writer.flush() {
+                                error!(error = %e, "Failed to flush frame to stdout");
                                 return;
                             }
                         }
@@ -323,7 +333,8 @@ impl VideoEncoder {
                 }
                 target.end_frame();
 
-                let frame = target.frame().as_raw().to_vec();
+                let mut frame = Vec::new();
+                target.write_rgb_frame(&mut frame);
                 let worker = self.worker.as_ref().expect("worker is Some after ensure_encoder succeeded");
                 if let Err(e) = worker.submit(frame) {
                     error!(error = %e, "Frame submission failed");
@@ -338,7 +349,9 @@ impl VideoEncoder {
             }
         }
 
-        writer.flush().expect("flushing output to stdout failed");
+        if needs_stdout && let Err(e) = stdout().flush() {
+            error!(error = %e, "Failed to flush output to stdout");
+        }
     }
 
     pub fn finish(
@@ -354,8 +367,6 @@ impl VideoEncoder {
 
         self.advance_clock(end_clock, controller, renderer, target);
 
-        let mut writer = BufWriter::new(stdout().lock());
-
         if self.dump_all_mode {
             let commands = renderer.draw_frame(controller);
             target.begin_frame();
@@ -366,9 +377,12 @@ impl VideoEncoder {
 
             match &self.output_path {
                 None => {
+                    let mut writer = BufWriter::new(stdout().lock());
                     let encoder = PngEncoder::new(&mut writer);
                     if let Err(e) = target.frame().write_with_encoder(encoder) {
                         error!(error = %e, "Failed to write frame to stdout");
+                    } else if let Err(e) = writer.flush() {
+                        error!(error = %e, "Failed to flush frame to stdout");
                     }
                 }
                 Some(path) => {
@@ -393,9 +407,12 @@ impl VideoEncoder {
 
                 match &self.output_path {
                     None => {
+                        let mut writer = BufWriter::new(stdout().lock());
                         let encoder = PngEncoder::new(&mut writer);
                         if let Err(e) = target.frame().write_with_encoder(encoder) {
                             error!(error = %e, "Failed to write frame to stdout");
+                        } else if let Err(e) = writer.flush() {
+                            error!(error = %e, "Failed to flush frame to stdout");
                         }
                     }
                     Some(path) => {
@@ -412,8 +429,6 @@ impl VideoEncoder {
             }
             return Ok(());
         }
-
-        writer.flush().expect("flushing output to stdout failed");
 
         let output = match self.worker.take() {
             Some(worker) => worker.finish()?,
@@ -446,7 +461,9 @@ impl VideoEncoder {
             return Err(report!(VideoError::MuxFailed).attach("no frames to mux"));
         }
 
-        let output_path = self.output_path.as_ref().expect("output path required for video mode");
+        let Some(output_path) = self.output_path.as_ref() else {
+            return Err(report!(VideoError::MuxFailed).attach("output path required for video mode"));
+        };
         let file = File::create(output_path)
             .context(VideoError::Io)
             .attach_with(|| format!("creating output file {output_path}"))?;

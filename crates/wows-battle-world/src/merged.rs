@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use wows_replays::ReplayFile;
 use wows_replays::analyzer::Analyzer;
+use wows_replays::analyzer::battle_controller::DamageEvent;
 use wows_replays::game_constants::GameConstants;
 use wows_replays::packet2::Packet;
 use wows_replays::packet2::PacketType;
@@ -51,22 +52,23 @@ pub enum MergeError {
 
     #[error("arena ID mismatch: replays are not from the same match (primary={primary}, merge #{index}={merge})")]
     ArenaIdMismatch { primary: ArenaId, merge: ArenaId, index: usize },
-
-    #[error("packet parse error in replay #{index}: {message}")]
-    PacketParse { index: usize, message: String },
 }
 
 /// Driver for a primary replay plus zero or more "alt" perspectives of the
 /// same match. All underlying state is exposed through a single
 /// [`BattleWorld`] whose view the caller reads.
-pub struct MergedReplays<'specs, 'res, 'data, G: ResourceLoader> {
+pub struct MergedReplays<'res, 'data, G: ResourceLoader> {
     world: BattleWorld<'res, 'data, G>,
-    parsers: Vec<Parser<'specs>>,
+    parsers: Vec<Parser<'data>>,
     remainings: Vec<&'data [u8]>,
     replays: Vec<&'data ReplayFile>,
     self_teams: Vec<Option<TeamId>>,
     last_clocks: Vec<GameClock>,
     finished: Vec<bool>,
+    /// Which streams stopped at a packet that would not parse rather than at
+    /// their end, which is what tells a battle with no results from one whose
+    /// tail was never reached.
+    truncated: Vec<bool>,
     arena_ids: Vec<Option<ArenaId>>,
     arena_validated: bool,
     total_duration: GameClock,
@@ -76,7 +78,7 @@ pub struct MergedReplays<'specs, 'res, 'data, G: ResourceLoader> {
     clock_offsets: Vec<f32>,
 }
 
-impl<'specs, 'res, 'data, G: ResourceLoader> MergedReplays<'specs, 'res, 'data, G> {
+impl<'res, 'data, G: ResourceLoader> MergedReplays<'res, 'data, G> {
     /// Build a session for `primary` plus `merges`. Validates that every
     /// merge has the same client version as the primary, pre-scans each
     /// replay for its recording player's team id (used to tag packets going
@@ -85,7 +87,7 @@ impl<'specs, 'res, 'data, G: ResourceLoader> MergedReplays<'specs, 'res, 'data, 
     ///
     /// [`total_duration`]: Self::total_duration
     pub fn new(
-        specs: &'specs [EntitySpec],
+        specs: &'data [EntitySpec],
         game_params: &'res G,
         game_constants: &'res GameConstants,
         version: Version,
@@ -108,8 +110,8 @@ impl<'specs, 'res, 'data, G: ResourceLoader> MergedReplays<'specs, 'res, 'data, 
         replays.push(primary);
         replays.extend(merges.iter());
 
-        let parsers: Vec<Parser<'specs>> = (0..replay_count).map(|_| Parser::with_version(specs, version)).collect();
-        let remainings: Vec<&[u8]> = replays.iter().map(|r| r.packet_data.as_slice()).collect();
+        let parsers: Vec<Parser<'data>> = (0..replay_count).map(|_| Parser::with_version(specs, version)).collect();
+        let remainings: Vec<&[u8]> = replays.iter().map(|r| r.packet_data()).collect();
 
         let mut self_teams = Vec::with_capacity(replay_count);
         let mut total_duration = GameClock(0.0);
@@ -132,42 +134,28 @@ impl<'specs, 'res, 'data, G: ResourceLoader> MergedReplays<'specs, 'res, 'data, 
             scanned_positions.push(positions);
             for (entity_id, src) in facts.into_facts() {
                 let dst = combined_facts.entry(entity_id).or_default();
-                if dst.vehicle_id.raw() == 0 && src.vehicle_id.raw() != 0 {
+                if dst.vehicle_id.is_none() {
                     dst.vehicle_id = src.vehicle_id;
                 }
-                if dst.max_health == 0.0 && src.max_health > 0.0 {
+                if dst.max_health.is_none() {
                     dst.max_health = src.max_health;
                 }
                 if dst.ship_config.abilities().is_empty() && !src.ship_config.abilities().is_empty() {
                     dst.ship_config = src.ship_config;
                 }
-                if dst.crew.params_id().raw() == 0 && src.crew.params_id().raw() != 0 {
+                if dst.crew.params_id().is_none() && src.crew.params_id().is_some() {
                     dst.crew = src.crew;
                 }
             }
         }
 
-        // Align clocks across replay perspectives using battle_start_clock.
+        // Align clocks across replay perspectives relative to primary battle start.
         let primary_start = scanned_metas.first().and_then(|m| m.battle_start_clock);
-        let mut clock_offsets: Vec<f32> = Vec::with_capacity(replay_count);
-        for (i, meta) in scanned_metas.iter().enumerate() {
-            let offset = if i == 0 {
-                0.0
-            } else if let (Some(c0), Some(ci)) = (primary_start, meta.battle_start_clock) {
-                ci.0 - c0.0
-            } else {
-                0.0
-            };
-            if offset.abs() > 0.001 {
-                tracing::info!(
-                    replay = i,
-                    player = %replays[i].meta.playerName,
-                    offset_s = offset,
-                    "Normalized replay clock offset relative to primary"
-                );
-            }
-            clock_offsets.push(offset);
-        }
+        let clock_offsets = compute_clock_offsets(
+            primary_start,
+            scanned_metas.iter().map(|m| m.battle_start_clock),
+            &replays,
+        );
 
         let mut timeline_parts: Vec<PositionTimeline> = Vec::with_capacity(replay_count);
         for (i, mut pos) in scanned_positions.into_iter().enumerate() {
@@ -198,6 +186,7 @@ impl<'specs, 'res, 'data, G: ResourceLoader> MergedReplays<'specs, 'res, 'data, 
             self_teams,
             last_clocks: vec![GameClock(0.0); replay_count],
             finished: vec![false; replay_count],
+            truncated: vec![false; replay_count],
             arena_ids: vec![None; replay_count],
             arena_validated: replay_count <= 1,
             total_duration,
@@ -206,6 +195,11 @@ impl<'specs, 'res, 'data, G: ResourceLoader> MergedReplays<'specs, 'res, 'data, 
             vehicle_facts: combined_facts,
             clock_offsets,
         })
+    }
+
+    /// Per-replay clock offsets relative to primary (replay 0) in seconds.
+    pub fn clock_offsets(&self) -> &[f32] {
+        &self.clock_offsets
     }
 
     /// All replays, primary first.
@@ -250,9 +244,9 @@ impl<'specs, 'res, 'data, G: ResourceLoader> MergedReplays<'specs, 'res, 'data, 
         self.finished.iter().all(|f| *f)
     }
 
-    /// Per-replay clock offsets relative to primary (replay 0) in seconds.
-    pub fn clock_offsets(&self) -> &[f32] {
-        &self.clock_offsets
+    /// Whether any stream ended at a packet that would not parse.
+    pub fn truncated(&self) -> bool {
+        self.truncated.iter().any(|t| *t)
     }
 
     /// Read-only access to the merged world state. Renderers call this
@@ -286,7 +280,14 @@ impl<'specs, 'res, 'data, G: ResourceLoader> MergedReplays<'specs, 'res, 'data, 
     /// Returns:
     /// - `Ok(Some(safe_clock))` after a packet was processed.
     /// - `Ok(None)` once every replay is exhausted ([`is_done`] returns true).
-    /// - `Err` on parse failure or arena-id mismatch.
+    /// - `Err` on an arena-id mismatch.
+    ///
+    /// A packet that will not parse ends that stream rather than the merge: a
+    /// recording of a battle still in progress has no readable tail, and the
+    /// single-replay path reads it the same way. [`truncated`] says afterwards
+    /// whether any stream ended that way.
+    ///
+    /// [`truncated`]: Self::truncated
     ///
     /// [`is_done`]: Self::is_done
     pub fn step(&mut self) -> Result<Option<GameClock>, MergeError> {
@@ -300,9 +301,15 @@ impl<'specs, 'res, 'data, G: ResourceLoader> MergedReplays<'specs, 'res, 'data, 
             return self.step();
         }
 
-        let mut packet = self.parsers[idx]
-            .parse_packet(&mut self.remainings[idx])
-            .map_err(|e| MergeError::PacketParse { index: idx, message: format!("{e:?}") })?;
+        let mut packet = match self.parsers[idx].parse_packet(&mut self.remainings[idx]) {
+            Ok(packet) => packet,
+            Err(err) => {
+                tracing::warn!("merge: replay #{idx} ends at an unreadable packet: {err:?}");
+                self.finished[idx] = true;
+                self.truncated[idx] = true;
+                return self.step();
+            }
+        };
         let offset = self.clock_offsets[idx];
         if offset != 0.0 {
             packet.clock = GameClock((packet.clock.0 - offset).max(0.0));
@@ -368,36 +375,61 @@ impl<'specs, 'res, 'data, G: ResourceLoader> MergedReplays<'specs, 'res, 'data, 
     }
 }
 
-/// Compute clock offsets for a slice of replays relative to the primary replay (index 0).
-/// Uses the battle start transition (`battleStage == Waiting`) as the primary synchronization anchor.
-pub fn scan_clock_offsets(
-    specs: &[EntitySpec],
-    game_constants: &GameConstants,
-    version: Version,
-    replays: &[&ReplayFile],
-) -> Vec<f32> {
-    if replays.len() <= 1 {
-        return vec![0.0; replays.len()];
+/// Damage hits from several recordings of one battle, each hit counted once.
+///
+/// Recordings that both saw a hit report it with the same aggressor, victim,
+/// clock and amount, but one recording also reports several hits under that
+/// key when they land in the same tick. A key keeps as many hits as the
+/// recording that reported it most often.
+#[derive(Default)]
+struct DamageUnion {
+    by_aggressor: HashMap<EntityId, Vec<DamageEvent>>,
+    kept: HashMap<DamageKey, usize>,
+}
+
+impl DamageUnion {
+    fn add(&mut self, ledger: &HashMap<EntityId, Vec<DamageEvent>>, clock_offset: f32) {
+        let mut reported: HashMap<DamageKey, usize> = HashMap::new();
+        for (aggressor, events) in ledger {
+            for event in events {
+                let mut ev = *event;
+                if clock_offset != 0.0 {
+                    ev.clock = GameClock((ev.clock.0 - clock_offset).max(0.0));
+                }
+                let key = DamageKey {
+                    aggressor: *aggressor,
+                    victim: ev.victim,
+                    clock_bits: ev.clock.0.to_bits(),
+                    amount_bits: ev.amount.to_bits(),
+                };
+                let reported = reported.entry(key).or_default();
+                *reported += 1;
+                let kept = self.kept.entry(key).or_default();
+                if *reported <= *kept {
+                    continue;
+                }
+
+                *kept = *reported;
+                self.by_aggressor.entry(*aggressor).or_default().push(ev);
+            }
+        }
     }
-    let mut starts: Vec<Option<GameClock>> = Vec::with_capacity(replays.len());
-    for r in replays {
-        let mut meta = MetadataCollector::new(r.meta.playerName.as_str(), game_constants);
-        scan_replay(specs, game_constants, version, r, &mut [&mut meta]);
-        starts.push(meta.battle_start_clock);
+
+    fn finish(mut self) -> HashMap<EntityId, Vec<DamageEvent>> {
+        for events in self.by_aggressor.values_mut() {
+            events.sort_by(|a, b| a.clock.0.total_cmp(&b.clock.0));
+        }
+
+        self.by_aggressor
     }
-    let primary_start = starts.first().and_then(|&s| s);
-    let mut offsets = Vec::with_capacity(replays.len());
-    for (i, start) in starts.iter().enumerate() {
-        let off = if i == 0 {
-            0.0
-        } else if let (Some(c0), Some(ci)) = (primary_start, start) {
-            ci.0 - c0.0
-        } else {
-            0.0
-        };
-        offsets.push(off);
-    }
-    offsets
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DamageKey {
+    aggressor: EntityId,
+    victim: EntityId,
+    clock_bits: u32,
+    amount_bits: u32,
 }
 
 /// Walk a replay's stream to find the first `onArenaStateReceived` and
@@ -405,7 +437,7 @@ pub fn scan_clock_offsets(
 /// don't belong to the same match before a full re-parse is kicked off.
 pub fn scan_arena_id(specs: &[EntitySpec], version: Version, replay: &ReplayFile) -> Option<ArenaId> {
     let mut parser = Parser::with_version(specs, version);
-    let mut remaining = &replay.packet_data[..];
+    let mut remaining = replay.packet_data();
     while !remaining.is_empty() {
         let packet = parser.parse_packet(&mut remaining).ok()?;
         if let PacketType::EntityMethod(em) = &packet.payload
@@ -466,58 +498,104 @@ fn is_cross_perspective_method(method: &str) -> bool {
     )
 }
 
+fn compute_clock_offsets(
+    primary_start: Option<GameClock>,
+    starts: impl Iterator<Item = Option<GameClock>>,
+    replays: &[&ReplayFile],
+) -> Vec<f32> {
+    starts
+        .enumerate()
+        .map(|(i, start)| {
+            let offset = if i == 0 {
+                0.0
+            } else if let (Some(c0), Some(ci)) = (primary_start, start) {
+                ci.0 - c0.0
+            } else {
+                0.0
+            };
+            if offset.abs() > 0.001 && let Some(r) = replays.get(i) {
+                tracing::info!(
+                    replay = i,
+                    player = %r.meta.playerName,
+                    offset_s = offset,
+                    "Normalized replay clock offset relative to primary"
+                );
+            }
+            offset
+        })
+        .collect()
+}
+
+/// Compute clock offsets for a slice of replays relative to the primary replay (index 0).
+/// Uses the battle start transition (`battleStage == Waiting`) as the primary synchronization anchor.
+pub fn scan_clock_offsets(
+    specs: &[EntitySpec],
+    game_constants: &GameConstants,
+    version: Version,
+    replays: &[&ReplayFile],
+) -> Vec<f32> {
+    if replays.len() <= 1 {
+        return vec![0.0; replays.len()];
+    }
+    let starts: Vec<Option<GameClock>> = replays
+        .iter()
+        .map(|r| {
+            let mut meta = MetadataCollector::new(r.meta.playerName.as_str(), game_constants);
+            scan_replay(specs, game_constants, version, r, &mut [&mut meta]);
+            meta.battle_start_clock
+        })
+        .collect();
+    let primary_start = starts.first().copied().flatten();
+    compute_clock_offsets(primary_start, starts.into_iter(), replays)
+}
+
+fn process_replay_world<'a, G: ResourceLoader>(
+    game_resources: &'a G,
+    constants: &'a GameConstants,
+    version: Version,
+    specs: &[EntitySpec],
+    replay: &'a ReplayFile,
+) -> BattleWorld<'a, 'a, G> {
+    let mut world = BattleWorld::new(&replay.meta, game_resources, Some(constants));
+    let mut parser = Parser::with_version(specs, version);
+    let mut remaining = replay.packet_data();
+    while !remaining.is_empty() {
+        let Ok(packet) = parser.parse_packet(&mut remaining) else { break };
+        world.process(&packet);
+    }
+    world.finish();
+    world
+}
+
 /// Gather damage events from every replay's perspective and union them.
-///
-/// receiveDamagesOnShip events only fire on perspectives that can see the
-/// victim. Damage dealt by a teammate to an enemy spotted by no one on the
-/// recording player's perspective is invisible to the merged session, so we
-/// run a per-replay BattleWorld for each alt perspective and combine
-/// the results. Duplicate events (same aggressor + victim + clock) are
-/// kept once.
 pub fn gather_damage_events<G: ResourceLoader>(
     game_resources: &G,
     constants: &GameConstants,
     version: Version,
     specs: &[EntitySpec],
     replays: &[&ReplayFile],
+) -> HashMap<EntityId, Vec<DamageEvent>> {
+    gather_damage_events_with_offsets(game_resources, constants, version, specs, replays, None)
+}
+
+/// Gather damage events from every replay's perspective, aligning each perspective
+/// by `clock_offsets` relative to the primary replay before unioning them.
+pub fn gather_damage_events_with_offsets<G: ResourceLoader>(
+    game_resources: &G,
+    constants: &GameConstants,
+    version: Version,
+    specs: &[EntitySpec],
+    replays: &[&ReplayFile],
     clock_offsets: Option<&[f32]>,
-) -> HashMap<EntityId, Vec<wows_replays::analyzer::battle_controller::DamageEvent>> {
-    use wows_replays::analyzer::battle_controller::DamageEvent;
-
-    let mut combined: HashMap<EntityId, Vec<DamageEvent>> = HashMap::new();
-    let mut seen: std::collections::HashSet<(EntityId, EntityId, u64)> = std::collections::HashSet::new();
-
+) -> HashMap<EntityId, Vec<DamageEvent>> {
+    let mut union = DamageUnion::default();
     for (i, replay) in replays.iter().enumerate() {
         let offset = clock_offsets.and_then(|o| o.get(i)).copied().unwrap_or(0.0);
-        let mut world = BattleWorld::new(&replay.meta, game_resources, Some(constants));
-        let mut parser = Parser::with_version(specs, version);
-        let mut remaining = &replay.packet_data[..];
-        while !remaining.is_empty() {
-            let Ok(packet) = parser.parse_packet(&mut remaining) else { break };
-            world.process(&packet);
-        }
-        world.finish();
-        for (aggressor, events) in world.damage_ledger() {
-            for event in events {
-                let mut ev = *event;
-                if offset != 0.0 {
-                    ev.clock = GameClock((ev.clock.0 - offset).max(0.0));
-                }
-                // Same physical damage hit may be reported by multiple
-                // perspectives; key by aggressor + victim + clock-bits.
-                let key = (*aggressor, ev.victim, ev.clock.0.to_bits() as u64);
-                if !seen.insert(key) {
-                    continue;
-                }
-                combined.entry(*aggressor).or_default().push(ev);
-            }
-        }
+        let world = process_replay_world(game_resources, constants, version, specs, replay);
+        union.add(world.damage_ledger(), offset);
     }
 
-    for events in combined.values_mut() {
-        events.sort_by(|a, b| a.clock.0.partial_cmp(&b.clock.0).unwrap_or(std::cmp::Ordering::Equal));
-    }
-    combined
+    union.finish()
 }
 
 /// Gather combat hit events (citadels and torpedo hits) from every replay perspective and union them.
@@ -530,35 +608,27 @@ pub fn gather_combat_hits<G: ResourceLoader>(
     clock_offsets: Option<&[f32]>,
 ) -> HashMap<EntityId, Vec<CombatHitRecord>> {
     let mut combined: HashMap<EntityId, Vec<CombatHitRecord>> = HashMap::new();
-    let mut seen: std::collections::HashSet<(EntityId, u64, bool, bool)> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<(EntityId, u32, bool, bool)> = std::collections::HashSet::new();
 
     for (i, replay) in replays.iter().enumerate() {
         let offset = clock_offsets.and_then(|o| o.get(i)).copied().unwrap_or(0.0);
-        let mut world = BattleWorld::new(&replay.meta, game_resources, Some(constants));
-        let mut parser = Parser::with_version(specs, version);
-        let mut remaining = &replay.packet_data[..];
-        while !remaining.is_empty() {
-            let Ok(packet) = parser.parse_packet(&mut remaining) else { break };
-            world.process(&packet);
-        }
-        world.finish();
+        let world = process_replay_world(game_resources, constants, version, specs, replay);
         for (owner, events) in world.combat_hit_ledger() {
             for event in events {
                 let mut ev = *event;
                 if offset != 0.0 {
                     ev.clock = GameClock((ev.clock.0 - offset).max(0.0));
                 }
-                let key = (*owner, ev.clock.0.to_bits() as u64, ev.is_citadel, ev.is_torpedo);
-                if !seen.insert(key) {
-                    continue;
+                let key = (*owner, ev.clock.0.to_bits(), ev.is_citadel, ev.is_torpedo);
+                if seen.insert(key) {
+                    combined.entry(*owner).or_default().push(ev);
                 }
-                combined.entry(*owner).or_default().push(ev);
             }
         }
     }
 
     for events in combined.values_mut() {
-        events.sort_by(|a, b| a.clock.0.partial_cmp(&b.clock.0).unwrap_or(std::cmp::Ordering::Equal));
+        events.sort_by(|a, b| a.clock.0.total_cmp(&b.clock.0));
     }
     combined
 }
@@ -576,14 +646,7 @@ pub fn gather_combat_instructions<G: ResourceLoader>(
 
     for (i, replay) in replays.iter().enumerate() {
         let offset = clock_offsets.and_then(|o| o.get(i)).copied().unwrap_or(0.0);
-        let mut world = BattleWorld::new(&replay.meta, game_resources, Some(constants));
-        let mut parser = Parser::with_version(specs, version);
-        let mut remaining = &replay.packet_data[..];
-        while !remaining.is_empty() {
-            let Ok(packet) = parser.parse_packet(&mut remaining) else { break };
-            world.process(&packet);
-        }
-        world.finish();
+        let world = process_replay_world(game_resources, constants, version, specs, replay);
         for (owner, events) in world.combat_instruction_ledger() {
             let list = combined.entry(*owner).or_default();
             for event in events {
@@ -599,7 +662,7 @@ pub fn gather_combat_instructions<G: ResourceLoader>(
     }
 
     for events in combined.values_mut() {
-        events.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        events.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
     combined
 }
@@ -621,4 +684,59 @@ pub fn capture_vehicle_facts<G: ResourceLoader>(world: &mut BattleWorld<'_, '_, 
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AGGRESSOR: u32 = 10;
+    const VICTIM: u32 = 20;
+
+    fn hit(amount: f32, clock: f32) -> DamageEvent {
+        DamageEvent { amount, victim: EntityId::from(VICTIM), clock: GameClock(clock) }
+    }
+
+    fn ledger(events: Vec<DamageEvent>) -> HashMap<EntityId, Vec<DamageEvent>> {
+        HashMap::from([(EntityId::from(AGGRESSOR), events)])
+    }
+
+    fn total(union: DamageUnion) -> f32 {
+        union.finish()[&EntityId::from(AGGRESSOR)].iter().map(|event| event.amount).sum()
+    }
+
+    #[test]
+    fn hits_landing_in_the_same_tick_all_count() {
+        let mut union = DamageUnion::default();
+        union.add(&ledger(vec![hit(100.0, 5.0), hit(100.0, 5.0), hit(250.0, 5.0)]), 0.0);
+
+        assert_eq!(total(union), 450.0);
+    }
+
+    #[test]
+    fn a_hit_two_recordings_saw_counts_once() {
+        let mut union = DamageUnion::default();
+        union.add(&ledger(vec![hit(100.0, 5.0), hit(300.0, 9.0)]), 0.0);
+        union.add(&ledger(vec![hit(100.0, 5.0)]), 0.0);
+
+        assert_eq!(total(union), 400.0);
+    }
+
+    #[test]
+    fn a_tick_keeps_the_hits_of_the_recording_that_saw_the_most() {
+        let mut union = DamageUnion::default();
+        union.add(&ledger(vec![hit(100.0, 5.0)]), 0.0);
+        union.add(&ledger(vec![hit(100.0, 5.0), hit(100.0, 5.0), hit(100.0, 5.0)]), 0.0);
+
+        assert_eq!(total(union), 300.0);
+    }
+
+    #[test]
+    fn same_tick_hits_of_different_amounts_are_told_apart() {
+        let mut union = DamageUnion::default();
+        union.add(&ledger(vec![hit(100.0, 5.0), hit(250.0, 5.0)]), 0.0);
+        union.add(&ledger(vec![hit(300.0, 5.0), hit(100.0, 5.0), hit(250.0, 5.0)]), 0.0);
+
+        assert_eq!(total(union), 650.0);
+    }
 }

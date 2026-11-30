@@ -8,7 +8,10 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::io::Cursor;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::sync::Arc;
 
 use vfs::FileSystem;
 use vfs::VfsMetadata;
@@ -102,7 +105,7 @@ struct FileLocation {
 /// Paths match the game's resource paths (e.g. `content/gameplay/.../foo.visual`).
 #[derive(Debug)]
 pub struct AssetsBinVfs {
-    data: Vec<u8>,
+    data: std::sync::Arc<Vec<u8>>,
     files: HashMap<String, FileLocation>,
     dirs: HashMap<String, Vec<String>>,
 }
@@ -146,9 +149,23 @@ impl AssetsBinVfs {
     /// prototype record to its byte range within `data`, then discards
     /// the parsed database. Only the raw bytes and the index are retained.
     pub fn new(data: Vec<u8>) -> Result<Self, rootcause::Report<AssetsBinError>> {
+        Self::from_shared(std::sync::Arc::new(data))
+    }
+
+    /// The same, over a blob the caller already holds.
+    ///
+    /// The blob is 174 MiB, and a reader who opens the armor viewer needs it
+    /// both as paths (here) and as bytes ([`Self::bytes`]); sharing one copy is
+    /// what keeps it from being held twice.
+    pub fn from_shared(data: std::sync::Arc<Vec<u8>>) -> Result<Self, rootcause::Report<AssetsBinError>> {
         let db = assets_bin::parse_assets_bin(&data)?;
         let (files, dirs) = Self::build_index(&db, &data);
         Ok(Self { data, files, dirs })
+    }
+
+    /// The raw blob this VFS indexes, for a caller that also needs to parse it.
+    pub fn bytes(&self) -> &std::sync::Arc<Vec<u8>> {
+        &self.data
     }
 
     fn build_index(
@@ -252,6 +269,52 @@ impl AssetsBinVfs {
     }
 }
 
+struct ArcSliceReader {
+    data: Arc<Vec<u8>>,
+    start: usize,
+    end: usize,
+    pos: usize,
+}
+
+impl ArcSliceReader {
+    fn new(data: Arc<Vec<u8>>, start: usize, end: usize) -> Self {
+        let clamped_start = start.min(data.len());
+        let clamped_end = end.min(data.len()).max(clamped_start);
+        Self { data, start: clamped_start, end: clamped_end, pos: clamped_start }
+    }
+}
+
+impl Read for ArcSliceReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let avail = self.end.saturating_sub(self.pos);
+        let to_copy = avail.min(buf.len());
+        if to_copy == 0 {
+            return Ok(0);
+        }
+        buf[..to_copy].copy_from_slice(&self.data[self.pos..self.pos + to_copy]);
+        self.pos += to_copy;
+        Ok(to_copy)
+    }
+}
+
+impl Seek for ArcSliceReader {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let len = (self.end - self.start) as i64;
+        let cur = (self.pos - self.start) as i64;
+        let next = match style {
+            SeekFrom::Start(n) => n as i64,
+            SeekFrom::End(d) => len + d,
+            SeekFrom::Current(d) => cur + d,
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before start of virtual file"));
+        }
+        let clamped = (next as usize).min(self.end - self.start);
+        self.pos = self.start + clamped;
+        Ok((self.pos - self.start) as u64)
+    }
+}
+
 fn lookup_key(path: &str) -> &str {
     if path.is_empty() { "/" } else { path }
 }
@@ -270,8 +333,7 @@ impl FileSystem for AssetsBinVfs {
     fn open_file(&self, path: &str) -> vfs::VfsResult<Box<dyn vfs::SeekAndRead + Send>> {
         let key = lookup_key(path);
         let loc = self.files.get(key).ok_or_else(|| vfs::VfsError::from(VfsErrorKind::FileNotFound))?;
-        let data = self.data[loc.byte_offset..loc.byte_end].to_vec();
-        Ok(Box::new(Cursor::new(data)))
+        Ok(Box::new(ArcSliceReader::new(Arc::clone(&self.data), loc.byte_offset, loc.byte_end)))
     }
 
     fn create_file(&self, _path: &str) -> vfs::VfsResult<Box<dyn vfs::SeekAndWrite + Send>> {

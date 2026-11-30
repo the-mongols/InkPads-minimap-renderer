@@ -18,19 +18,189 @@ pub enum TextureError {
     PngEncode(String),
 }
 
-/// Force all alpha values to 255 in an RGBA8 PNG buffer.
-/// Re-decodes and re-encodes the PNG. Used for model textures where the DDS alpha
-/// channel stores non-opacity data (height, roughness).
-pub fn force_png_opaque(png_bytes: &mut Vec<u8>) {
+/// Longest-edge pixel budget for a decoded texture.
+///
+/// Zero is not representable: a budget of no pixels describes no image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MaxEdge(u32);
+
+impl MaxEdge {
+    pub fn new(pixels: u32) -> Option<Self> {
+        (pixels > 0).then_some(Self(pixels))
+    }
+
+    pub fn pixels(self) -> u32 {
+        self.0
+    }
+
+    /// Whether an image of `width` by `height` already fits the budget.
+    fn fits(self, width: u32, height: u32) -> bool {
+        width.max(height) <= self.0
+    }
+}
+
+/// Requested detail level for a game texture.
+///
+/// WoWs stores a texture as a ladder of successive halvings: a `.dds` file
+/// holding the mip chain from 512 down, plus up to three single-mip files above
+/// it (`.dd2`, `.dd1`, `.dd0`), each double the one below. Only the tiers a
+/// texture needs exist, and the ones present always form a contiguous chain down
+/// to the `.dds` top mip, so `.dd0` is 2x, 4x, or 8x that mip depending on how
+/// many tiers there are.
+///
+/// [`Full`](Self::Full) takes the largest tier. [`Capped`](Self::Capped) takes
+/// the largest tier and stored mip that stay within budget, so a small budget
+/// skips the multi-megabyte read outright instead of decoding 4096 pixels and
+/// scaling the result down. [`Tiers`](Self::Tiers) steps down that authored
+/// ladder by rank rather than by pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextureLod {
+    #[default]
+    Full,
+    Capped(MaxEdge),
+    Tiers(TierDrop),
+}
+
+impl TextureLod {
+    /// Build from a longest-edge pixel count. `None`, and any count that is not
+    /// a valid [`MaxEdge`], mean full detail.
+    pub fn from_max_edge(pixels: Option<u32>) -> Self {
+        match pixels.and_then(MaxEdge::new) {
+            Some(edge) => Self::Capped(edge),
+            None => Self::Full,
+        }
+    }
+
+    /// Match a mesh LOD index by rank: mesh LOD `k` takes the `k`-th texture
+    /// tier down. Both ladders are authored by the game, so equal ranks pair
+    /// the geometry detail with the texture detail shipped alongside it.
+    ///
+    /// Pixel sizes cannot do this job: the same rank is 4096 on a hull atlas and
+    /// 512 on a small fitting, and a texture only has the tiers it was given.
+    pub fn from_mesh_lod(lod: usize) -> Self {
+        match TierDrop::new(lod) {
+            Some(drop) => Self::Tiers(drop),
+            None => Self::Full,
+        }
+    }
+
+    fn budget(self) -> Option<MaxEdge> {
+        match self {
+            Self::Full | Self::Tiers(_) => None,
+            Self::Capped(edge) => Some(edge),
+        }
+    }
+}
+
+/// How many tiers to step down a texture's authored ladder.
+///
+/// Zero is not representable: dropping no tiers is [`TextureLod::Full`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TierDrop(usize);
+
+impl TierDrop {
+    pub fn new(tiers: usize) -> Option<Self> {
+        (tiers > 0).then_some(Self(tiers))
+    }
+
+    pub fn tiers(self) -> usize {
+        self.0
+    }
+}
+
+/// Single-mip tier suffixes stacked above the `.dds` mip tail, largest first.
+pub(crate) const DDS_TIER_SUFFIXES: [&str; 3] = ["dd0", "dd1", "dd2"];
+
+/// Read a whole file from the VFS, treating an empty file as absent.
+pub(crate) fn read_vfs_file(vfs: &vfs::VfsPath, path: &str) -> Option<Vec<u8>> {
+    let vfs_path = vfs.join(path).ok()?;
+    let mut file = vfs_path.open_file().ok()?;
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut data).ok()?;
+    (!data.is_empty()).then_some(data)
+}
+
+pub(crate) fn vfs_file_exists(vfs: &vfs::VfsPath, path: &str) -> bool {
+    vfs.join(path).and_then(|p| p.exists()).unwrap_or(false)
+}
+
+/// Top-mip dimensions of a DDS, without decoding any pixels.
+fn dds_top_dims(dds_bytes: &[u8]) -> Option<(u32, u32)> {
+    let dds = image_dds::ddsfile::Dds::read(&mut Cursor::new(dds_bytes)).ok()?;
+    Some((dds.get_width(), dds.get_height()))
+}
+
+/// Top-mip longest edge of a DDS buffer, without decoding any pixels.
+fn dds_top_edge(dds_bytes: &[u8]) -> Option<u32> {
+    let (w, h) = dds_top_dims(dds_bytes)?;
+    Some(w.max(h))
+}
+
+/// The authored resolution ladder for a `.dds` path, largest tier first.
+///
+/// Reads only the tail (the cheapest file) plus one existence check per tier:
+/// tiers double going up, so the tail's top mip sizes the whole ladder with no
+/// decode and no read of the large files.
+pub fn texture_ladder(vfs: &vfs::VfsPath, path: &str) -> Option<Vec<(u32, u32)>> {
+    let stem = path.strip_suffix(".dds")?;
+    let tail = read_vfs_file(vfs, path)?;
+    let (tw, th) = dds_top_dims(&tail)?;
+    let present = DDS_TIER_SUFFIXES.into_iter().filter(|s| vfs_file_exists(vfs, &format!("{stem}.{s}"))).count();
+
+    let mut tiers = Vec::with_capacity(present + 1);
+    for doublings in (1..=present as u32).rev() {
+        tiers.push((tw.checked_shl(doublings).unwrap_or(u32::MAX), th.checked_shl(doublings).unwrap_or(u32::MAX)));
+    }
+    tiers.push((tw, th));
+    Some(tiers)
+}
+
+/// Read the highest-resolution tier available for `stem`, falling back down the
+/// ladder to the `.dds` tail.
+fn read_highest_tier(vfs: &vfs::VfsPath, stem: &str, tail_path: &str) -> Option<Vec<u8>> {
+    for suffix in DDS_TIER_SUFFIXES {
+        if let Some(data) = read_vfs_file(vfs, &format!("{stem}.{suffix}")) {
+            return Some(data);
+        }
+    }
+    read_vfs_file(vfs, tail_path)
+}
+
+/// Read the tier `drop` steps below the top of this texture's own ladder.
+///
+/// The ladder is the tiers the texture actually has, largest first, ending at
+/// the `.dds` tail. A drop past the end clamps to the tail, which is the lowest
+/// separately authored level; going below it is a pixel budget's job, not a
+/// rank's. Existence checks size the ladder, so exactly one file is read.
+fn read_tier_below_top(vfs: &vfs::VfsPath, stem: &str, tail_path: &str, drop: TierDrop) -> Option<Vec<u8>> {
+    let present: Vec<&str> =
+        DDS_TIER_SUFFIXES.into_iter().filter(|s| vfs_file_exists(vfs, &format!("{stem}.{s}"))).collect();
+
+    // Walk down from the requested rank so a tier that fails to read falls back
+    // to the next smaller one rather than aborting the load.
+    for suffix in present.into_iter().skip(drop.tiers()) {
+        if let Some(data) = read_vfs_file(vfs, &format!("{stem}.{suffix}")) {
+            return Some(data);
+        }
+    }
+    read_vfs_file(vfs, tail_path)
+}
+
+/// Rewrites the alpha of an RGBA8 PNG buffer to what `alpha` draws (see
+/// [`AlphaMode::apply`]). Re-decodes and re-encodes the PNG; a masked or
+/// blended material's PNG is left as it is.
+pub fn apply_png_alpha(png_bytes: &mut Vec<u8>, alpha: AlphaMode) {
     use image_dds::image::ImageReader;
+
+    if alpha != AlphaMode::Opaque {
+        return;
+    }
     let Ok(reader) = ImageReader::new(Cursor::new(&*png_bytes)).with_guessed_format() else {
         return;
     };
     let Ok(img) = reader.decode() else { return };
     let mut rgba = img.into_rgba8();
-    for pixel in rgba.pixels_mut() {
-        pixel[3] = 255;
-    }
+    alpha.apply(&mut rgba);
     let mut buf = Vec::new();
     if PngEncoder::new(&mut buf)
         .write_image(rgba.as_raw(), rgba.width(), rgba.height(), ExtendedColorType::Rgba8)
@@ -40,129 +210,172 @@ pub fn force_png_opaque(png_bytes: &mut Vec<u8>) {
     }
 }
 
-/// Decode DDS bytes to PNG bytes (RGBA8), optionally downsampling to a max size.
-///
-/// If `max_size` is `Some(n)`, the image is downsampled using box filtering so
-/// that neither dimension exceeds `n`. This is a simple but effective way to
-/// reduce texture memory for map-scale visualization.
-pub fn dds_to_png_resized(dds_bytes: &[u8], max_size: Option<u32>) -> Result<Vec<u8>, Report<TextureError>> {
-    let dds = image_dds::ddsfile::Dds::read(&mut Cursor::new(dds_bytes))
-        .map_err(|e| Report::new(TextureError::DdsParse(e.to_string())))?;
+/// Box-filter `image` down so that neither dimension exceeds `edge`.
+fn downsample(image: &RgbaImage, edge: MaxEdge) -> RgbaImage {
+    let (w, h) = (image.width(), image.height());
+    let max = edge.pixels();
+    let scale = (max as f32 / w as f32).min(max as f32 / h as f32);
+    let nw = ((w as f32 * scale) as u32).max(1);
+    let nh = ((h as f32 * scale) as u32).max(1);
 
-    let rgba_image =
-        image_dds::image_from_dds(&dds, 0).map_err(|e| Report::new(TextureError::DdsDecode(e.to_string())))?;
-
-    let (w, h) = (rgba_image.width(), rgba_image.height());
-
-    // Downsample if needed.
-    let (out_w, out_h, pixels) = if let Some(max) = max_size
-        && (w > max || h > max)
-    {
-        let scale = (max as f32 / w as f32).min(max as f32 / h as f32);
-        let nw = ((w as f32 * scale) as u32).max(1);
-        let nh = ((h as f32 * scale) as u32).max(1);
-        let src = rgba_image.as_raw();
-        let mut dst = vec![0u8; (nw * nh * 4) as usize];
-        // Box filter: average source pixels that map to each destination pixel.
-        for dy in 0..nh {
-            let sy0 = (dy as f64 * h as f64 / nh as f64) as u32;
-            let sy1 = (((dy + 1) as f64 * h as f64 / nh as f64) as u32).min(h);
-            for dx in 0..nw {
-                let sx0 = (dx as f64 * w as f64 / nw as f64) as u32;
-                let sx1 = (((dx + 1) as f64 * w as f64 / nw as f64) as u32).min(w);
-                let mut r = 0u32;
-                let mut g = 0u32;
-                let mut b = 0u32;
-                let mut a = 0u32;
-                let mut count = 0u32;
-                for sy in sy0..sy1 {
-                    for sx in sx0..sx1 {
-                        let i = (sy * w + sx) as usize * 4;
-                        r += src[i] as u32;
-                        g += src[i + 1] as u32;
-                        b += src[i + 2] as u32;
-                        a += src[i + 3] as u32;
-                        count += 1;
+    let src = image.as_raw();
+    let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
+    // Average the source pixels covered by each destination pixel.
+    for dy in 0..nh {
+        let sy0 = (dy as f64 * h as f64 / nh as f64) as u32;
+        let sy1 = (((dy + 1) as f64 * h as f64 / nh as f64) as u32).min(h);
+        for dx in 0..nw {
+            let sx0 = (dx as f64 * w as f64 / nw as f64) as u32;
+            let sx1 = (((dx + 1) as f64 * w as f64 / nw as f64) as u32).min(w);
+            let mut acc = [0u32; 4];
+            let mut count = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let i = (sy * w + sx) as usize * 4;
+                    for (c, a) in acc.iter_mut().enumerate() {
+                        *a += src[i + c] as u32;
                     }
+                    count += 1;
                 }
-                if count > 0 {
-                    let di = (dy * nw + dx) as usize * 4;
-                    dst[di] = (r / count) as u8;
-                    dst[di + 1] = (g / count) as u8;
-                    dst[di + 2] = (b / count) as u8;
-                    dst[di + 3] = (a / count) as u8;
+            }
+            let di = (dy * nw + dx) as usize * 4;
+            for (c, a) in acc.iter().enumerate() {
+                // count is zero only when the source rect was empty, which
+                // leaves the destination pixel at its zeroed default.
+                if let Some(mean) = a.checked_div(count) {
+                    dst[di + c] = mean as u8;
                 }
             }
         }
-        (nw, nh, dst)
-    } else {
-        (w, h, rgba_image.into_raw())
-    };
+    }
 
-    let mut png_buf = Vec::new();
-    PngEncoder::new(&mut png_buf)
-        .write_image(&pixels, out_w, out_h, ExtendedColorType::Rgba8)
-        .map_err(|e| Report::new(TextureError::PngEncode(e.to_string())))?;
-
-    Ok(png_buf)
+    RgbaImage::from_raw(nw, nh, dst).unwrap_or_else(|| RgbaImage::new(nw, nh))
 }
 
-/// Decode DDS bytes to PNG bytes (RGBA8).
-pub fn dds_to_png(dds_bytes: &[u8]) -> Result<Vec<u8>, Report<TextureError>> {
+/// Largest stored mip level of `dds` that fits `lod`'s budget.
+///
+/// Returns the smallest stored mip when even that exceeds the budget; the caller
+/// box-filters the remainder.
+fn best_mip(dds: &image_dds::ddsfile::Dds, lod: TextureLod) -> u32 {
+    let Some(edge) = lod.budget() else {
+        return 0;
+    };
+    let levels = dds.get_num_mipmap_levels().max(1);
+    let (mut w, mut h) = (dds.get_width().max(1), dds.get_height().max(1));
+    for mip in 0..levels {
+        if edge.fits(w, h) {
+            return mip;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    levels - 1
+}
+
+/// Decode DDS bytes to an RGBA8 image at no more than `lod`'s budget.
+///
+/// Prefers a stored mip over box filtering, so a texture whose own chain can
+/// serve the request never pays for a full-size decode.
+pub(crate) fn decode_dds(dds_bytes: &[u8], lod: TextureLod) -> Result<RgbaImage, Report<TextureError>> {
     let dds = image_dds::ddsfile::Dds::read(&mut Cursor::new(dds_bytes))
         .map_err(|e| Report::new(TextureError::DdsParse(e.to_string())))?;
 
-    let rgba_image =
-        image_dds::image_from_dds(&dds, 0).map_err(|e| Report::new(TextureError::DdsDecode(e.to_string())))?;
+    let image = image_dds::image_from_dds(&dds, best_mip(&dds, lod))
+        .map_err(|e| Report::new(TextureError::DdsDecode(e.to_string())))?;
 
+    Ok(match lod.budget() {
+        Some(edge) if !edge.fits(image.width(), image.height()) => downsample(&image, edge),
+        _ => image,
+    })
+}
+
+pub(crate) fn encode_png(image: &RgbaImage) -> Result<Vec<u8>, Report<TextureError>> {
     let mut png_buf = Vec::new();
     PngEncoder::new(&mut png_buf)
-        .write_image(rgba_image.as_raw(), rgba_image.width(), rgba_image.height(), ExtendedColorType::Rgba8)
+        .write_image(image.as_raw(), image.width(), image.height(), ExtendedColorType::Rgba8)
         .map_err(|e| Report::new(TextureError::PngEncode(e.to_string())))?;
-
     Ok(png_buf)
 }
 
-/// Bake a tiled camouflage tile texture with color scheme replacement.
+/// Decode DDS bytes to PNG bytes (RGBA8) at no more than `lod`'s budget.
+pub fn dds_to_png(dds_bytes: &[u8], lod: TextureLod) -> Result<Vec<u8>, Report<TextureError>> {
+    encode_png(&decode_dds(dds_bytes, lod)?)
+}
+
+/// Bake a color-indexed camouflage mask into RGBA using a color scheme.
 ///
-/// The tile texture is a color-indexed mask where R/G/B/Black zones correspond
-/// to color1/color2/color3/color0 from the color scheme. This function replaces
-/// each zone with the appropriate color and returns the result as PNG.
-pub fn bake_tiled_camo_png(tile_dds_bytes: &[u8], colors: &[[f32; 4]; 4]) -> Result<Vec<u8>, Report<TextureError>> {
-    let dds = image_dds::ddsfile::Dds::read(&mut Cursor::new(tile_dds_bytes))
-        .map_err(|e| Report::new(TextureError::DdsParse(e.to_string())))?;
+/// The mask's R/G/B zones map to color1/color2/color3. The black zone maps to color0, but its
+/// meaning depends on `black_passthrough`:
+/// - A per-ship painted mask (the camo maps 1:1 to the ship's UV atlas, `tiled=false`) leaves the
+///   parts it does not paint black to mean "no camo here". Those texels pass through to the base
+///   albedo (keeping the red anti-fouling below the waterline and the stock detail in unpainted
+///   areas), so they are baked transparent (alpha 0) and the caller composites over the base. The
+///   RGB is left at color0 so DXT edge blends fringe with the camo's own dark tone, not black.
+/// - A repeating tile (`tiled=true`, e.g. an ERDL/dazzle pattern) uses black as a real pattern
+///   color: the whole ship is covered, so black bakes to opaque color0 with no passthrough.
+pub fn bake_tiled_camo_png(
+    tile_dds_bytes: &[u8],
+    colors: &[[f32; 4]; 4],
+    black_passthrough: bool,
+    lod: TextureLod,
+) -> Result<Vec<u8>, Report<TextureError>> {
+    let mut rgba_image = decode_dds(tile_dds_bytes, lod)?;
 
-    let mut rgba_image =
-        image_dds::image_from_dds(&dds, 0).map_err(|e| Report::new(TextureError::DdsDecode(e.to_string())))?;
-
+    let black_alpha = if black_passthrough { 0 } else { 255 };
     for pixel in rgba_image.pixels_mut() {
         let [r, g, b, _a] = pixel.0;
         // Determine zone by dominant channel. DXT1 compression may blend
         // edge pixels, but dominant-channel detection handles this well.
-        let color = if r > g && r > b && r > 30 {
-            &colors[1] // Red zone → color1
+        let (color, alpha) = if r > g && r > b && r > 30 {
+            (&colors[1], 255) // Red zone → color1
         } else if g > r && g > b && g > 30 {
-            &colors[2] // Green zone → color2
+            (&colors[2], 255) // Green zone → color2
         } else if b > r && b > g && b > 30 {
-            &colors[3] // Blue zone → color3
+            (&colors[3], 255) // Blue zone → color3
         } else {
-            &colors[0] // Black/dark zone → color0
+            (&colors[0], black_alpha) // Black zone → color0 (opaque tile) or passthrough (per-ship mask)
         };
         // Convert linear float [0,1] to sRGB [0,255]
         pixel.0 = [
             (linear_to_srgb(color[0]) * 255.0) as u8,
             (linear_to_srgb(color[1]) * 255.0) as u8,
             (linear_to_srgb(color[2]) * 255.0) as u8,
-            (color[3].clamp(0.0, 1.0) * 255.0) as u8,
+            alpha,
         ];
     }
 
-    let mut png_buf = Vec::new();
-    PngEncoder::new(&mut png_buf)
-        .write_image(rgba_image.as_raw(), rgba_image.width(), rgba_image.height(), ExtendedColorType::Rgba8)
-        .map_err(|e| Report::new(TextureError::PngEncode(e.to_string())))?;
+    encode_png(&rgba_image)
+}
 
-    Ok(png_buf)
+/// Fraction of pixels that look like a colorizable zone mask: red/green/blue-dominant
+/// (dominant channel > 30, the same dominance conditions as `bake_tiled_camo_png`) or
+/// near-black (all channels <= 30). A high fraction (>= 0.9) means the texture is a zone
+/// mask to colorize with a color scheme; a low fraction means a real painted albedo that
+/// must render raw.
+///
+/// Judges the top mip of whatever tier the caller loaded. Compression blends zone
+/// edges, so a lower tier scores marginally lower; a mask near the threshold can
+/// therefore classify differently across [`TextureLod`] settings.
+pub fn zone_mask_fraction(dds_bytes: &[u8]) -> Option<f32> {
+    let dds = image_dds::ddsfile::Dds::read(&mut Cursor::new(dds_bytes)).ok()?;
+    let img = image_dds::image_from_dds(&dds, 0).ok()?;
+    let mut total = 0usize;
+    let mut zone = 0usize;
+    for pixel in img.pixels() {
+        let [r, g, b, _a] = pixel.0;
+        total += 1;
+        let is_zone = (r > g && r > b && r > 30)
+            || (g > r && g > b && g > 30)
+            || (b > r && b > g && b > 30)
+            || (r <= 30 && g <= 30 && b <= 30);
+        if is_zone {
+            zone += 1;
+        }
+    }
+    if total == 0 {
+        return Some(0.0);
+    }
+    Some(zone as f32 / total as f32)
 }
 
 /// Convert a linear-space color component to sRGB.
@@ -173,12 +386,54 @@ fn linear_to_srgb(c: f32) -> f32 {
 
 const TEXTURE_BASE: &str = "content/gameplay/common/camouflage/textures";
 
-/// Load raw DDS bytes from an absolute VFS path.
-pub fn load_dds_from_vfs(vfs: &vfs::VfsPath, path: &str) -> Option<Vec<u8>> {
-    let mut data = Vec::new();
-    let mut file = vfs.join(path).ok()?.open_file().ok()?;
-    std::io::Read::read_to_end(&mut file, &mut data).ok()?;
-    if data.is_empty() { None } else { Some(data) }
+/// Load raw DDS bytes for a `.dds` path, choosing the tier `lod` asks for.
+///
+/// A capped request reads the `.dds` tail first: it is the cheapest file and its
+/// top mip anchors the ladder, so the size of every tier above follows from how
+/// many of them exist. That lets the largest tier within budget be read directly,
+/// with no speculative reads of the tiers above it.
+pub fn load_dds_from_vfs(vfs: &vfs::VfsPath, path: &str, lod: TextureLod) -> Option<Vec<u8>> {
+    let Some(stem) = path.strip_suffix(".dds") else {
+        return read_vfs_file(vfs, path);
+    };
+
+    if let TextureLod::Tiers(drop) = lod {
+        return read_tier_below_top(vfs, stem, path, drop);
+    }
+
+    let Some(budget) = lod.budget() else {
+        return read_highest_tier(vfs, stem, path);
+    };
+
+    // Without the tail there is nothing to size the ladder against.
+    let Some(tail) = read_vfs_file(vfs, path) else {
+        return read_highest_tier(vfs, stem, path);
+    };
+    let Some(tail_edge) = dds_top_edge(&tail) else {
+        return Some(tail);
+    };
+    if budget.pixels() <= tail_edge {
+        // The tail's own chain covers the request; the decode picks the mip.
+        return Some(tail);
+    }
+
+    let present: Vec<&str> =
+        DDS_TIER_SUFFIXES.into_iter().filter(|s| vfs_file_exists(vfs, &format!("{stem}.{s}"))).collect();
+
+    // Tiers double going up, so the i-th of `n` present tiers (largest first)
+    // sits `n - i` doublings above the tail. Largest first means the first tier
+    // that fits the budget is the best one that does.
+    for (i, suffix) in present.iter().enumerate() {
+        let doublings = (present.len() - i) as u32;
+        let edge = tail_edge.checked_shl(doublings).unwrap_or(u32::MAX);
+        if edge <= budget.pixels()
+            && let Some(data) = read_vfs_file(vfs, &format!("{stem}.{suffix}"))
+        {
+            return Some(data);
+        }
+    }
+
+    Some(tail)
 }
 
 /// MFM name suffixes that don't appear in texture filenames.
@@ -222,29 +477,51 @@ const TEXTURE_CHANNEL_SUFFIXES: &[&str] = &["_a", "_mg", "_mgn"];
 /// turret models where the texture name differs from the MFM name.
 ///
 /// Returns `(base_name, dds_bytes)` if found, or `None`.
-pub fn load_texture_bytes(vfs: &vfs::VfsPath, mfm_stem: &str, scheme: &str) -> Option<(String, Vec<u8>)> {
-    for base in texture_base_names(mfm_stem) {
-        // Try explicit albedo channel first ({base}_{scheme}_a), then direct ({base}_{scheme}).
-        let candidates = [
-            format!("{TEXTURE_BASE}/{base}_{scheme}_a.dd0"),
-            format!("{TEXTURE_BASE}/{base}_{scheme}_a.dds"),
-            format!("{TEXTURE_BASE}/{base}_{scheme}.dd0"),
-            format!("{TEXTURE_BASE}/{base}_{scheme}.dds"),
-        ];
-
-        for path in &candidates {
-            if let Ok(vfs_path) = vfs.join(path)
-                && let Ok(mut file) = vfs_path.open_file()
-            {
-                let mut data = Vec::new();
-                if std::io::Read::read_to_end(&mut file, &mut data).is_ok() && !data.is_empty() {
-                    return Some((base, data));
-                }
-            }
+pub fn load_texture_bytes(
+    vfs: &vfs::VfsPath,
+    mfm_stem: &str,
+    scheme: &str,
+    lod: TextureLod,
+) -> Option<(String, Vec<u8>)> {
+    // Tries every candidate for real: a resolved path that merely *exists* can
+    // still fail to load (e.g. a zero-length placeholder shadowing a later,
+    // real candidate), and the loader must not stop there.
+    for (base, path) in scheme_texture_candidates(mfm_stem, scheme) {
+        if let Some(data) = load_dds_from_vfs(vfs, &path, lod) {
+            return Some((base, data));
         }
     }
-
     None
+}
+
+/// Ordered `(base_name, path)` candidates a scheme's texture might resolve to
+/// for `mfm_stem`: explicit albedo channel first, then direct replacement, for
+/// every name [`texture_base_names`] yields. Shared by [`load_texture_bytes`]
+/// and [`scheme_texture_path`] so the two never drift on candidate order.
+fn scheme_texture_candidates(mfm_stem: &str, scheme: &str) -> Vec<(String, String)> {
+    let mut candidates = Vec::new();
+    for base in texture_base_names(mfm_stem) {
+        // Try explicit albedo channel first ({base}_{scheme}_a), then direct ({base}_{scheme}).
+        let albedo = format!("{TEXTURE_BASE}/{base}_{scheme}_a.dds");
+        let direct = format!("{TEXTURE_BASE}/{base}_{scheme}.dds");
+        candidates.push((base.clone(), albedo));
+        candidates.push((base, direct));
+    }
+    candidates
+}
+
+/// The DDS path a scheme's texture resolves to for `mfm_stem`, without reading
+/// it. Pricing an export must not pay for a decode, so this is a cheap
+/// existence check rather than [`load_texture_bytes`]'s "did it actually load" -
+/// a same-named zero-length file could in principle shadow a later, real
+/// candidate here and price it as absent, which is an acceptable miss for a
+/// best-effort price (see `size_model`'s "contributes zero" policy) but must
+/// never happen in [`load_texture_bytes`], which does not share this shortcut.
+pub fn scheme_texture_path(vfs: &vfs::VfsPath, mfm_stem: &str, scheme: &str) -> Option<String> {
+    scheme_texture_candidates(mfm_stem, scheme)
+        .into_iter()
+        .find(|(_, path)| vfs_file_exists(vfs, path))
+        .map(|(_, path)| path)
 }
 
 /// Load the base albedo texture for a hull mesh from the VFS.
@@ -254,12 +531,31 @@ pub fn load_texture_bytes(vfs: &vfs::VfsPath, mfm_stem: &str, scheme: &str) -> O
 /// the ship folder, e.g.:
 /// `content/gameplay/japan/ship/battleship/textures/JSB039_Yamato_1945_Hull_a.dd0`
 ///
-/// Prefers `.dd0` (highest resolution, typically 4096x4096) over `.dds` (low-res
-/// 512x512 mip tail). Falls back to searching the MFM's own directory.
+/// The tier within each candidate is chosen by `lod`. Falls back to searching the
+/// MFM's own directory.
 ///
 /// `mfm_full_path` is the full VFS path to the MFM file (e.g. ending in `.mfm`).
 /// Returns DDS bytes if found.
-pub fn load_base_albedo_bytes(vfs: &vfs::VfsPath, mfm_full_path: &str) -> Option<Vec<u8>> {
+pub fn load_base_albedo_bytes(vfs: &vfs::VfsPath, mfm_full_path: &str, lod: TextureLod) -> Option<Vec<u8>> {
+    // Tries every candidate for real: a resolved path that merely *exists* can
+    // still fail to load (e.g. a zero-length placeholder shadowing a later,
+    // real candidate), and the loader must not stop there.
+    for path in base_albedo_candidates(mfm_full_path)? {
+        if let Some(data) = load_dds_from_vfs(vfs, &path, lod) {
+            return Some(data);
+        }
+    }
+    None
+}
+
+/// Ordered candidate paths for a hull mesh's base albedo: the `textures/`
+/// sibling directory, the MFM's own directory, and its `TILED/` subdirectory,
+/// each tried with the `_a` then `_od` albedo suffix, for every name
+/// [`texture_base_names`] yields. Shared by [`load_base_albedo_bytes`] and
+/// [`base_albedo_path`] so the two never drift on candidate order.
+///
+/// `mfm_full_path` is the full VFS path to the MFM file (e.g. ending in `.mfm`).
+fn base_albedo_candidates(mfm_full_path: &str) -> Option<Vec<String>> {
     let dir = mfm_full_path.rsplit_once('/')?.0;
     let mfm_filename = mfm_full_path.rsplit_once('/')?.1;
     let stem = mfm_filename.strip_suffix(".mfm")?;
@@ -275,33 +571,31 @@ pub fn load_base_albedo_bytes(vfs: &vfs::VfsPath, mfm_full_path: &str) -> Option
     // (underwater TILEDLAND materials store textures in a TILED/ subdirectory).
     let tiled_subdir = format!("{dir}/TILED");
 
+    let mut candidates = Vec::new();
     for base in texture_base_names(stem) {
-        // Build candidate paths: prefer dd0 (high-res) over dds (low-res mip tail).
-        let mut candidates = Vec::new();
         for suffix in &albedo_suffixes {
             if let Some(tex_dir) = &tex_sibling_dir {
-                candidates.push(format!("{tex_dir}/{base}{suffix}.dd0"));
                 candidates.push(format!("{tex_dir}/{base}{suffix}.dds"));
             }
-            candidates.push(format!("{dir}/{base}{suffix}.dd0"));
             candidates.push(format!("{dir}/{base}{suffix}.dds"));
-            candidates.push(format!("{tiled_subdir}/{base}{suffix}.dd0"));
             candidates.push(format!("{tiled_subdir}/{base}{suffix}.dds"));
         }
-
-        for path in &candidates {
-            if let Ok(vfs_path) = vfs.join(path)
-                && let Ok(mut file) = vfs_path.open_file()
-            {
-                let mut data = Vec::new();
-                if std::io::Read::read_to_end(&mut file, &mut data).is_ok() && !data.is_empty() {
-                    return Some(data);
-                }
-            }
-        }
     }
+    Some(candidates)
+}
 
-    None
+/// The base albedo DDS path for a hull mesh's MFM, without reading it.
+/// Pricing an export must not pay for a decode, so this is a cheap existence
+/// check rather than [`load_base_albedo_bytes`]'s "did it actually load" - a
+/// same-named zero-length file could in principle shadow a later, real
+/// candidate here and price it as absent, which is an acceptable miss for a
+/// best-effort price (see `size_model`'s "contributes zero" policy) but must
+/// never happen in [`load_base_albedo_bytes`], which does not share this
+/// shortcut.
+///
+/// `mfm_full_path` is the full VFS path to the MFM file (e.g. ending in `.mfm`).
+pub fn base_albedo_path(vfs: &vfs::VfsPath, mfm_full_path: &str) -> Option<String> {
+    base_albedo_candidates(mfm_full_path)?.into_iter().find(|path| vfs_file_exists(vfs, path))
 }
 
 /// Strip texture channel suffixes (`_a`, `_mg`, `_mgn`) from a raw scheme name.
@@ -322,7 +616,11 @@ fn strip_channel_suffix(scheme: &str) -> &str {
 ///
 /// Multi-channel schemes (e.g. `GW_a` + `GW_mg`) are grouped into a single scheme
 /// name (`GW`). Returns sorted, deduplicated scheme names.
-pub fn discover_texture_schemes(vfs: &vfs::VfsPath, mfm_stems: &[String]) -> Vec<String> {
+pub fn discover_texture_schemes(
+    vfs: &vfs::VfsPath,
+    mfm_stems: &[String],
+    exclude_paths: &std::collections::HashSet<String>,
+) -> Vec<String> {
     let mut schemes = std::collections::BTreeSet::new();
 
     let Ok(tex_dir) = vfs.join(TEXTURE_BASE) else {
@@ -332,7 +630,7 @@ pub fn discover_texture_schemes(vfs: &vfs::VfsPath, mfm_stems: &[String]) -> Vec
         return Vec::new();
     };
 
-    // Collect filenames ending in .dds (base mip level — avoids counting .dd0/.dd1/.dd2 dupes).
+    // Collect filenames ending in .dds (base mip level - avoids counting .dd0/.dd1/.dd2 dupes).
     let dds_names: Vec<String> = entries
         .filter_map(|entry| {
             let name = entry.filename();
@@ -349,6 +647,15 @@ pub fn discover_texture_schemes(vfs: &vfs::VfsPath, mfm_stems: &[String]) -> Vec
                     && !raw_scheme.is_empty()
                 {
                     let scheme = strip_channel_suffix(raw_scheme);
+                    // Skip files that are camouflages.xml zone masks; the mat-camo path
+                    // surfaces those correctly (colorized), so a raw copy here is a wrong duplicate.
+                    // Check the albedo channel variant too, since the scheme name is channel-stripped
+                    // but camouflages.xml references the `_a` file directly.
+                    let base_path = format!("{TEXTURE_BASE}/{base}_{scheme}.dds");
+                    let albedo_path = format!("{TEXTURE_BASE}/{base}_{scheme}_a.dds");
+                    if exclude_paths.contains(&base_path) || exclude_paths.contains(&albedo_path) {
+                        continue;
+                    }
                     schemes.insert(scheme.to_string());
                 }
             }
@@ -363,13 +670,20 @@ pub fn discover_texture_schemes(vfs: &vfs::VfsPath, mfm_stems: &[String]) -> Vec
 // ---------------------------------------------------------------------------
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use image_dds::SurfaceRgba8;
 use image_dds::image::RgbaImage;
 
+use crate::models::assets_bin;
+use crate::models::assets_bin::AssetsBinError;
 use crate::models::assets_bin::PrototypeDatabase;
 use crate::models::material;
 use crate::models::material::MaterialPrototype;
+
+use super::material_alpha::AlphaMode;
+use super::surface_maps::SurfaceMapPaths;
+use super::surface_maps::SurfaceMaps;
 
 /// Resolve a texture selfId hash from an MFM property to a VFS path,
 /// load the DDS bytes, and return them.
@@ -378,19 +692,11 @@ fn load_texture_by_hash(
     db: &PrototypeDatabase<'_>,
     self_id_index: &HashMap<u64, usize>,
     texture_hash: u64,
+    lod: TextureLod,
 ) -> Option<Vec<u8>> {
     let &path_idx = self_id_index.get(&texture_hash)?;
     let full_path = db.reconstruct_path(path_idx, self_id_index);
-
-    // Try .dd0 (high-res) first, then the path as-is (.dds).
-    let dd0_path = if full_path.ends_with(".dds") { Some(full_path.replace(".dds", ".dd0")) } else { None };
-
-    for path in dd0_path.iter().chain(std::iter::once(&full_path)) {
-        if let Some(data) = load_dds_from_vfs(vfs, path) {
-            return Some(data);
-        }
-    }
-    None
+    load_dds_from_vfs(vfs, &full_path, lod)
 }
 
 /// Parse an MFM material from assets.bin given its selfId (material_mfm_path_id).
@@ -427,14 +733,14 @@ pub fn is_tiledland_material(mat: &MaterialPrototype) -> bool {
 /// Note: ODMap is intentionally NOT applied — it requires g_overlayOpacity/g_overlayDepth
 /// shader parameters for correct blending, and naive multiplication darkens the result.
 ///
-/// Returns PNG bytes of the baked albedo texture at the blend map's resolution.
-pub fn bake_tiledland_albedo(
+/// Returns the baked albedo at the blend map's resolution.
+pub(crate) fn bake_tiledland_image(
     mat: &MaterialPrototype,
     vfs: &vfs::VfsPath,
     db: &PrototypeDatabase<'_>,
     self_id_index: &HashMap<u64, usize>,
-    max_size: Option<u32>,
-) -> Option<Vec<u8>> {
+    lod: TextureLod,
+) -> Option<RgbaImage> {
     // Extract material properties.
     let ah_hash = mat.get_texture_hash("AHArray")?;
     let blend_hash = mat.get_texture_hash("blendMap")?;
@@ -447,7 +753,7 @@ pub fn bake_tiledland_albedo(
     let sheen_amount = mat.get_float("sheen").unwrap_or(0.0);
 
     // Load and decode the tile atlas (array texture).
-    let ah_dds_bytes = load_texture_by_hash(vfs, db, self_id_index, ah_hash)?;
+    let ah_dds_bytes = load_texture_by_hash(vfs, db, self_id_index, ah_hash, lod)?;
     let ah_dds = image_dds::ddsfile::Dds::read(&mut Cursor::new(&ah_dds_bytes)).ok()?;
     let num_layers = ah_dds.get_num_array_layers().max(1);
     // Decode only mip 0 of all layers.
@@ -462,12 +768,10 @@ pub fn bake_tiledland_albedo(
     let tile_layers: Vec<Option<RgbaImage>> =
         layer_indices.iter().map(|&idx| ah_surface.get_image(idx, 0, 0)).collect();
 
-    // Load and decode the blend map.
-    let blend_dds_bytes = load_texture_by_hash(vfs, db, self_id_index, blend_hash)?;
-    let blend_img = {
-        let dds = image_dds::ddsfile::Dds::read(&mut Cursor::new(&blend_dds_bytes)).ok()?;
-        image_dds::image_from_dds(&dds, 0).ok()?
-    };
+    // Load and decode the blend map. It sets the output resolution, so decoding it
+    // within budget is what keeps the bake itself within budget.
+    let blend_dds_bytes = load_texture_by_hash(vfs, db, self_id_index, blend_hash, lod)?;
+    let blend_img = decode_dds(&blend_dds_bytes, lod).ok()?;
     let blend_w = blend_img.width();
     let blend_h = blend_img.height();
 
@@ -546,53 +850,23 @@ pub fn bake_tiledland_albedo(
         }
     }
 
-    // Downsample if needed.
-    let (final_w, final_h, pixels) = if let Some(max) = max_size
-        && (out_w > max || out_h > max)
-    {
-        let scale = (max as f32 / out_w as f32).min(max as f32 / out_h as f32);
-        let nw = ((out_w as f32 * scale) as u32).max(1);
-        let nh = ((out_h as f32 * scale) as u32).max(1);
-        let src = output.as_raw();
-        let mut dst = vec![0u8; (nw * nh * 4) as usize];
-        for dy in 0..nh {
-            let sy0 = (dy as f64 * out_h as f64 / nh as f64) as u32;
-            let sy1 = (((dy + 1) as f64 * out_h as f64 / nh as f64) as u32).min(out_h);
-            for dx in 0..nw {
-                let sx0 = (dx as f64 * out_w as f64 / nw as f64) as u32;
-                let sx1 = (((dx + 1) as f64 * out_w as f64 / nw as f64) as u32).min(out_w);
-                let mut ra = 0u32;
-                let mut ga = 0u32;
-                let mut ba = 0u32;
-                let mut count = 0u32;
-                for sy in sy0..sy1 {
-                    for sx in sx0..sx1 {
-                        let i = (sy * out_w + sx) as usize * 4;
-                        ra += src[i] as u32;
-                        ga += src[i + 1] as u32;
-                        ba += src[i + 2] as u32;
-                        count += 1;
-                    }
-                }
-                if count > 0 {
-                    let di = (dy * nw + dx) as usize * 4;
-                    dst[di] = (ra / count) as u8;
-                    dst[di + 1] = (ga / count) as u8;
-                    dst[di + 2] = (ba / count) as u8;
-                    dst[di + 3] = 255;
-                }
-            }
-        }
-        (nw, nh, dst)
-    } else {
-        (out_w, out_h, output.into_raw())
-    };
+    // The bake writes opaque pixels throughout, so averaging alpha keeps it at 255.
+    Some(match lod.budget() {
+        Some(edge) if !edge.fits(out_w, out_h) => downsample(&output, edge),
+        _ => output,
+    })
+}
 
-    // Encode to PNG.
-    let mut png_buf = Vec::new();
-    PngEncoder::new(&mut png_buf).write_image(&pixels, final_w, final_h, ExtendedColorType::Rgba8).ok()?;
+/// An albedo whose alpha is rewritten to what its material draws.
+pub struct MaterialAlbedo {
+    pub image: RgbaImage,
+    pub alpha: AlphaMode,
+}
 
-    Some(png_buf)
+impl MaterialAlbedo {
+    pub fn to_png(&self) -> Result<Vec<u8>, Report<TextureError>> {
+        encode_png(&self.image)
+    }
 }
 
 /// Try to load a texture for a model mesh, with TILEDLAND baking support.
@@ -600,38 +874,86 @@ pub fn bake_tiledland_albedo(
 /// If assets.bin is available, first parses the MFM to check if it's a TILEDLAND
 /// terrain material. If so, bakes a composite albedo from the tile atlas + blend
 /// map (the correct rendering). Otherwise falls back to simple filename-based
-/// texture lookup via `load_base_albedo_bytes`.
-///
-/// Returns PNG bytes if successful.
+/// texture lookup via `load_base_albedo_bytes`, with the alpha the material draws.
 pub fn load_or_bake_albedo(
     vfs: &vfs::VfsPath,
     mfm_full_path: &str,
     mfm_path_id: u64,
     db: Option<&PrototypeDatabase<'_>>,
     self_id_index: Option<&HashMap<u64, usize>>,
-    max_size: Option<u32>,
-) -> Option<Vec<u8>> {
+    lod: TextureLod,
+) -> Option<MaterialAlbedo> {
+    let material = db.filter(|_| mfm_path_id != 0).and_then(|db| parse_mfm_from_db(db, mfm_path_id));
+
     // Try MFM-based TILEDLAND baking first (terrain materials).
     // This must come before filename-based lookup because _od files exist for
     // TILEDLAND tiles but are overlay maps, not standalone albedo textures.
     if let Some(db) = db
         && let Some(idx) = self_id_index
-        && mfm_path_id != 0
-        && let Some(mat) = parse_mfm_from_db(db, mfm_path_id)
-        && is_tiledland_material(&mat)
+        && let Some(mat) = &material
+        && is_tiledland_material(mat)
     {
         eprintln!("  Baking TILEDLAND texture for: {mfm_full_path}");
-        if let Some(png) = bake_tiledland_albedo(&mat, vfs, db, idx, max_size) {
-            return Some(png);
+        if let Some(image) = bake_tiledland_image(mat, vfs, db, idx, lod) {
+            return Some(MaterialAlbedo { image, alpha: AlphaMode::Opaque });
         }
         eprintln!("    Warning: TILEDLAND bake failed, falling back to filename lookup");
     }
 
-    // Fall back to simple filename-based lookup (works for standard PBS materials).
-    // Force alpha=255 since model albedo textures often store non-opacity data
-    // (height, roughness) in the alpha channel which would cause unwanted transparency.
-    let dds_bytes = load_base_albedo_bytes(vfs, mfm_full_path)?;
-    let mut png = dds_to_png_resized(&dds_bytes, max_size).ok()?;
-    force_png_opaque(&mut png);
-    Some(png)
+    // Without the material record nothing marks the alpha as opacity, and
+    // most albedo alpha channels carry other data (height, roughness).
+    let alpha = material.as_ref().map_or(AlphaMode::Opaque, |material| AlphaMode::of_material(material, mfm_full_path));
+    let dds_bytes = load_base_albedo_bytes(vfs, mfm_full_path, lod)?;
+    let mut image = decode_dds(&dds_bytes, lod).ok()?;
+    alpha.apply(&mut image);
+
+    Some(MaterialAlbedo { image, alpha })
+}
+
+/// Reads the textures materials name, after the meshes naming them loaded.
+/// Cheap to clone and owns what it reads from, so the reads can run apart
+/// from the load that made it.
+#[derive(Clone)]
+pub struct MaterialReader {
+    vfs: vfs::VfsPath,
+    assets_bin_bytes: Arc<Vec<u8>>,
+}
+
+impl MaterialReader {
+    pub fn new(vfs: vfs::VfsPath, assets_bin_bytes: Arc<Vec<u8>>) -> Self {
+        Self { vfs, assets_bin_bytes }
+    }
+
+    /// Parses the database the material records are read from, once for
+    /// every read made through the session.
+    pub fn open(&self) -> Result<MaterialSession<'_>, Report<AssetsBinError>> {
+        let db = assets_bin::parse_assets_bin(&self.assets_bin_bytes)?;
+        let self_id_index = db.build_self_id_index();
+
+        Ok(MaterialSession { vfs: &self.vfs, db, self_id_index })
+    }
+}
+
+/// A [`MaterialReader`] with its database parsed.
+pub struct MaterialSession<'r> {
+    vfs: &'r vfs::VfsPath,
+    db: PrototypeDatabase<'r>,
+    self_id_index: HashMap<u64, usize>,
+}
+
+impl MaterialSession<'_> {
+    /// [`load_or_bake_albedo`] for the material at `mfm_path`.
+    pub fn albedo(&self, mfm_path: &str, mfm_path_id: u64, lod: TextureLod) -> Option<MaterialAlbedo> {
+        load_or_bake_albedo(self.vfs, mfm_path, mfm_path_id, Some(&self.db), Some(&self.self_id_index), lod)
+    }
+
+    /// The normal and metal-gloss maps the material `mfm_path_id` names,
+    /// decoded at `lod`. Empty without a material record.
+    pub fn surface_maps(&self, mfm_path_id: u64, lod: TextureLod) -> SurfaceMaps {
+        let Some(material) = parse_mfm_from_db(&self.db, mfm_path_id) else {
+            return SurfaceMaps { normal: None, metal_gloss: None };
+        };
+
+        SurfaceMapPaths::of_material(&material, &self.db, &self.self_id_index).load(self.vfs, lod)
+    }
 }

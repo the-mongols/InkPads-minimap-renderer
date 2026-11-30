@@ -1,6 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
-pub mod advantage;
+pub use wows_core::advantage;
 #[cfg(feature = "rendering")]
 pub mod assets;
 pub mod codec;

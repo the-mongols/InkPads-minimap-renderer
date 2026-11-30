@@ -288,8 +288,8 @@ impl RendererConfig {
             show_battle_result: true,
             show_buffs: true,
             show_weather: true,
-            show_advantage: true,
-            show_score_timer: true,
+            show_advantage: self.show_advantage,
+            show_score_timer: self.show_score_timer,
             show_stats_panel,
             large_elements: self.large_elements,
             compact_stats: self.compact_stats,
@@ -471,5 +471,20 @@ include_pre_battle = false
         if overrides.stats_panel_width.is_some() {
             self.stats_panel_width = overrides.stats_panel_width;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn into_render_options_preserves_advantage_and_score_timer() {
+        let mut cfg = RendererConfig::default();
+        cfg.show_advantage = false;
+        cfg.show_score_timer = false;
+        let opts = cfg.into_render_options();
+        assert!(!opts.show_advantage);
+        assert!(!opts.show_score_timer);
     }
 }

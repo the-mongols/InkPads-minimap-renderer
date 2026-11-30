@@ -7,6 +7,8 @@ use std::fs::File;
 use std::path::PathBuf;
 use tracing::info;
 use tracing::warn;
+use wowsunpack::data::ResourceLoader;
+use wowsunpack::data::TranslationKey;
 use wowsunpack::data::Version;
 use wowsunpack::game_data;
 use wowsunpack::game_params::provider::GameMetadataProvider;
@@ -284,18 +286,20 @@ fn main() -> Result<(), Report> {
         }
         Some(path) => path.to_str(),
     };
-    let replay_path = args.replay.as_ref().expect("replay is required");
+    let replay_path = args.replay.as_ref().ok_or_else(|| report!("replay is required"))?;
 
     let dump_mode = match args.dump_frame.as_deref() {
         Some("mid") => Some(DumpMode::Midpoint),
         Some("last") => Some(DumpMode::Last),
-        Some(n) => Some(DumpMode::Frame(n.parse::<usize>().expect("invalid frame number"))),
+        Some(n) => Some(DumpMode::Frame(n.parse::<usize>().context("invalid --dump-frame number")?)),
         None => None,
     };
 
     info!("Parsing replay");
     let replay_file = ReplayFile::from_file(replay_path)?;
-    let replay_version = Version::from_client_exe(&replay_file.meta.clientVersionFromExe);
+    let replay_version = Version::try_from_client_exe(&replay_file.meta.clientVersionFromExe).ok_or_else(|| {
+        report!("invalid clientVersionFromExe in replay metadata: {}", replay_file.meta.clientVersionFromExe)
+    })?;
 
     // Optional merge replays from other players in the same match. Loaded eagerly
     // so a bad file fails before we touch game data. Arena IDs are validated in
@@ -347,7 +351,10 @@ fn main() -> Result<(), Report> {
             Err(e) => return Err(e),
         }
     } else {
-        let game_dir = args.game_dir.as_ref().expect("game directory or extracted directory is required");
+        let game_dir = args
+            .game_dir
+            .as_ref()
+            .ok_or_else(|| report!("game directory or extracted directory is required"))?;
         load_from_game_dir(game_dir, &replay_version)?
     };
     let vfs = &vfs_owned;
@@ -369,32 +376,40 @@ fn main() -> Result<(), Report> {
     let powerup_icons = load_powerup_icons(vfs, wows_minimap_renderer::assets::ICON_SIZE, version);
     let flag_icons = load_flag_icons(vfs, version);
 
-    // Load game constants from game data (falls back to hardcoded defaults per-field)
-    let mut game_constants = GameConstants::from_vfs(vfs);
-
-    // Auto-load constants.json from extracted dir if present (and no explicit --constants)
-    if args.constants.is_none()
-        && let Some(ref resolved) = resolved_extracted
-    {
-        let auto_constants = resolved.join("constants.json");
-        if auto_constants.exists()
-            && let Ok(data) = std::fs::read_to_string(&auto_constants)
-            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&data)
-        {
-            game_constants.merge_replay_constants(&json, replay_version);
-            info!("Merged constants from dump: {}", auto_constants.display());
-        }
-    }
-
-    // Explicit --constants flag takes priority (overrides auto-loaded)
-    if let Some(ref constants_path) = args.constants {
+    // The wows-constants JSON for the build: --constants, else the dump's own constants.json.
+    let overrides: Option<serde_json::Value> = if let Some(ref constants_path) = args.constants {
         let data = std::fs::read_to_string(constants_path)
-            .unwrap_or_else(|e| panic!("Failed to read constants file {}: {e}", constants_path.display()));
-        let json: serde_json::Value =
-            serde_json::from_str(&data).unwrap_or_else(|e| panic!("Failed to parse constants JSON: {e}"));
-        game_constants.merge_replay_constants(&json, replay_version);
-        info!("Merged replay constants from {}", constants_path.display());
-    }
+            .context_with(|| format!("Failed to read constants file {}", constants_path.display()))?;
+        let json: serde_json::Value = serde_json::from_str(&data).context("Failed to parse constants JSON")?;
+        info!("Loaded replay constants from {}", constants_path.display());
+        Some(json)
+    } else if let Some(ref resolved) = resolved_extracted {
+        let auto_constants = resolved.join("constants.json");
+        if auto_constants.exists() {
+            match std::fs::read_to_string(&auto_constants) {
+                Ok(data) => match serde_json::from_str::<serde_json::Value>(&data) {
+                    Ok(json) => {
+                        info!("Loaded constants from dump: {}", auto_constants.display());
+                        Some(json)
+                    }
+                    Err(e) => {
+                        warn!(path = %auto_constants.display(), error = %e, "Failed to parse constants.json; ignoring");
+                        None
+                    }
+                },
+                Err(e) => {
+                    warn!(path = %auto_constants.display(), error = %e, "Failed to read constants.json; ignoring");
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let game_constants = GameConstants::for_build(Some(vfs), overrides.as_ref(), Some(replay_version));
 
     if let Some(mode_name) = game_constants.game_mode_name(replay_file.meta.gameMode as i32) {
         info!(mode = %mode_name, id = replay_file.meta.gameMode, "Game mode");
@@ -479,9 +494,15 @@ fn main() -> Result<(), Report> {
     target.kots_layout = options.kots_layout;
     target.ship_scale = options.ship_scale;
 
-    // Load self player's ship silhouette for the stats panel
-    let self_silhouette = replay_file.meta.vehicles.iter().find(|v| v.relation == 0).and_then(|v| {
-        let param = GameParamProvider::game_param_by_id(&game_params, v.shipId)?;
+    // Load self player's ship param & silhouette for the stats panel and metadata output
+    let self_ship_param = replay_file
+        .meta
+        .vehicles
+        .iter()
+        .find(|v| v.relation == 0)
+        .and_then(|v| GameParamProvider::game_param_by_id(&game_params, v.shipId));
+    let self_ship_name = self_ship_param.as_ref().and_then(|p| game_params.localized_name_from_param(p));
+    let self_silhouette = self_ship_param.and_then(|param| {
         let path = format!("gui/ships_silhouettes/{}.png", param.index());
         let img = load_packed_image(&path, vfs)?;
         Some(img.into_rgba8())
@@ -521,7 +542,7 @@ fn main() -> Result<(), Report> {
         &specs,
         &primary_with_alts,
     );
-    let damage_events = wows_battle_world::merged::gather_damage_events(
+    let damage_events = wows_battle_world::merged::gather_damage_events_with_offsets(
         &controller_game_params,
         &game_constants,
         replay_version,
@@ -754,6 +775,25 @@ fn main() -> Result<(), Report> {
     let (t0_name, t1_name) = renderer.resolved_team_names();
     info!("TEAM_ALPHA: {}", t0_name);
     info!("TEAM_BRAVO: {}", t1_name);
+    if let Some(self_player) = renderer.self_player_display() {
+        info!("SELF_PLAYER: {}", self_player);
+    }
+    let localized_map = game_params
+        .localized_name_from_id(&TranslationKey::new(format!("IDS_{}", replay_file.meta.mapName.to_uppercase())))
+        .or_else(|| {
+            let disp = replay_file.meta.mapDisplayName.trim();
+            if disp.is_empty() {
+                None
+            } else {
+                game_params.localized_name_from_id(&TranslationKey::new(format!("IDS_SPACES/{}", disp.to_uppercase())))
+            }
+        });
+    if let Some(map_display) = localized_map.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        info!("MAP_NAME: {}", map_display);
+    }
+    if let Some(ship_display) = self_ship_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        info!("SHIP_NAME: {}", ship_display);
+    }
 
     if let Some(wt) = session.world_mut().view().winning_team() {
         let alpha_is_game_team0 = if let Some(north) = renderer.team0_is_north {
@@ -925,11 +965,18 @@ fn resolve_extracted_dir(path: &std::path::Path, replay_version: &Version) -> Re
     let builds_path = path.join("builds.toml");
     if builds_path.exists() {
         let version_str = format!("{}.{}.{}", replay_version.major, replay_version.minor, replay_version.patch);
-        let index = wows_data_mgr::builds::BuildsIndex::load(&builds_path);
-        if let Some((entry, _exact)) = index.resolve_build(replay_build, Some(&version_str)) {
-            let resolved = path.join(&entry.dir);
-            warn!("No exact data for build {}; using {} (build {})", replay_build, entry.version, entry.build);
-            return Ok(resolved);
+        match wows_data_mgr::builds::BuildsIndex::load(&builds_path) {
+            Ok(index) => {
+                if let Some((entry, _exact)) = index.resolve_build(replay_build, Some(&version_str)) {
+                    let resolved = path.join(&entry.dir);
+                    warn!(
+                        "No exact data for build {}; using {} (build {})",
+                        replay_build, entry.version, entry.build
+                    );
+                    return Ok(resolved);
+                }
+            }
+            Err(e) => warn!("Failed to load builds.toml at {}: {}", builds_path.display(), e),
         }
     }
 
@@ -977,15 +1024,14 @@ fn load_from_extracted(
     use std::io::Read;
     use wowsunpack::data::DataFileWithCallback;
     use wowsunpack::rpc::entitydefs::parse_scripts;
-    use wowsunpack::vfs::impls::physical::PhysicalFS;
 
     info!("Loading from extracted directory: {}", extracted_dir.display());
 
-    let vfs_root = extracted_dir.join("vfs");
-    if !vfs_root.exists() {
-        bail!("VFS directory not found: {}", vfs_root.display());
+    let dump = wows_data_mgr::Dump::open(extracted_dir);
+    if !dump.has_game_files() {
+        bail!("VFS directory / CAS dump not found: {}", extracted_dir.display());
     }
-    let vfs = VfsPath::new(PhysicalFS::new(&vfs_root));
+    let vfs = dump.vfs();
 
     // Load entity specs from VFS
     info!("Loading entity specs");
@@ -999,9 +1045,13 @@ fn load_from_extracted(
         parse_scripts(&loader).map_err(|e| report!("Failed to parse entity specs: {e:?}"))?
     };
 
-    // Load GameParams: try rkyv cache first, fall back to VFS if --recreate-game-params
+    // Load GameParams: try rkyv cache first (via Dump or direct path), fall back to VFS if --recreate-game-params
     let rkyv_path = extracted_dir.join("game_params.rkyv");
-    let params: Vec<Param> = match wowsunpack::game_params::cache::load(&rkyv_path) {
+    let cached_params = dump
+        .derived_path("game_params.rkyv")
+        .and_then(|p| wowsunpack::game_params::cache::load(&p))
+        .or_else(|| wowsunpack::game_params::cache::load(&rkyv_path));
+    let params: Vec<Param> = match cached_params {
         Some(params) => {
             info!("Loaded game params from rkyv cache");
             params
@@ -1034,7 +1084,9 @@ fn load_from_extracted(
         .map_err(|e| report!("Failed to build controller GameMetadataProvider: {e:?}"))?;
 
     // Load translations
-    let mo_path = extracted_dir.join("translations/en/LC_MESSAGES/global.mo");
+    let mo_path = dump
+        .derived_path("translations/en/LC_MESSAGES/global.mo")
+        .unwrap_or_else(|| extracted_dir.join("translations/en/LC_MESSAGES/global.mo"));
     load_translations(&mo_path, &mut game_params, &mut controller_game_params);
 
     Ok((vfs, specs, game_params, controller_game_params))

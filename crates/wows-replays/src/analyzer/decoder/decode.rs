@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::packet2::EntityMethodPacket;
 use crate::packet2::Packet;
 use crate::packet2::PacketType;
@@ -10,6 +12,7 @@ use crate::types::GameParamId;
 use crate::types::GunBits;
 use crate::types::NormalizedPos;
 use crate::types::PlaneId;
+use crate::types::PlayerId;
 use crate::types::ShotId;
 use crate::types::Vec3;
 use crate::types::Velocity;
@@ -38,27 +41,28 @@ use wowsunpack::unpack_rpc_args;
 
 use super::super::analyzer::Analyzer;
 
-pub struct DecoderBuilder {
+pub struct DecoderBuilder<'a> {
     silent: bool,
     no_meta: bool,
     path: Option<String>,
-    game_constants: Option<&'static crate::game_constants::GameConstants>,
+    game_constants: Option<&'a crate::game_constants::GameConstants>,
 }
 
-impl DecoderBuilder {
+impl<'a> DecoderBuilder<'a> {
     pub fn new(silent: bool, no_meta: bool, output: Option<&str>) -> Self {
         Self { silent, no_meta, path: output.map(|s| s.to_string()), game_constants: None }
     }
 
     /// Override the game constants used for decoding (consumable IDs, battle stages, etc.).
-    pub fn game_constants(mut self, gc: &'static crate::game_constants::GameConstants) -> Self {
+    pub fn game_constants(mut self, gc: &'a crate::game_constants::GameConstants) -> Self {
         self.game_constants = Some(gc);
         self
     }
 
-    pub fn build(self, meta: &crate::ReplayMeta) -> Box<dyn Analyzer> {
+    pub fn build(self, meta: &crate::ReplayMeta) -> Box<dyn Analyzer + 'a> {
         let version = Version::from_client_exe(&meta.clientVersionFromExe);
-        let gc = self.game_constants.unwrap_or(&*crate::game_constants::DEFAULT_GAME_CONSTANTS);
+        let gc: &'a crate::game_constants::GameConstants =
+            self.game_constants.unwrap_or(&*crate::game_constants::DEFAULT_GAME_CONSTANTS);
         let mut decoder = Decoder {
             silent: self.silent,
             output: self
@@ -70,6 +74,8 @@ impl DecoderBuilder {
                 .battle_constants(gc.battle())
                 .common_constants(gc.common())
                 .ships_constants(gc.ships())
+                .player_member_map(gc.player_num_member_map())
+                .bot_member_map(gc.bot_num_member_map())
                 .build(),
         };
         if !self.no_meta {
@@ -111,22 +117,25 @@ pub struct PlayerStateData {
     pub(crate) username: String,
     /// The player's clan
     pub(crate) clan: String,
-    /// The player's clan DB id
-    pub(crate) clan_id: i64,
+    /// The player's clan DB id. `None` for a player outside any clan.
+    pub(crate) clan_id: Option<i64>,
     /// The color of the player's clan tag as an RGB integer
     pub(crate) clan_color: i64,
     /// The player's DB ID (unique player ID)
     pub(crate) db_id: AccountId,
     /// The realm this player belongs to
     pub(crate) realm: Option<String>,
-    /// Their meta ID in the game (account-level identifier)
-    pub(crate) meta_ship_id: AccountId,
+    /// The game's per-battle player id (`id` in the client's player data)
+    pub(crate) player_id: Option<PlayerId>,
     /// This player's entity created by a CreateEntity packet
     pub(crate) entity_id: EntityId,
+    /// The ship's GameParam id; its roster field changed in 15.9.
+    #[serde(skip_deserializing)]
+    ship_params_id: Option<GameParamId>,
     /// Which team they're on.
     pub(crate) team_id: i64,
     /// Their starting health
-    pub(crate) max_health: i64,
+    pub(crate) max_health: Option<i64>,
     /// ????
     pub(crate) is_abuser: bool,
     /// Has hidden stats
@@ -188,8 +197,23 @@ impl PlayerStateData {
     pub(crate) const KEY_TTK_STATUS: &'static str = "ttkStatus";
 
     fn convert_raw_dict(values: &HashMap<i64, Value>, version: &Version, is_bot: bool) -> HashMap<&'static str, Value> {
-        let keys: HashMap<&'static str, i64> =
-            if is_bot { Self::bot_key_map(version) } else { Self::player_key_map(version) };
+        Self::convert_raw_dict_with_member_map(values, version, is_bot, None)
+    }
+
+    fn convert_raw_dict_with_member_map(
+        values: &HashMap<i64, Value>,
+        version: &Version,
+        is_bot: bool,
+        member_map: Option<&HashMap<String, i64>>,
+    ) -> HashMap<&'static str, Value> {
+        let mut keys = if is_bot { Self::bot_key_map(version) } else { Self::player_key_map(version) };
+        if let Some(member_map) = member_map {
+            for name in keys.keys().copied().collect::<Vec<_>>() {
+                if let Some(index) = member_map.get(name) {
+                    keys.insert(name, *index);
+                }
+            }
+        }
 
         let mut raw_with_names = HashMap::new();
         for (k, v) in values.iter() {
@@ -201,99 +225,64 @@ impl PlayerStateData {
         raw_with_names
     }
 
+    /// Roster fields are indexed by the sorted position of their names: the
+    /// client serializes the dict via `enumerate(sorted(...))`.
+    fn sorted_key_map(mut fields: Vec<&'static str>) -> HashMap<&'static str, i64> {
+        fields.sort_unstable();
+        fields.into_iter().zip(0..).collect()
+    }
+
     fn player_key_map(version: &Version) -> HashMap<&'static str, i64> {
-        if version.is_at_least(&Version::from_client_exe("15,10,0,0")) {
-            // WoWs 15.10 added `crewConfigDump` (index 7, between `clanTag` and `crewParams`)
-            // to `VEHICLE_DATA`. Since `PlayerSharedInfo` sorts keys alphabetically, every field
-            // from `crewParams` onward shifted by +1 (40 fields total, indices 0..=39).
-            let mut h = HashMap::new();
-            h.insert(Self::KEY_ACCOUNT_DBID, 0);
-            h.insert(Self::KEY_ANTI_ABUSE_ENABLED, 1);
-            h.insert(Self::KEY_AVATAR_ID, 2);
-            h.insert(Self::KEY_CAMOUFLAGE_INFO, 3);
-            h.insert(Self::KEY_CLAN_COLOR, 4);
-            h.insert(Self::KEY_CLAN_ID, 5);
-            h.insert(Self::KEY_CLAN_TAG, 6);
-            h.insert(Self::KEY_CREW_CONFIG_DUMP, 7);
-            h.insert(Self::KEY_CREW_PARAMS, 8);
-            h.insert(Self::KEY_DOG_TAG, 9);
-            h.insert(Self::KEY_FRAGS_COUNT, 10);
-            h.insert(Self::KEY_FRIENDLY_FIRE_ENABLED, 11);
-            h.insert(Self::KEY_ID, 12);
-            h.insert(Self::KEY_INVITATIONS_ENABLED, 13);
-            h.insert(Self::KEY_IS_ABUSER, 14);
-            h.insert(Self::KEY_IS_ALIVE, 15);
-            h.insert(Self::KEY_IS_BOT, 16);
-            h.insert(Self::KEY_IS_CLIENT_LOADED, 17);
-            h.insert(Self::KEY_IS_CONNECTED, 18);
-            h.insert(Self::KEY_IS_HIDDEN, 19);
-            h.insert(Self::KEY_IS_LEAVER, 20);
-            h.insert(Self::KEY_IS_PRE_BATTLE_OWNER, 21);
-            h.insert(Self::KEY_IS_T_SHOOTER, 22);
-            h.insert(Self::KEY_KEY_TARGET_MARKERS, 23);
-            h.insert(Self::KEY_KILLED_BUILDINGS_COUNT, 24);
-            h.insert(Self::KEY_MAX_HEALTH, 25);
-            h.insert(Self::KEY_NAME, 26);
-            h.insert(Self::KEY_PLAYER_MODE, 27);
-            h.insert(Self::KEY_PRE_BATTLE_ID_ON_START, 28);
-            h.insert(Self::KEY_PRE_BATTLE_SIGN, 29);
-            h.insert(Self::KEY_PREBATTLE_ID, 30);
-            h.insert(Self::KEY_REALM, 31);
-            h.insert(Self::KEY_SHIP_COMPONENTS, 32);
-            h.insert(Self::KEY_SHIP_CONFIG_DUMP, 33);
-            h.insert(Self::KEY_SHIP_FRAGS, 34);
-            h.insert(Self::KEY_SHIP_ID, 35);
-            h.insert(Self::KEY_SHIP_PARAMS_ID, 36);
-            h.insert(Self::KEY_SKIN_ID, 37);
-            h.insert(Self::KEY_TEAM_ID, 38);
-            h.insert(Self::KEY_TTK_STATUS, 39);
-            h
-        } else if version.is_at_least(&Version::from_client_exe("15,9,0,0")) {
-            // WoWs 15.9 added `shipFrags` (index 33) before shipId.
-            // BigWorld FixedDict keys are sorted alphabetically, so from shipId
-            // onward every field shifted by +1 (making 39 fields total, indices 0..=38).
-            let mut h = HashMap::new();
-            h.insert(Self::KEY_ACCOUNT_DBID, 0);
-            h.insert(Self::KEY_ANTI_ABUSE_ENABLED, 1);
-            h.insert(Self::KEY_AVATAR_ID, 2);
-            h.insert(Self::KEY_CAMOUFLAGE_INFO, 3);
-            h.insert(Self::KEY_CLAN_COLOR, 4);
-            h.insert(Self::KEY_CLAN_ID, 5);
-            h.insert(Self::KEY_CLAN_TAG, 6);
-            h.insert(Self::KEY_CREW_PARAMS, 7);
-            h.insert(Self::KEY_DOG_TAG, 8);
-            h.insert(Self::KEY_FRAGS_COUNT, 9);
-            h.insert(Self::KEY_FRIENDLY_FIRE_ENABLED, 10);
-            h.insert(Self::KEY_ID, 11);
-            h.insert(Self::KEY_INVITATIONS_ENABLED, 12);
-            h.insert(Self::KEY_IS_ABUSER, 13);
-            h.insert(Self::KEY_IS_ALIVE, 14);
-            h.insert(Self::KEY_IS_BOT, 15);
-            h.insert(Self::KEY_IS_CLIENT_LOADED, 16);
-            h.insert(Self::KEY_IS_CONNECTED, 17);
-            h.insert(Self::KEY_IS_HIDDEN, 18);
-            h.insert(Self::KEY_IS_LEAVER, 19);
-            h.insert(Self::KEY_IS_PRE_BATTLE_OWNER, 20);
-            h.insert(Self::KEY_IS_T_SHOOTER, 21);
-            h.insert(Self::KEY_KEY_TARGET_MARKERS, 22);
-            h.insert(Self::KEY_KILLED_BUILDINGS_COUNT, 23);
-            h.insert(Self::KEY_MAX_HEALTH, 24);
-            h.insert(Self::KEY_NAME, 25);
-            h.insert(Self::KEY_PLAYER_MODE, 26);
-            h.insert(Self::KEY_PRE_BATTLE_ID_ON_START, 27);
-            h.insert(Self::KEY_PRE_BATTLE_SIGN, 28);
-            h.insert(Self::KEY_PREBATTLE_ID, 29);
-            h.insert(Self::KEY_REALM, 30);
-            h.insert(Self::KEY_SHIP_COMPONENTS, 31);
-            h.insert(Self::KEY_SHIP_CONFIG_DUMP, 32);
-            h.insert(Self::KEY_SHIP_FRAGS, 33);
-            h.insert(Self::KEY_SHIP_ID, 34);
-            h.insert(Self::KEY_SHIP_PARAMS_ID, 35);
-            h.insert(Self::KEY_SKIN_ID, 36);
-            h.insert(Self::KEY_TEAM_ID, 37);
-            h.insert(Self::KEY_TTK_STATUS, 38);
-            h
+        // 15.9 adds shipFrags to vehicle data, shifting later roster fields.
+        if version.is_at_least(&Version::from_client_exe("15,9,0,0")) {
+            let mut fields = vec![
+                Self::KEY_ACCOUNT_DBID,
+                Self::KEY_ANTI_ABUSE_ENABLED,
+                Self::KEY_AVATAR_ID,
+                Self::KEY_CAMOUFLAGE_INFO,
+                Self::KEY_CLAN_COLOR,
+                Self::KEY_CLAN_ID,
+                Self::KEY_CLAN_TAG,
+                Self::KEY_CREW_PARAMS,
+                Self::KEY_DOG_TAG,
+                Self::KEY_FRAGS_COUNT,
+                Self::KEY_FRIENDLY_FIRE_ENABLED,
+                Self::KEY_ID,
+                Self::KEY_INVITATIONS_ENABLED,
+                Self::KEY_IS_ABUSER,
+                Self::KEY_IS_ALIVE,
+                Self::KEY_IS_BOT,
+                Self::KEY_IS_CLIENT_LOADED,
+                Self::KEY_IS_CONNECTED,
+                Self::KEY_IS_HIDDEN,
+                Self::KEY_IS_LEAVER,
+                Self::KEY_IS_PRE_BATTLE_OWNER,
+                Self::KEY_IS_T_SHOOTER,
+                Self::KEY_KEY_TARGET_MARKERS,
+                Self::KEY_KILLED_BUILDINGS_COUNT,
+                Self::KEY_MAX_HEALTH,
+                Self::KEY_NAME,
+                Self::KEY_PLAYER_MODE,
+                Self::KEY_PRE_BATTLE_ID_ON_START,
+                Self::KEY_PRE_BATTLE_SIGN,
+                Self::KEY_PREBATTLE_ID,
+                Self::KEY_REALM,
+                Self::KEY_SHIP_COMPONENTS,
+                Self::KEY_SHIP_CONFIG_DUMP,
+                Self::KEY_SHIP_FRAGS,
+                Self::KEY_SHIP_ID,
+                Self::KEY_SHIP_PARAMS_ID,
+                Self::KEY_SKIN_ID,
+                Self::KEY_TEAM_ID,
+                Self::KEY_TTK_STATUS,
+            ];
+            // 15.10 adds crewConfigDump, shifting every field after clanTag.
+            if version.is_at_least(&Version::from_client_exe("15,10,0,0")) {
+                fields.push(Self::KEY_CREW_CONFIG_DUMP);
+            }
+            Self::sorted_key_map(fields)
         } else if version.is_at_least(&Version::from_client_exe("0,11,11,0")) {
+            // This 38-field layout is stable from 0.11.11 through 15.8.
             let mut h = HashMap::new();
             h.insert(Self::KEY_ACCOUNT_DBID, 0);
             h.insert(Self::KEY_ANTI_ABUSE_ENABLED, 1);
@@ -379,8 +368,10 @@ impl PlayerStateData {
             h
         } else if version.is_at_least(&Version::from_client_exe("0,10,7,0")) {
             // 0.10.7-0.10.8 (35 fields): pre-0.10.7 layout plus isClientLoaded(15);
-            // still predates antiAbuseEnabled and shipComponents. Verified against a
-            // real 0.10.7 replay.
+            // still predates antiAbuseEnabled, keyTargetMarkers and shipConfigDump.
+            // Verified against a real 0.10.7 replay; the field count is what places
+            // shipComponents at 29, since the modern 38-field set minus those three
+            // absentees leaves exactly these 35.
             let mut h = HashMap::new();
             h.insert(Self::KEY_ACCOUNT_DBID, 0);
             h.insert(Self::KEY_AVATAR_ID, 1);
@@ -411,7 +402,7 @@ impl PlayerStateData {
             h.insert(Self::KEY_PRE_BATTLE_SIGN, 26);
             h.insert(Self::KEY_PREBATTLE_ID, 27);
             h.insert(Self::KEY_REALM, 28);
-            h.insert(Self::KEY_SHIP_CONFIG_DUMP, 29);
+            h.insert(Self::KEY_SHIP_COMPONENTS, 29);
             h.insert(Self::KEY_SHIP_ID, 30);
             h.insert(Self::KEY_SHIP_PARAMS_ID, 31);
             h.insert(Self::KEY_SKIN_ID, 32);
@@ -423,10 +414,11 @@ impl PlayerStateData {
             // replay's player FixedDict. BigWorld FixedDict keys are alphabetically
             // ordered, so the index is the field's alphabetical position over the
             // fields that existed then -- this era predates isClientLoaded,
-            // antiAbuseEnabled, keyTargetMarkers and shipComponents. Mapping the full
+            // antiAbuseEnabled, keyTargetMarkers and shipConfigDump. Mapping the full
             // set (not just the 8 fields older code needed) is what lets old replays
-            // resolve connection state and ship builds instead of defaulting to
-            // disconnected/empty.
+            // resolve connection state and ship modules instead of defaulting to
+            // disconnected/empty. Without the dump, a build is only recoverable from
+            // the shipComponents module variants plus a spotted ship's `shipConfig`.
             let mut h = HashMap::new();
             h.insert(Self::KEY_ACCOUNT_DBID, 0);
             h.insert(Self::KEY_AVATAR_ID, 1);
@@ -456,7 +448,7 @@ impl PlayerStateData {
             h.insert(Self::KEY_PRE_BATTLE_SIGN, 25);
             h.insert(Self::KEY_PREBATTLE_ID, 26);
             h.insert(Self::KEY_REALM, 27);
-            h.insert(Self::KEY_SHIP_CONFIG_DUMP, 28);
+            h.insert(Self::KEY_SHIP_COMPONENTS, 28);
             h.insert(Self::KEY_SHIP_ID, 29);
             h.insert(Self::KEY_SHIP_PARAMS_ID, 30);
             h.insert(Self::KEY_SKIN_ID, 31);
@@ -468,105 +460,45 @@ impl PlayerStateData {
 
     /// Bot key mapping — bots have a different (smaller) set of fields with different indices.
     fn bot_key_map(version: &Version) -> HashMap<&'static str, i64> {
-        if version.is_at_least(&Version::from_client_exe("15,10,0,0")) {
-            let mut h = HashMap::new();
-            h.insert(Self::KEY_ACCOUNT_DBID, 0);
-            h.insert(Self::KEY_ANTI_ABUSE_ENABLED, 1);
-            h.insert(Self::KEY_CAMOUFLAGE_INFO, 2);
-            h.insert(Self::KEY_CLAN_COLOR, 3);
-            h.insert(Self::KEY_CLAN_ID, 4);
-            h.insert(Self::KEY_CLAN_TAG, 5);
-            h.insert(Self::KEY_CREW_CONFIG_DUMP, 6);
-            h.insert(Self::KEY_CREW_PARAMS, 7);
-            h.insert(Self::KEY_DOG_TAG, 8);
-            h.insert(Self::KEY_FRAGS_COUNT, 9);
-            h.insert(Self::KEY_FRIENDLY_FIRE_ENABLED, 10);
-            h.insert(Self::KEY_ID, 11);
-            h.insert(Self::KEY_IS_ABUSER, 12);
-            h.insert(Self::KEY_IS_ALIVE, 13);
-            h.insert(Self::KEY_IS_BOT, 14);
-            h.insert(Self::KEY_IS_HIDDEN, 15);
-            h.insert(Self::KEY_IS_T_SHOOTER, 16);
-            h.insert(Self::KEY_KEY_TARGET_MARKERS, 17);
-            h.insert(Self::KEY_KILLED_BUILDINGS_COUNT, 18);
-            h.insert(Self::KEY_MAX_HEALTH, 19);
-            h.insert(Self::KEY_NAME, 20);
-            h.insert(Self::KEY_REALM, 21);
-            h.insert(Self::KEY_SHIP_COMPONENTS, 22);
-            h.insert(Self::KEY_SHIP_CONFIG_DUMP, 23);
-            h.insert(Self::KEY_SHIP_FRAGS, 24);
-            h.insert(Self::KEY_SHIP_ID, 25);
-            h.insert(Self::KEY_SHIP_PARAMS_ID, 26);
-            h.insert(Self::KEY_SKIN_ID, 27);
-            h.insert(Self::KEY_TEAM_ID, 28);
-            h.insert(Self::KEY_TTK_STATUS, 29);
-            h
-        } else if version.is_at_least(&Version::from_client_exe("15,9,0,0")) {
-            let mut h = HashMap::new();
-            h.insert(Self::KEY_ACCOUNT_DBID, 0);
-            h.insert(Self::KEY_ANTI_ABUSE_ENABLED, 1);
-            h.insert(Self::KEY_CAMOUFLAGE_INFO, 2);
-            h.insert(Self::KEY_CLAN_COLOR, 3);
-            h.insert(Self::KEY_CLAN_ID, 4);
-            h.insert(Self::KEY_CLAN_TAG, 5);
-            h.insert(Self::KEY_CREW_PARAMS, 6);
-            h.insert(Self::KEY_DOG_TAG, 7);
-            h.insert(Self::KEY_FRAGS_COUNT, 8);
-            h.insert(Self::KEY_FRIENDLY_FIRE_ENABLED, 9);
-            h.insert(Self::KEY_ID, 10);
-            h.insert(Self::KEY_IS_ABUSER, 11);
-            h.insert(Self::KEY_IS_ALIVE, 12);
-            h.insert(Self::KEY_IS_BOT, 13);
-            h.insert(Self::KEY_IS_HIDDEN, 14);
-            h.insert(Self::KEY_IS_T_SHOOTER, 15);
-            h.insert(Self::KEY_KEY_TARGET_MARKERS, 16);
-            h.insert(Self::KEY_KILLED_BUILDINGS_COUNT, 17);
-            h.insert(Self::KEY_MAX_HEALTH, 18);
-            h.insert(Self::KEY_NAME, 19);
-            h.insert(Self::KEY_REALM, 20);
-            h.insert(Self::KEY_SHIP_COMPONENTS, 21);
-            h.insert(Self::KEY_SHIP_CONFIG_DUMP, 22);
-            // 23: New field added in 15.9 (between shipConfigDump and shipId)
-            h.insert(Self::KEY_SHIP_ID, 24);
-            h.insert(Self::KEY_SHIP_PARAMS_ID, 25);
-            h.insert(Self::KEY_SKIN_ID, 26);
-            h.insert(Self::KEY_TEAM_ID, 27);
-            h.insert(Self::KEY_TTK_STATUS, 28);
-            h
-        } else if version.is_at_least(&Version::from_client_exe("0,12,8,0")) {
-            let mut h = HashMap::new();
-            h.insert(Self::KEY_ACCOUNT_DBID, 0);
-            h.insert(Self::KEY_ANTI_ABUSE_ENABLED, 1);
-            h.insert(Self::KEY_CAMOUFLAGE_INFO, 2);
-            h.insert(Self::KEY_CLAN_COLOR, 3);
-            h.insert(Self::KEY_CLAN_ID, 4);
-            h.insert(Self::KEY_CLAN_TAG, 5);
-            h.insert(Self::KEY_CREW_PARAMS, 6);
-            h.insert(Self::KEY_DOG_TAG, 7);
-            h.insert(Self::KEY_FRAGS_COUNT, 8);
-            h.insert(Self::KEY_FRIENDLY_FIRE_ENABLED, 9);
-            h.insert(Self::KEY_ID, 10);
-            h.insert(Self::KEY_IS_ABUSER, 11);
-            h.insert(Self::KEY_IS_ALIVE, 12);
-            h.insert(Self::KEY_IS_BOT, 13);
-            h.insert(Self::KEY_IS_HIDDEN, 14);
-            h.insert(Self::KEY_IS_T_SHOOTER, 15);
-            // Fields are indexed by alphabetical sort position of their names
-            // (the client serializes the shared-data dict via `enumerate(sorted(...))`),
-            // and "keyTargetMarkers" sorts before "killedBuildingsCount".
-            h.insert(Self::KEY_KEY_TARGET_MARKERS, 16);
-            h.insert(Self::KEY_KILLED_BUILDINGS_COUNT, 17);
-            h.insert(Self::KEY_MAX_HEALTH, 18);
-            h.insert(Self::KEY_NAME, 19);
-            h.insert(Self::KEY_REALM, 20);
-            h.insert(Self::KEY_SHIP_COMPONENTS, 21);
-            h.insert(Self::KEY_SHIP_CONFIG_DUMP, 22);
-            h.insert(Self::KEY_SHIP_ID, 23);
-            h.insert(Self::KEY_SHIP_PARAMS_ID, 24);
-            h.insert(Self::KEY_SKIN_ID, 25);
-            h.insert(Self::KEY_TEAM_ID, 26);
-            h.insert(Self::KEY_TTK_STATUS, 27);
-            h
+        if version.is_at_least(&Version::from_client_exe("0,12,8,0")) {
+            let mut fields = vec![
+                Self::KEY_ACCOUNT_DBID,
+                Self::KEY_ANTI_ABUSE_ENABLED,
+                Self::KEY_CAMOUFLAGE_INFO,
+                Self::KEY_CLAN_COLOR,
+                Self::KEY_CLAN_ID,
+                Self::KEY_CLAN_TAG,
+                Self::KEY_CREW_PARAMS,
+                Self::KEY_DOG_TAG,
+                Self::KEY_FRAGS_COUNT,
+                Self::KEY_FRIENDLY_FIRE_ENABLED,
+                Self::KEY_ID,
+                Self::KEY_IS_ABUSER,
+                Self::KEY_IS_ALIVE,
+                Self::KEY_IS_BOT,
+                Self::KEY_IS_HIDDEN,
+                Self::KEY_IS_T_SHOOTER,
+                Self::KEY_KEY_TARGET_MARKERS,
+                Self::KEY_KILLED_BUILDINGS_COUNT,
+                Self::KEY_MAX_HEALTH,
+                Self::KEY_NAME,
+                Self::KEY_REALM,
+                Self::KEY_SHIP_COMPONENTS,
+                Self::KEY_SHIP_CONFIG_DUMP,
+                Self::KEY_SHIP_ID,
+                Self::KEY_SHIP_PARAMS_ID,
+                Self::KEY_SKIN_ID,
+                Self::KEY_TEAM_ID,
+                Self::KEY_TTK_STATUS,
+            ];
+            // 15.9 adds shipFrags and 15.10 adds crewConfigDump, as for players.
+            if version.is_at_least(&Version::from_client_exe("15,9,0,0")) {
+                fields.push(Self::KEY_SHIP_FRAGS);
+            }
+            if version.is_at_least(&Version::from_client_exe("15,10,0,0")) {
+                fields.push(Self::KEY_CREW_CONFIG_DUMP);
+            }
+            Self::sorted_key_map(fields)
         } else {
             // For older versions, bots weren't separately tracked or had
             // the same layout as players. Fall back to player key map.
@@ -574,10 +506,22 @@ impl PlayerStateData {
         }
     }
 
-    fn from_pickle(value: &pickled::Value, version: &Version, is_bot: bool) -> Self {
+    /// `None` when the record lacks a ship entity or team, which every roster
+    /// layout carries; without them the player cannot be placed in the battle.
+    pub(crate) fn from_pickle(
+        value: &pickled::Value,
+        version: &Version,
+        is_bot: bool,
+        player_member_map: Option<&HashMap<String, i64>>,
+        bot_member_map: Option<&HashMap<String, i64>>,
+    ) -> Option<Self> {
         let raw_values = convert_flat_dict_to_real_dict(value);
 
-        let mapped_values = Self::convert_raw_dict(&raw_values, version, is_bot);
+        let member_map = if is_bot { bot_member_map } else { player_member_map };
+        let mapped_values = match member_map.filter(|map| !map.is_empty()) {
+            Some(member_map) => Self::convert_raw_dict_with_member_map(&raw_values, version, is_bot, Some(member_map)),
+            None => Self::convert_raw_dict(&raw_values, version, is_bot),
+        };
         Self::from_values(raw_values, mapped_values, version)
     }
 
@@ -585,7 +529,7 @@ impl PlayerStateData {
         raw_values: HashMap<i64, pickled::Value>,
         mut mapped_values: HashMap<&'static str, pickled::Value>,
         _version: &Version,
-    ) -> Self {
+    ) -> Option<Self> {
         // Older arena-state layouts (pre-0.10.7) only provide a subset of these
         // fields, so every lookup must tolerate a missing key rather than unwrap.
         let get_str =
@@ -594,12 +538,16 @@ impl PlayerStateData {
 
         let username = get_str(Self::KEY_NAME).unwrap_or_default();
         let clan = get_str(Self::KEY_CLAN_TAG).unwrap_or_default();
-        let clan_id = get_i64(Self::KEY_CLAN_ID).unwrap_or(0);
+        // The roster writes clanID 0 for a player outside any clan.
+        let clan_id = get_i64(Self::KEY_CLAN_ID).filter(|id| *id != 0);
 
-        let shipid = get_i64(Self::KEY_SHIP_ID).unwrap_or(0);
-        let meta_ship_id = get_i64(Self::KEY_ID).unwrap_or(0);
-        let team = get_i64(Self::KEY_TEAM_ID).unwrap_or(0);
-        let health = get_i64(Self::KEY_MAX_HEALTH).unwrap_or(0);
+        let shipid = get_i64(Self::KEY_SHIP_ID)?;
+        // The roster writes 0 when it names no ship.
+        let ship_params_id =
+            get_i64(Self::KEY_SHIP_PARAMS_ID).filter(|id| *id != 0).map(|id| GameParamId::from(id as u32));
+        let player_id = get_i64(Self::KEY_ID).map(PlayerId::from);
+        let team = get_i64(Self::KEY_TEAM_ID)?;
+        let health = get_i64(Self::KEY_MAX_HEALTH);
 
         let realm = get_str(Self::KEY_REALM);
 
@@ -641,15 +589,16 @@ impl PlayerStateData {
             raw.insert(*k, format!("{:?}", v));
         }
 
-        PlayerStateData {
+        Some(PlayerStateData {
             username,
             clan,
             clan_id,
             clan_color,
             realm,
             db_id: AccountId::from(db_id),
-            meta_ship_id: AccountId::from(meta_ship_id),
+            player_id,
             entity_id: EntityId::from(shipid),
+            ship_params_id,
             team_id: team,
             max_health: health,
             is_abuser,
@@ -658,7 +607,7 @@ impl PlayerStateData {
             human_properties,
             raw,
             raw_with_names: HashMap::from_iter(mapped_values.drain().map(|(k, v)| (k, pickle_to_json(v)))),
-        }
+        })
     }
 
     /// Updates the PlayerStateData from a dictionary of values.
@@ -683,12 +632,19 @@ impl PlayerStateData {
         if let Some(v) = values.get(Self::KEY_CLAN_ID)
             && let Some(id) = v.i64_ref()
         {
-            self.clan_id = *id;
+            // The roster writes clanID 0 for a player outside any clan.
+            self.clan_id = Some(*id).filter(|id| *id != 0);
         }
         if let Some(v) = values.get(Self::KEY_CLAN_COLOR)
             && let Some(id) = v.i64_ref()
         {
             self.clan_color = *id;
+        }
+        if let Some(v) = values.get(Self::KEY_SHIP_PARAMS_ID)
+            && let Some(id) = v.i64_ref()
+            && *id != 0
+        {
+            self.ship_params_id = Some(GameParamId::from(*id as u32));
         }
         if let Some(v) = values.get(Self::KEY_SHIP_ID)
             && let Some(id) = v.i64_ref()
@@ -698,7 +654,7 @@ impl PlayerStateData {
         if let Some(v) = values.get(Self::KEY_ID)
             && let Some(id) = v.i64_ref()
         {
-            self.meta_ship_id = AccountId::from(*id);
+            self.player_id = Some(PlayerId::from(*id));
         }
         if let Some(v) = values.get(Self::KEY_TEAM_ID)
             && let Some(id) = v.i64_ref()
@@ -708,7 +664,7 @@ impl PlayerStateData {
         if let Some(v) = values.get(Self::KEY_MAX_HEALTH)
             && let Some(id) = v.i64_ref()
         {
-            self.max_health = *id;
+            self.max_health = Some(*id);
         }
         if let Some(v) = values.get(Self::KEY_REALM)
             && let Some(s) = v.string_ref()
@@ -768,7 +724,7 @@ impl PlayerStateData {
         &self.clan
     }
 
-    pub fn clan_id(&self) -> i64 {
+    pub fn clan_id(&self) -> Option<i64> {
         self.clan_id
     }
 
@@ -788,8 +744,8 @@ impl PlayerStateData {
         self.human_properties.as_ref().map(|hp| hp.avatar_id)
     }
 
-    pub fn meta_ship_id(&self) -> AccountId {
-        self.meta_ship_id
+    pub fn player_id(&self) -> Option<PlayerId> {
+        self.player_id
     }
 
     pub fn entity_id(&self) -> EntityId {
@@ -809,7 +765,7 @@ impl PlayerStateData {
         self.db_id() != other.db_id() && self.division_id() > 0 && other.division_id() == self.division_id()
     }
 
-    pub fn max_health(&self) -> i64 {
+    pub fn max_health(&self) -> Option<i64> {
         self.max_health
     }
 
@@ -843,19 +799,18 @@ impl PlayerStateData {
 
     /// The ship's GameParamId, if present in the decoded data.
     pub fn ship_params_id(&self) -> Option<GameParamId> {
-        self.raw_with_names
-            .get(Self::KEY_SHIP_PARAMS_ID)
-            .and_then(|v| v.as_u64())
-            .map(|id| GameParamId::from(id as u32))
+        self.ship_params_id
     }
 
-    /// The captain's GameParamId from crewParams, if present.
+    /// The captain's GameParam id from the arena roster, when present.
     pub fn crew_params_id(&self) -> Option<GameParamId> {
         self.raw_with_names
             .get(Self::KEY_CREW_PARAMS)
             .and_then(|v| v.as_array())
             .and_then(|params| params.first())
             .and_then(|id| id.as_u64())
+            // The roster writes 0 before a commander is assigned.
+            .filter(|id| *id != 0)
             .map(|id| GameParamId::from(id as u32))
     }
 
@@ -864,17 +819,22 @@ impl PlayerStateData {
     /// so `wowsunpack::data::ship_config::parse_ship_config` accepts it directly.
     /// Lets callers reconstruct a ship's build for players never seen via
     /// `EntityCreate` (i.e. enemies that stay outside detection all match).
+    ///
+    /// `None` on clients up to 0.10.8, whose arena state carries no dump; there
+    /// the only pre-detection loadout signal is [`Self::ship_components`].
     pub fn ship_config_dump(&self) -> Option<Vec<u8>> {
         self.raw_with_names
             .get(Self::KEY_SHIP_CONFIG_DUMP)
             .and_then(|v| v.as_array().map(|arr| arr.iter().filter_map(|n| n.as_u64().map(|u| u as u8)).collect()))
     }
 
-    /// Encoded crew configuration blob, if present in 15.10+.
-    pub fn crew_config_dump(&self) -> Option<Vec<u8>> {
-        self.raw_with_names
-            .get(Self::KEY_CREW_CONFIG_DUMP)
-            .and_then(|v| v.as_array().map(|arr| arr.iter().filter_map(|n| n.as_u64().map(|u| u as u8)).collect()))
+    /// The module variant chosen for each component slot, keyed by slot name
+    /// (`artillery` -> `A_Artillery`, `hull` -> `B_Hull`, ...). The server sends
+    /// this for every participant in the arena state, so it resolves a ship's
+    /// modules even for players the recorder never detects.
+    pub fn ship_components(&self) -> Option<HashMap<&str, &str>> {
+        let components = self.raw_with_names.get(Self::KEY_SHIP_COMPONENTS)?.as_object()?;
+        Some(components.iter().filter_map(|(slot, variant)| variant.as_str().map(|v| (slot.as_str(), v))).collect())
     }
 
     pub fn raw(&self) -> &HashMap<i64, String> {
@@ -886,15 +846,42 @@ impl PlayerStateData {
     }
 }
 
+/// Decode an `onArenaStateReceived` / `onNewPlayerSpawnedInBattle` player
+/// blob into player records. Kept out of `DecodedPacketPayload` so a caller
+/// that only wants the roster does not go through arms that panic on the
+/// other arguments of those methods.
+pub(crate) fn player_states_from_blob(
+    blob: &[u8],
+    version: &Version,
+    player_member_map: Option<&HashMap<String, i64>>,
+    bot_member_map: Option<&HashMap<String, i64>>,
+) -> Vec<PlayerStateData> {
+    let Ok(value) = pickled::de::value_from_slice(blob, pickled::de::DeOptions::new()) else {
+        return Vec::new();
+    };
+    let value = try_convert_pickle_to_string(value);
+    let pickled::value::Value::List(players) = &value else {
+        return Vec::new();
+    };
+    players
+        .inner()
+        .iter()
+        .filter_map(|player| PlayerStateData::from_pickle(player, version, false, player_member_map, bot_member_map))
+        .collect()
+}
+
 /// Converts a list of key-value pairs to a real dictionary
 fn convert_flat_dict_to_real_dict(value: &Value) -> HashMap<i64, Value> {
     let mut raw_values = HashMap::new();
     if let pickled::value::Value::List(elements) = value {
         for elem in elements.inner().iter() {
             if let pickled::value::Value::Tuple(kv) = elem {
-                let key = kv.inner()[0].i64_ref().expect("tuple first value was not an integer");
-
-                raw_values.insert(*key, kv.inner()[1].clone());
+                // Runs against packet data that may be truncated or version-drifted;
+                // skip a malformed entry instead of panicking on it.
+                let (Some(key), Some(val)) = (kv.inner().first().and_then(|k| k.i64_ref()), kv.inner().get(1)) else {
+                    continue;
+                };
+                raw_values.insert(*key, val.clone());
             }
         }
     }
@@ -942,6 +929,29 @@ impl MinimapUpdate {
     pub fn is_minimap_ping(&self) -> bool {
         self.disappearing && !self.is_sentinel
     }
+}
+
+/// One surface contact reported by a submarine's hydrophone. Carries a coarse
+/// minimap position only, not a full detection: the contact never enters the
+/// client as a Vehicle entity.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HydrophoneZoneContact {
+    /// Minimap zone the contact sits in. `SURFACE_BROADCAST_ZONE_INFO`, used by
+    /// the team-shared channel, carries no zone.
+    pub zone_id: Option<u8>,
+    pub entity_id: EntityId,
+    pub position: WorldPos2D,
+}
+
+/// One contact from `SUBMARINE_HYDROPHONE_TARGET_INFO`, which carries a full
+/// pose and ship identity rather than just a zone.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SubmarineHydrophoneContact {
+    pub entity_id: EntityId,
+    pub params_id: GameParamId,
+    pub position: WorldPos,
+    pub yaw: f32,
+    pub pitch: f32,
 }
 
 /// A single shell in an artillery salvo (from SHOT in alias.xml)
@@ -1075,9 +1085,9 @@ impl HitType {
         let collision_id = ((raw >> 5) & 0x07) as i32;
         let shell_hit_id = (raw & 0x1F) as i32;
         let collision = CollisionType::from_id(collision_id, ships_constants, *version)
-            .unwrap_or(Recognized::Unknown(format!("{collision_id}")));
+            .unwrap_or_else(|| Recognized::Unknown(collision_id.to_string()));
         let shell_hit = ShellHitType::from_id(shell_hit_id, ships_constants, *version)
-            .unwrap_or(Recognized::Unknown(format!("{shell_hit_id}")));
+            .unwrap_or_else(|| Recognized::Unknown(shell_hit_id.to_string()));
         Self { collision, shell_hit, raw }
     }
 }
@@ -1219,12 +1229,13 @@ pub enum DecodedPacketPayload<'replay, 'argtype, 'rawpacket> {
     DamageStat(Vec<DamageStatEntry>),
     /// Sent when a ship is destroyed.
     ShipDestroyed {
-        /// The ship ID (note: Not the avatar ID) of the killer
-        killer: EntityId,
+        /// The ship ID (note: Not the avatar ID) of the killer. `None` when no
+        /// ship is responsible, such as a sea mine.
+        killer: Option<EntityId>,
         /// The ship ID (note: Not the avatar ID) of the victim
         victim: EntityId,
-        /// Cause of death
-        cause: Recognized<DeathCause>,
+        /// Cause of death. `None` when the game names no cause.
+        cause: Option<Recognized<DeathCause>>,
     },
     EntityMethod(&'rawpacket EntityMethodPacket<'argtype>),
     EntityProperty(&'rawpacket crate::packet2::EntityPropertyPacket<'argtype>),
@@ -1334,6 +1345,36 @@ pub enum DecodedPacketPayload<'replay, 'argtype, 'rawpacket> {
         /// `None` for pre-15.2 replays.
         usage_params: Option<ConsumableUsageParams>,
     },
+    /// The recording player's ship is (or is no longer) held by a submarine's
+    /// hydrophone. Sent to the detected ship, not the submarine. The game client
+    /// receives this but surfaces nothing for it in the UI.
+    DetectedByHydrophone {
+        detected: bool,
+    },
+    /// Surface contacts the recording player's own hydrophone is holding.
+    /// `broadcast` distinguishes the team-shared variant
+    /// (`updateSurfaceHydrophoneBroadcast`) from the private one.
+    HydrophoneContacts {
+        contacts: Vec<HydrophoneZoneContact>,
+        broadcast: bool,
+    },
+    /// A contact the recording player's hydrophone stopped holding.
+    HydrophoneContactLost {
+        entity: EntityId,
+    },
+    /// Every hydrophone contact was dropped at once.
+    HydrophoneCleared,
+    /// Full-pose contacts reported to a submarine's hydrophone.
+    SubmarineHydrophoneContacts {
+        /// The submarine holding the contacts. This is a Vehicle method, so
+        /// merged multi-perspective sessions can see more than one holder.
+        holder: EntityId,
+        contacts: Vec<SubmarineHydrophoneContact>,
+        /// How long a contact stays held. `None` on builds whose
+        /// `addSubmarineHydrophoneTargets` carries no lifetime argument; those
+        /// contacts are dropped by an explicit clear instead of expiring.
+        zone_life_time: Option<Duration>,
+    },
     /// Indicates a change to the "cruise state," which is the fixed settings for various controls
     /// such as steering (using the Q & E keys), throttle, and dive planes.
     CruiseState {
@@ -1359,12 +1400,12 @@ pub enum DecodedPacketPayload<'replay, 'argtype, 'rawpacket> {
     ///
     /// `entity` is the firing vehicle (these are Vehicle entity methods, unlike
     /// the Avatar RPC fire events). `weapon_type` comes from the first arg of
-    /// shootOnClient and is always Secondaries for shootATBAGuns. `gun_bits` is
-    /// the raw per-gun fire mask; expansion to gun indices and target lookup
-    /// happen in ingest where atbaTargets is known.
+    /// shootOnClient (`None` for `NONE`) and is always Secondaries for
+    /// shootATBAGuns. `gun_bits` is the raw per-gun fire mask; expansion to gun
+    /// indices and target lookup happen in ingest where atbaTargets is known.
     WeaponFired {
         entity: EntityId,
-        weapon_type: Recognized<WeaponType, u32>,
+        weapon_type: Option<Recognized<WeaponType, u32>>,
         gun_bits: GunBits,
     },
     /// Torpedoes launched
@@ -1388,10 +1429,8 @@ pub enum DecodedPacketPayload<'replay, 'argtype, 'rawpacket> {
     /// Turret rotation sync for a ship
     GunSync {
         entity_id: EntityId,
-        /// `WeaponType` (ARTILLERY = 0 = main battery, ATBA = 1, TORPEDO = 2, ...).
-        /// The enum is generated from `idGenerator(-1)`, so NONE = -1 and the
-        /// first real weapon, ARTILLERY, is 0.
-        weapon_type: u32,
+        /// `None` for `NONE`.
+        weapon_type: Option<Recognized<WeaponType, u32>>,
         /// Gun index within the weapon group.
         gun_id: u32,
         /// Turret yaw in radians relative to ship heading (0 = forward, PI = aft)
@@ -1439,8 +1478,8 @@ pub enum DecodedPacketPayload<'replay, 'argtype, 'rawpacket> {
     /// Ammo type selected for a weapon group
     SetAmmoForWeapon {
         entity_id: EntityId,
-        /// 0 = artillery, 2 = torpedo
-        weapon_type: u32,
+        /// `None` for `NONE`.
+        weapon_type: Option<Recognized<WeaponType, u32>>,
         /// GameParamId of the projectile (look up ammoType in GameParams)
         ammo_param_id: GameParamId,
         /// True if the player just switched ammo and is reloading
@@ -1563,24 +1602,12 @@ where
     'rawpacket: 'replay,
     'rawpacket: 'argtype,
 {
-    fn from(
-        version: &Version,
-        audit: bool,
-        payload: &'rawpacket crate::packet2::PacketType<'replay, 'argtype>,
-        _packet_type: crate::packet2::PacketTypeId,
-        battle_constants: &wowsunpack::game_constants::BattleConstants,
-        common_constants: &wowsunpack::game_constants::CommonConstants,
-        ships_constants: &wowsunpack::game_constants::ShipsConstants,
-    ) -> Self {
+    fn from(decoder: &PacketDecoder<'_>, payload: &'rawpacket crate::packet2::PacketType<'replay, 'argtype>) -> Self {
+        let version = &decoder.version;
+        let audit = decoder.audit;
+        let battle_constants = decoder.battle_constants;
         match payload {
-            PacketType::EntityMethod(em) => DecodedPacketPayload::from_entity_method(
-                version,
-                audit,
-                em,
-                battle_constants,
-                common_constants,
-                ships_constants,
-            ),
+            PacketType::EntityMethod(em) => DecodedPacketPayload::from_entity_method(decoder, em),
             PacketType::Camera(camera) => DecodedPacketPayload::Camera(camera),
             PacketType::CameraMode(mode) => {
                 if let Some(cm) = CameraMode::from_id(*mode as i32, battle_constants, *version) {
@@ -1676,1002 +1703,1144 @@ where
         WorldPos(Self::extract_vec3(val))
     }
 
-    fn from_entity_method(
-        version: &Version,
-        audit: bool,
-        packet: &'rawpacket EntityMethodPacket<'argtype>,
-        battle_constants: &wowsunpack::game_constants::BattleConstants,
-        common_constants: &wowsunpack::game_constants::CommonConstants,
-        ships_constants: &wowsunpack::game_constants::ShipsConstants,
-    ) -> Self {
+    fn from_entity_method(decoder: &PacketDecoder<'_>, packet: &'rawpacket EntityMethodPacket<'argtype>) -> Self {
+        let version = &decoder.version;
+        let audit = decoder.audit;
+        let battle_constants = decoder.battle_constants;
+        let common_constants = decoder.common_constants;
+        let ships_constants = decoder.ships_constants;
+        let player_member_map = decoder.player_member_map;
+        let bot_member_map = decoder.bot_member_map;
         let entity_id = &packet.entity_id;
         let method = &packet.method;
         let args = &packet.args;
-        if *method == "onChatMessage" {
-            let target = match &args[1] {
-                ArgValue::String(s) => s,
-                _ => panic!("foo"),
-            };
-            let message = match &args[2] {
-                ArgValue::String(s) => s,
-                _ => panic!("foo"),
-            };
-            let sender_id = match &args[0] {
-                ArgValue::Int32(i) => i,
-                _ => panic!("foo"),
-            };
-            let mut extra_data = None;
-            if *sender_id == 0 && args.len() >= 4 {
-                let extra =
-                    pickled::de::value_from_slice(args[3].string_ref().expect("failed"), pickled::de::DeOptions::new())
-                        .expect("value is not pickled");
-                let mut extra_dict: HashMap<String, Value> = HashMap::from_iter(
-                    extra.dict().expect("value is not a dictionary").inner().iter().map(|(key, value)| {
-                        let key = match key {
-                            pickled::HashableValue::Bytes(bytes) => {
-                                String::from_utf8(bytes.inner().clone()).expect("key is not a valid utf-8 sequence")
-                            }
-                            pickled::HashableValue::String(string) => string.inner().clone(),
-                            other => {
-                                panic!("unexpected key type {:?}", other)
-                            }
-                        };
-
-                        let value = match value {
-                            Value::Bytes(bytes) => {
-                                if let Ok(result) = String::from_utf8(bytes.inner().clone()) {
-                                    Value::String(result.into())
-                                } else {
-                                    Value::Bytes(bytes.clone())
+        match *method {
+            "onChatMessage" => {
+                let target = match &args[1] {
+                    ArgValue::String(s) => s,
+                    _ => panic!("foo"),
+                };
+                let message = match &args[2] {
+                    ArgValue::String(s) => s,
+                    _ => panic!("foo"),
+                };
+                let sender_id = match &args[0] {
+                    ArgValue::Int32(i) => i,
+                    _ => panic!("foo"),
+                };
+                let mut extra_data = None;
+                if *sender_id == 0 && args.len() >= 4 {
+                    let extra = pickled::de::value_from_slice(
+                        args[3].string_ref().expect("failed"),
+                        pickled::de::DeOptions::new(),
+                    )
+                    .expect("value is not pickled");
+                    let mut extra_dict: HashMap<String, Value> = HashMap::from_iter(
+                        extra.dict().expect("value is not a dictionary").inner().iter().map(|(key, value)| {
+                            let key = match key {
+                                pickled::HashableValue::Bytes(bytes) => {
+                                    String::from_utf8(bytes.inner().clone()).expect("key is not a valid utf-8 sequence")
                                 }
-                            }
-                            other => other.clone(),
-                        };
+                                pickled::HashableValue::String(string) => string.inner().clone(),
+                                other => {
+                                    panic!("unexpected key type {:?}", other)
+                                }
+                            };
 
-                        (key, value)
-                    }),
-                );
+                            let value = match value {
+                                Value::Bytes(bytes) => {
+                                    if let Ok(result) = String::from_utf8(bytes.inner().clone()) {
+                                        Value::String(result.into())
+                                    } else {
+                                        Value::Bytes(bytes.clone())
+                                    }
+                                }
+                                other => other.clone(),
+                            };
 
-                let extra = ChatMessageExtra {
-                    pre_battle_sign: extra_dict
-                        .remove("preBattleSign")
-                        .unwrap()
-                        .i64()
-                        .expect("preBattleSign is not an i64"),
-                    pre_battle_id: extra_dict.remove("prebattleId").unwrap().i64().expect("preBattleId is not an i64"),
-                    player_clan_tag: extra_dict
-                        .remove("playerClanTag")
-                        .unwrap()
-                        .string()
-                        .expect("playerClanTag is not a string")
-                        .inner()
-                        .clone(),
-                    typ: extra_dict.remove("type").unwrap().i64().expect("type is not an i64"),
-                    player_avatar_id: EntityId::from(
-                        extra_dict.remove("playerAvatarId").unwrap().i64().expect("playerAvatarId is not an i64"),
-                    ),
-                    player_name: extra_dict
-                        .remove("playerName")
-                        .unwrap()
-                        .string()
-                        .expect("playerName is not a string")
-                        .inner()
-                        .clone(),
-                };
+                            (key, value)
+                        }),
+                    );
 
-                assert!(extra_dict.is_empty());
-
-                extra_data = Some(extra);
-            }
-            DecodedPacketPayload::Chat {
-                entity_id: *entity_id,
-                // Account ids are unsigned 32-bit on the wire; sign-extending
-                // ids >= 2^31 would never match the positive id from arena
-                // state / replay metadata, leaving senders unresolved.
-                sender_id: AccountId::from(*sender_id as u32),
-                audience: std::str::from_utf8(target).unwrap_or(""),
-                message: std::str::from_utf8(message).unwrap_or(""),
-                extra_data,
-            }
-        } else if *method == "receive_CommonCMD" {
-            // The method signature changed at 12.7.0: older clients send a
-            // binary `(audience, sender, line, a, b)` arg tuple; 12.7.0+ send
-            // `(sender, command)` where `command` is a channel-name blob.
-            let (sender_id, message, is_global) = if version.is_at_least(&Version::from_client_exe("12,7,0,0")) {
-                // The sender is an unsigned account id, so it arrives as a Uint32
-                // (not Int32); `as_i32` accepts any integer variant. Tolerate
-                // arg-layout drift across versions rather than panicking, which
-                // would abort the whole replay parse.
-                let sender = args.first().and_then(|a| a.as_i32()).unwrap_or(0);
-                let (message_type, is_global) = match args.get(1).and_then(|a| a.blob_ref()) {
-                    Some(blob) => parse_receive_common_cmd_blob(blob.as_ref()),
-                    None => {
-                        tracing::warn!("receive_CommonCMD: second argument is not a blob");
-                        (VoiceLine::Unknown(0), false)
-                    }
-                };
-
-                (sender, message_type, is_global)
-            } else {
-                let (audience, sender_id, line, a, b) = unpack_rpc_args!(args, u8, i32, u8, u32, u64);
-                // Audience is team(0)/all(1); default unknown values to team
-                // rather than aborting the whole replay.
-                let is_global = audience == 1;
-                let message = match line {
-                    1 => VoiceLine::AttentionToSquare(a, b as u32),
-                    2 => VoiceLine::QuickTactic(a as u16, b),
-                    3 => VoiceLine::RequestingSupport(None),
-                    5 => VoiceLine::Wilco,
-                    6 => VoiceLine::Negative,
-                    7 => VoiceLine::WellDone, // TODO: Find the corresponding field
-                    8 => VoiceLine::FairWinds,
-                    9 => VoiceLine::Curses,
-                    10 => VoiceLine::DefendTheBase,
-                    11 => VoiceLine::ProvideAntiAircraft,
-                    12 => VoiceLine::Retreat(if b != 0 { Some(b as i32) } else { None }),
-                    13 => VoiceLine::IntelRequired,
-                    14 => VoiceLine::SetSmokeScreen,
-                    15 => VoiceLine::UsingRadar,
-                    16 => VoiceLine::UsingHydroSearch,
-                    17 => VoiceLine::FollowMe,
-                    18 => VoiceLine::MapPointAttention(a as f32, b as f32),
-                    19 => VoiceLine::UsingSubmarineLocator,
-                    _ => {
-                        eprintln!("Warning: Unknown voice line {} a={:x} b={:x}!", line, a, b);
-                        VoiceLine::Unknown(line as i64)
-                    }
-                };
-
-                (sender_id, message, is_global)
-            };
-
-            // let (audience, sender_id, line, a, b) = unpack_rpc_args!(args, u8, i32, u8, u32, u64);
-
-            // Account ids are unsigned 32-bit on the wire (see onChatMessage).
-            DecodedPacketPayload::VoiceLine { sender_id: AccountId::from(sender_id as u32), is_global, message }
-        } else if *method == "onGameRoomStateChanged" {
-            let player_states = pickled::de::value_from_slice(
-                args[0].blob_ref().expect("player_states arg is not a blob"),
-                pickled::de::DeOptions::new(),
-            )
-            .expect("failed to deserialize player_states");
-
-            let player_states = try_convert_pickle_to_string(player_states);
-
-            let mut players_out = vec![];
-            if let pickled::value::Value::List(players) = &player_states {
-                for player in players.inner().iter() {
-                    let raw_values = convert_flat_dict_to_real_dict(player);
-
-                    let mapped_values = PlayerStateData::convert_raw_dict(&raw_values, version, false);
-                    players_out.push(mapped_values);
-                }
-            }
-            DecodedPacketPayload::OnGameRoomStateChanged { player_states: players_out }
-        } else if *method == "onNewPlayerSpawnedInBattle" {
-            // Args: playersData (BLOB), botsData (BLOB), observersData (BLOB)
-            // Same pickle format as onArenaStateReceived player/bot lists.
-            let mut players_out = vec![];
-            if let Some(ArgValue::Blob(blob)) = args.first()
-                && let Ok(value) = pickled::de::value_from_slice(blob, pickled::de::DeOptions::new())
-            {
-                let value = try_convert_pickle_to_string(value);
-                if let pickled::value::Value::List(players) = &value {
-                    for player in players.inner().iter() {
-                        players_out.push(PlayerStateData::from_pickle(player, version, false));
-                    }
-                }
-            }
-
-            let mut bots_out = vec![];
-            if let Some(ArgValue::Blob(blob)) = args.get(1)
-                && let Ok(value) = pickled::de::value_from_slice(blob, pickled::de::DeOptions::new())
-            {
-                let value = try_convert_pickle_to_string(value);
-                if let pickled::value::Value::List(bots) = &value {
-                    for bot in bots.inner().iter() {
-                        bots_out.push(PlayerStateData::from_pickle(bot, version, true));
-                    }
-                }
-            }
-
-            DecodedPacketPayload::NewPlayerSpawnedInBattle { player_states: players_out, bot_states: bots_out }
-        } else if *method == "onArenaStateReceived" {
-            let (arg0, arg1) = unpack_rpc_args!(args, i64, i8);
-
-            let value = pickled::de::value_from_slice(
-                match &args[2] {
-                    ArgValue::Blob(x) => x,
-                    _ => panic!("foo"),
-                },
-                pickled::de::DeOptions::new(),
-            )
-            .unwrap();
-
-            let value = match value {
-                pickled::value::Value::Dict(d) => d,
-                _ => panic!(),
-            };
-            let mut arg2 = HashMap::new();
-            for (k, v) in value.inner().iter() {
-                let k = match k {
-                    pickled::value::HashableValue::I64(i) => *i,
-                    _ => panic!(),
-                };
-                let v = match v {
-                    pickled::value::Value::List(l) => l,
-                    _ => panic!(),
-                };
-                let v: Vec<_> = v
-                    .inner()
-                    .iter()
-                    .map(|elem| match elem {
-                        pickled::value::Value::Dict(d) => Some(
-                            d.inner()
-                                .iter()
-                                .map(|(k, v)| {
-                                    let k = match k {
-                                        pickled::value::HashableValue::Bytes(b) => {
-                                            std::str::from_utf8(b.inner()).unwrap().to_string()
-                                        }
-                                        _ => panic!(),
-                                    };
-                                    let v = format!("{:?}", v);
-                                    (k, v)
-                                })
-                                .collect(),
+                    let extra = ChatMessageExtra {
+                        pre_battle_sign: extra_dict
+                            .remove("preBattleSign")
+                            .unwrap()
+                            .i64()
+                            .expect("preBattleSign is not an i64"),
+                        pre_battle_id: extra_dict
+                            .remove("prebattleId")
+                            .unwrap()
+                            .i64()
+                            .expect("preBattleId is not an i64"),
+                        player_clan_tag: extra_dict
+                            .remove("playerClanTag")
+                            .unwrap()
+                            .string()
+                            .expect("playerClanTag is not a string")
+                            .inner()
+                            .clone(),
+                        typ: extra_dict.remove("type").unwrap().i64().expect("type is not an i64"),
+                        player_avatar_id: EntityId::from(
+                            extra_dict.remove("playerAvatarId").unwrap().i64().expect("playerAvatarId is not an i64"),
                         ),
-                        pickled::value::Value::None => None,
-                        _ => panic!(),
-                    })
-                    .collect();
-                arg2.insert(k, v);
-            }
+                        player_name: extra_dict
+                            .remove("playerName")
+                            .unwrap()
+                            .string()
+                            .expect("playerName is not a string")
+                            .inner()
+                            .clone(),
+                    };
 
-            let value = pickled::de::value_from_slice(
-                match &args[3] {
-                    ArgValue::Blob(x) => x,
-                    _ => panic!("foo"),
-                },
-                pickled::de::DeOptions::new(),
-            )
-            .unwrap();
-            let value = try_convert_pickle_to_string(value);
+                    assert!(extra_dict.is_empty());
 
-            let mut players_out = vec![];
-            if let pickled::value::Value::List(players) = &value {
-                for player in players.inner().iter() {
-                    players_out.push(PlayerStateData::from_pickle(player, version, false));
+                    extra_data = Some(extra);
+                }
+                DecodedPacketPayload::Chat {
+                    entity_id: *entity_id,
+                    // Account ids are unsigned 32-bit on the wire; sign-extending
+                    // ids >= 2^31 would never match the positive id from arena
+                    // state / replay metadata, leaving senders unresolved.
+                    sender_id: AccountId::from(*sender_id as u32),
+                    audience: std::str::from_utf8(target).unwrap_or(""),
+                    message: std::str::from_utf8(message).unwrap_or(""),
+                    extra_data,
                 }
             }
+            "receive_CommonCMD" => {
+                // The method signature changed at 12.7.0: older clients send a
+                // binary `(audience, sender, line, a, b)` arg tuple; 12.7.0+ send
+                // `(sender, command)` where `command` is a channel-name blob.
+                let (sender_id, message, is_global) = if version.is_at_least(&Version::from_client_exe("12,7,0,0")) {
+                    // The sender is an unsigned account id, so it arrives as a Uint32
+                    // (not Int32); `as_i32` accepts any integer variant. Tolerate
+                    // arg-layout drift across versions rather than panicking, which
+                    // would abort the whole replay parse.
+                    let sender = args.first().and_then(|a| a.as_i32()).unwrap_or(0);
+                    let (message_type, is_global) = match args.get(1).and_then(|a| a.blob_ref()) {
+                        Some(blob) => parse_receive_common_cmd_blob(blob),
+                        None => {
+                            tracing::warn!("receive_CommonCMD: second argument is not a blob");
+                            (VoiceLine::Unknown(0), false)
+                        }
+                    };
 
-            let mut bots_out = vec![];
-            if let Some(ArgValue::Blob(blob)) = args.get(4)
-                && let Ok(value) = pickled::de::value_from_slice(blob, pickled::de::DeOptions::new())
-            {
-                let value = try_convert_pickle_to_string(value);
-                if let pickled::value::Value::List(bots) = &value {
-                    for bot in bots.inner().iter() {
-                        bots_out.push(PlayerStateData::from_pickle(bot, version, true));
-                    }
-                }
-            }
-
-            DecodedPacketPayload::OnArenaStateReceived {
-                arena_id: arg0,
-                team_build_type_id: arg1,
-                pre_battles_info: arg2,
-                player_states: players_out,
-                bot_states: bots_out,
-            }
-        } else if *method == "receiveDamageStat" {
-            let value = pickled::de::value_from_slice(
-                match &args[0] {
-                    ArgValue::Blob(x) => x,
-                    _ => panic!("foo"),
-                },
-                pickled::de::DeOptions::new(),
-            )
-            .unwrap();
-
-            let mut stats = vec![];
-            match value {
-                pickled::value::Value::Dict(d) => {
-                    for (k, v) in d.inner().iter() {
-                        let (weapon_raw, category_raw) = match k {
-                            pickled::value::HashableValue::Tuple(t) => {
-                                let t = t.inner();
-                                assert!(t.len() == 2);
-                                (
-                                    match &t[0] {
-                                        pickled::value::HashableValue::I64(i) => *i,
-                                        _ => panic!("foo"),
-                                    },
-                                    match &t[1] {
-                                        pickled::value::HashableValue::I64(i) => *i,
-                                        _ => panic!("foo"),
-                                    },
-                                )
-                            }
-                            _ => panic!("foo"),
-                        };
-                        let (count, total) = match v {
-                            pickled::value::Value::List(t) => {
-                                let t = t.inner();
-                                assert!(t.len() == 2);
-                                (
-                                    match &t[0] {
-                                        pickled::value::Value::I64(i) => *i,
-                                        _ => panic!("foo"),
-                                    },
-                                    match &t[1] {
-                                        pickled::value::Value::F64(i) => *i,
-                                        // Spotting damage can be sent as integer 0
-                                        pickled::value::Value::I64(i) => *i as f64,
-                                        _ => panic!("foo"),
-                                    },
-                                )
-                            }
-                            _ => panic!("foo"),
-                        };
-
-                        let weapon = DamageStatWeapon::from_id(weapon_raw as i32, battle_constants, *version)
-                            .unwrap_or(Recognized::Unknown(format!("{weapon_raw}")));
-                        let category = DamageStatCategory::from_id(category_raw as i32, battle_constants, *version)
-                            .unwrap_or(Recognized::Unknown(format!("{category_raw}")));
-                        stats.push(DamageStatEntry { weapon, category, count, total });
-                    }
-                }
-                _ => panic!("foo"),
-            }
-            DecodedPacketPayload::DamageStat(stats)
-        } else if *method == "receiveVehicleDeath" {
-            let (victim, killer, cause) = unpack_rpc_args!(args, i32, i32, u32);
-            let cause = if let Some(dc) = DeathCause::from_id(cause as i32, battle_constants, *version) {
-                dc
-            } else if audit {
-                return DecodedPacketPayload::Audit(format!(
-                    "receiveVehicleDeath(victim={}, killer={}, unknown cause {})",
-                    victim, killer, cause
-                ));
-            } else {
-                Recognized::Unknown(format!("{}", cause))
-            };
-            DecodedPacketPayload::ShipDestroyed {
-                victim: EntityId::from(victim),
-                killer: EntityId::from(killer),
-                cause,
-            }
-        } else if *method == "onRibbon" {
-            let (ribbon_id,) = unpack_rpc_args!(args, i8);
-            let ribbon = match ribbon_id {
-                1 => Ribbon::TorpedoHit,
-                3 => Ribbon::PlaneShotDown,
-                4 => Ribbon::Incapacitation,
-                5 => Ribbon::Destroyed,
-                6 => Ribbon::SetFire,
-                7 => Ribbon::Flooding,
-                8 => Ribbon::Citadel,
-                9 => Ribbon::Defended,
-                10 => Ribbon::Captured,
-                11 => Ribbon::AssistedInCapture,
-                13 => Ribbon::SecondaryHit,
-                14 => Ribbon::OverPenetration,
-                15 => Ribbon::Penetration,
-                16 => Ribbon::NonPenetration,
-                17 => Ribbon::Ricochet,
-                19 => Ribbon::Spotted,
-                21 => Ribbon::DiveBombPenetration,
-                25 => Ribbon::RocketPenetration,
-                26 => Ribbon::RocketNonPenetration,
-                27 => Ribbon::ShotDownByAircraft,
-                28 => Ribbon::TorpedoProtectionHit,
-                30 => Ribbon::RocketTorpedoProtectionHit,
-                31 => Ribbon::DepthChargeHit,
-                33 => Ribbon::BuffSeized,
-                39 => Ribbon::SonarOneHit,
-                40 => Ribbon::SonarTwoHits,
-                41 => Ribbon::SonarNeutralized,
-                other => {
-                    if audit {
-                        return DecodedPacketPayload::Audit(format!("onRibbon(unknown ribbon {other})"));
-                    }
-                    Ribbon::Unknown(other)
-                }
-            };
-            DecodedPacketPayload::Ribbon(ribbon)
-        } else if *method == "receiveDamagesOnShip" {
-            // ARRAY<DAMAGES>, DAMAGES = { vehicleID: ENTITY_ID, damage: FLOAT }.
-            let Some(ArgValue::Array(elems)) = args.first() else {
-                return DecodedPacketPayload::EntityMethod(packet);
-            };
-            let mut v = vec![];
-            for elem in elems {
-                let ArgValue::FixedDict(map) = elem else {
-                    continue;
-                };
-                let (Some(aggressor_raw), Some(damage)) =
-                    (map.get("vehicleID").and_then(|a| a.as_i32()), map.get("damage").and_then(|a| a.as_f32()))
-                else {
-                    continue;
-                };
-                v.push(DamageReceived { aggressor: EntityId::from(aggressor_raw), damage });
-            }
-            DecodedPacketPayload::DamageReceived { victim: *entity_id, aggressors: v }
-        } else if *method == "onCheckGamePing" {
-            let (ping,) = unpack_rpc_args!(args, u64);
-            DecodedPacketPayload::CheckPing(ping)
-        } else if *method == "updateMinimapVisionInfo" {
-            let v = match &args[0] {
-                ArgValue::Array(a) => a,
-                _ => panic!(),
-            };
-            let mut updates = vec![];
-            for minimap_update in v.iter() {
-                let minimap_update = match minimap_update {
-                    ArgValue::FixedDict(m) => m,
-                    _ => panic!(),
-                };
-                let vehicle_id = minimap_update.get("vehicleID").unwrap();
-
-                let packed_data: u32 = minimap_update.get("packedData").unwrap().try_into().unwrap();
-                let update = RawMinimapUpdate::from_bytes(packed_data.to_le_bytes());
-                let heading = update.heading() as f32 / 256. * 360. - 180.;
-
-                // Check raw 11-bit values for the sentinel (0, 0) before float
-                // conversion to avoid any floating-point precision issues.
-                // Raw 0 maps to -2500 in world coords (the Python renderer
-                // checks `x != -2500 or y != -2500`).
-                let is_sentinel = update.x() == 0 && update.y() == 0;
-
-                let x = update.x() as f32 / 512. - 1.5;
-                let y = update.y() as f32 / 512. - 1.5;
-
-                updates.push(MinimapUpdate {
-                    entity_id: match vehicle_id {
-                        ArgValue::Uint32(u) => EntityId::from(*u),
-                        _ => panic!(),
-                    },
-                    position: NormalizedPos::new(x, y),
-                    heading,
-                    is_sentinel,
-                    disappearing: update.is_disappearing(),
-                    unknown: update.unknown(),
-                })
-            }
-
-            let args1 = match &args[1] {
-                ArgValue::Array(a) => a,
-                _ => panic!(),
-            };
-
-            DecodedPacketPayload::MinimapUpdate { updates, arg1: args1 }
-        } else if *method == "onBattleEnd" {
-            let (winning_team, finish_type) = if args.len() >= 2 {
-                let (winning_team, raw_finish) = unpack_rpc_args!(args, i8, u8);
-                let ft = if let Some(ft) = FinishType::from_id(raw_finish as i32, battle_constants, *version) {
-                    ft
+                    (sender, message_type, is_global)
                 } else {
-                    Recognized::Unknown(format!("{}", raw_finish))
+                    let (audience, sender_id, line, a, b) = unpack_rpc_args!(args, u8, i32, u8, u32, u64);
+                    // Audience is team(0)/all(1); default unknown values to team
+                    // rather than aborting the whole replay.
+                    let is_global = audience == 1;
+                    let message = match line {
+                        1 => VoiceLine::AttentionToSquare(a, b as u32),
+                        2 => VoiceLine::QuickTactic(a as u16, b),
+                        3 => VoiceLine::RequestingSupport(None),
+                        5 => VoiceLine::Wilco,
+                        6 => VoiceLine::Negative,
+                        7 => VoiceLine::WellDone, // TODO: Find the corresponding field
+                        8 => VoiceLine::FairWinds,
+                        9 => VoiceLine::Curses,
+                        10 => VoiceLine::DefendTheBase,
+                        11 => VoiceLine::ProvideAntiAircraft,
+                        12 => VoiceLine::Retreat(if b != 0 { Some(b as i32) } else { None }),
+                        13 => VoiceLine::IntelRequired,
+                        14 => VoiceLine::SetSmokeScreen,
+                        15 => VoiceLine::UsingRadar,
+                        16 => VoiceLine::UsingHydroSearch,
+                        17 => VoiceLine::FollowMe,
+                        18 => VoiceLine::MapPointAttention(a as f32, b as f32),
+                        19 => VoiceLine::UsingSubmarineLocator,
+                        _ => {
+                            eprintln!("Warning: Unknown voice line {} a={:x} b={:x}!", line, a, b);
+                            VoiceLine::Unknown(line as i64)
+                        }
+                    };
+
+                    (sender_id, message, is_global)
                 };
-                (Some(winning_team), Some(ft))
-            } else {
-                (None, None)
-            };
-            DecodedPacketPayload::BattleEnd { winning_team, finish_type }
-        } else if *method == "consumableUsed" || *method == "onConsumableUsed" {
-            // In 15.2+ the first arg changed from CONSUMABLE_ID (a plain integer) to
-            // CONSUMABLE_USAGE_PARAMS (a packed struct serialized as a Blob).
-            // b[0] = ConsumableUsageType: 0=None, 1=Default (<BB>), 2=Position (<BBff>), 3=Entity (<BBbQ>).
-            // b[1] = consumable type ID in all variants (except None).
-            let is_new_format = version.is_at_least(&Version::base(15, 2, 0));
-            let (raw_consumable, usage_params): (i32, Option<ConsumableUsageParams>) = if is_new_format {
-                match &args[0] {
-                    ArgValue::Blob(b) => {
-                        // The blob is serialized by UsageConverter via struct.pack with the
-                        // format determined by ConsumableUsageType. Length checks guard against
-                        // truncated replay data (the game always writes the full struct).
-                        match b.first().copied() {
-                            Some(0) => {
-                                // NONE — no consumable ID or extra data
-                                (0, Some(ConsumableUsageParams::None))
-                            }
-                            Some(1) if b.len() >= 2 => {
-                                // DEFAULT: struct.pack('<BB', usage_type, consumable_id) = 2 bytes
-                                (b[1] as i32, Some(ConsumableUsageParams::Default))
-                            }
-                            Some(2) if b.len() >= 10 => {
-                                // POSITION: struct.pack('<BBff', usage_type, consumable_id, x, z) = 10 bytes
-                                let x = f32::from_le_bytes([b[2], b[3], b[4], b[5]]);
-                                let z = f32::from_le_bytes([b[6], b[7], b[8], b[9]]);
-                                (b[1] as i32, Some(ConsumableUsageParams::Position(WorldPos2D { x, z })))
-                            }
-                            Some(3) if b.len() >= 11 => {
-                                // ENTITY: struct.pack('<BBbQ', usage_type, consumable_id, target_type, target_id) = 11 bytes
-                                let target_type = b[2] as i8;
-                                let target_id = u64::from_le_bytes([b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10]]);
-                                (b[1] as i32, Some(ConsumableUsageParams::Entity { target_type, target_id }))
-                            }
-                            other => {
-                                error!("onConsumableUsed (15.2+): unexpected blob: {:?}", other);
-                                return DecodedPacketPayload::EntityMethod(packet);
-                            }
+
+                // let (audience, sender_id, line, a, b) = unpack_rpc_args!(args, u8, i32, u8, u32, u64);
+
+                // Account ids are unsigned 32-bit on the wire (see onChatMessage).
+                DecodedPacketPayload::VoiceLine { sender_id: AccountId::from(sender_id as u32), is_global, message }
+            }
+            "onGameRoomStateChanged" => {
+                let player_states = pickled::de::value_from_slice(
+                    args[0].blob_ref().expect("player_states arg is not a blob"),
+                    pickled::de::DeOptions::new(),
+                )
+                .expect("failed to deserialize player_states");
+
+                let player_states = try_convert_pickle_to_string(player_states);
+
+                let mut players_out = vec![];
+                if let pickled::value::Value::List(players) = &player_states {
+                    for player in players.inner().iter() {
+                        let raw_values = convert_flat_dict_to_real_dict(player);
+
+                        let mapped_values = PlayerStateData::convert_raw_dict_with_member_map(
+                            &raw_values,
+                            version,
+                            false,
+                            player_member_map,
+                        );
+                        players_out.push(mapped_values);
+                    }
+                }
+                DecodedPacketPayload::OnGameRoomStateChanged { player_states: players_out }
+            }
+            "onNewPlayerSpawnedInBattle" => {
+                // Args: playersData (BLOB), botsData (BLOB), observersData (BLOB)
+                // Same pickle format as onArenaStateReceived player/bot lists.
+                let mut players_out = vec![];
+                if let Some(ArgValue::Blob(blob)) = args.first()
+                    && let Ok(value) = pickled::de::value_from_slice(blob, pickled::de::DeOptions::new())
+                {
+                    let value = try_convert_pickle_to_string(value);
+                    if let pickled::value::Value::List(players) = &value {
+                        for player in players.inner().iter() {
+                            players_out.extend(PlayerStateData::from_pickle(
+                                player,
+                                version,
+                                false,
+                                player_member_map,
+                                bot_member_map,
+                            ));
                         }
                     }
-                    other => {
-                        error!("onConsumableUsed (15.2+): expected Blob arg, got: {:?}", other);
-                        return DecodedPacketPayload::EntityMethod(packet);
-                    }
                 }
-            } else {
-                let id = match &args[0] {
-                    ArgValue::Int8(v) => *v as i32,
-                    ArgValue::Uint8(v) => *v as i32,
-                    ArgValue::Int16(v) => *v as i32,
-                    ArgValue::Uint16(v) => *v as i32,
-                    ArgValue::Int32(v) => *v,
-                    other => {
-                        error!("onConsumableUsed (pre-15.2): unexpected arg type: {:?}", other);
-                        return DecodedPacketPayload::EntityMethod(packet);
-                    }
-                };
-                (id, None)
-            };
-            let duration: f32 = match &args[1] {
-                ArgValue::Float32(v) => *v,
-                ArgValue::Float64(v) => *v as f32,
-                other => {
-                    error!("onConsumableUsed: unexpected duration arg type: {:?}", other);
-                    return DecodedPacketPayload::EntityMethod(packet);
-                }
-            };
-            // Try runtime-loaded consumable types from game data first
-            let consumable = if let Some(c) = Consumable::from_id(raw_consumable, common_constants, *version) {
-                c
-            } else if audit {
-                return DecodedPacketPayload::Audit(format!(
-                    "consumableUsed({},{},{})",
-                    entity_id, raw_consumable, duration
-                ));
-            } else {
-                Recognized::Unknown(format!("{}", raw_consumable))
-            };
 
-            DecodedPacketPayload::Consumable { entity: *entity_id, consumable, duration, usage_params }
-        } else if *method == "receiveArtilleryShots" {
-            let salvos_array = match &args[0] {
-                ArgValue::Array(a) => a,
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let mut salvos = Vec::new();
-            for salvo_val in salvos_array.iter() {
-                let salvo_dict = match salvo_val {
-                    ArgValue::FixedDict(m) => m,
-                    _ => continue,
+                let mut bots_out = vec![];
+                if let Some(ArgValue::Blob(blob)) = args.get(1)
+                    && let Ok(value) = pickled::de::value_from_slice(blob, pickled::de::DeOptions::new())
+                {
+                    let value = try_convert_pickle_to_string(value);
+                    if let pickled::value::Value::List(bots) = &value {
+                        for bot in bots.inner().iter() {
+                            bots_out.extend(PlayerStateData::from_pickle(
+                                bot,
+                                version,
+                                true,
+                                player_member_map,
+                                bot_member_map,
+                            ));
+                        }
+                    }
+                }
+
+                DecodedPacketPayload::NewPlayerSpawnedInBattle { player_states: players_out, bot_states: bots_out }
+            }
+            "onArenaStateReceived" => {
+                let (arg0, arg1) = unpack_rpc_args!(args, i64, i8);
+
+                let value = pickled::de::value_from_slice(
+                    match &args[2] {
+                        ArgValue::Blob(x) => x,
+                        _ => panic!("foo"),
+                    },
+                    pickled::de::DeOptions::new(),
+                )
+                .unwrap();
+
+                let value = match value {
+                    pickled::value::Value::Dict(d) => d,
+                    _ => panic!(),
                 };
-                let owner_id: i32 = salvo_dict.get("ownerID").and_then(ArgValue::as_i32).unwrap_or(0);
-                let params_id: u32 = salvo_dict.get("paramsID").and_then(ArgValue::as_u32).unwrap_or(0);
-                let salvo_id: u32 = salvo_dict.get("salvoID").and_then(ArgValue::as_u32).unwrap_or(0);
-                let shots_array = match salvo_dict.get("shots") {
-                    Some(ArgValue::Array(a)) => a,
-                    _ => continue,
+                let mut arg2 = HashMap::new();
+                for (k, v) in value.inner().iter() {
+                    let k = match k {
+                        pickled::value::HashableValue::I64(i) => *i,
+                        _ => panic!(),
+                    };
+                    let v = match v {
+                        pickled::value::Value::List(l) => l,
+                        _ => panic!(),
+                    };
+                    let v: Vec<_> = v
+                        .inner()
+                        .iter()
+                        .map(|elem| match elem {
+                            pickled::value::Value::Dict(d) => Some(
+                                d.inner()
+                                    .iter()
+                                    .map(|(k, v)| {
+                                        let k = match k {
+                                            pickled::value::HashableValue::Bytes(b) => {
+                                                std::str::from_utf8(b.inner()).unwrap().to_string()
+                                            }
+                                            _ => panic!(),
+                                        };
+                                        let v = format!("{:?}", v);
+                                        (k, v)
+                                    })
+                                    .collect(),
+                            ),
+                            pickled::value::Value::None => None,
+                            _ => panic!(),
+                        })
+                        .collect();
+                    arg2.insert(k, v);
+                }
+
+                let value = pickled::de::value_from_slice(
+                    match &args[3] {
+                        ArgValue::Blob(x) => x,
+                        _ => panic!("foo"),
+                    },
+                    pickled::de::DeOptions::new(),
+                )
+                .unwrap();
+                let value = try_convert_pickle_to_string(value);
+
+                let mut players_out = vec![];
+                if let pickled::value::Value::List(players) = &value {
+                    for player in players.inner().iter() {
+                        players_out.extend(PlayerStateData::from_pickle(
+                            player,
+                            version,
+                            false,
+                            player_member_map,
+                            bot_member_map,
+                        ));
+                    }
+                }
+
+                let mut bots_out = vec![];
+                if let Some(ArgValue::Blob(blob)) = args.get(4)
+                    && let Ok(value) = pickled::de::value_from_slice(blob, pickled::de::DeOptions::new())
+                {
+                    let value = try_convert_pickle_to_string(value);
+                    if let pickled::value::Value::List(bots) = &value {
+                        for bot in bots.inner().iter() {
+                            bots_out.extend(PlayerStateData::from_pickle(
+                                bot,
+                                version,
+                                true,
+                                player_member_map,
+                                bot_member_map,
+                            ));
+                        }
+                    }
+                }
+
+                DecodedPacketPayload::OnArenaStateReceived {
+                    arena_id: arg0,
+                    team_build_type_id: arg1,
+                    pre_battles_info: arg2,
+                    player_states: players_out,
+                    bot_states: bots_out,
+                }
+            }
+            "receiveDamageStat" => {
+                let value = pickled::de::value_from_slice(
+                    match &args[0] {
+                        ArgValue::Blob(x) => x,
+                        _ => panic!("foo"),
+                    },
+                    pickled::de::DeOptions::new(),
+                )
+                .unwrap();
+
+                let mut stats = vec![];
+                match value {
+                    pickled::value::Value::Dict(d) => {
+                        for (k, v) in d.inner().iter() {
+                            let (weapon_raw, category_raw) = match k {
+                                pickled::value::HashableValue::Tuple(t) => {
+                                    let t = t.inner();
+                                    assert!(t.len() == 2);
+                                    (
+                                        match &t[0] {
+                                            pickled::value::HashableValue::I64(i) => *i,
+                                            _ => panic!("foo"),
+                                        },
+                                        match &t[1] {
+                                            pickled::value::HashableValue::I64(i) => *i,
+                                            _ => panic!("foo"),
+                                        },
+                                    )
+                                }
+                                _ => panic!("foo"),
+                            };
+                            let (count, total) = match v {
+                                pickled::value::Value::List(t) => {
+                                    let t = t.inner();
+                                    assert!(t.len() == 2);
+                                    (
+                                        match &t[0] {
+                                            pickled::value::Value::I64(i) => *i,
+                                            _ => panic!("foo"),
+                                        },
+                                        match &t[1] {
+                                            pickled::value::Value::F64(i) => *i,
+                                            // Spotting damage can be sent as integer 0
+                                            pickled::value::Value::I64(i) => *i as f64,
+                                            _ => panic!("foo"),
+                                        },
+                                    )
+                                }
+                                _ => panic!("foo"),
+                            };
+
+                            let weapon = DamageStatWeapon::from_id(weapon_raw as i32, battle_constants, *version)
+                                .unwrap_or_else(|| Recognized::Unknown(weapon_raw.to_string()));
+                            let category = DamageStatCategory::from_id(category_raw as i32, battle_constants, *version)
+                                .unwrap_or_else(|| Recognized::Unknown(category_raw.to_string()));
+                            stats.push(DamageStatEntry { weapon, category, count, total });
+                        }
+                    }
+                    _ => panic!("foo"),
+                }
+                DecodedPacketPayload::DamageStat(stats)
+            }
+            "receiveVehicleDeath" => {
+                let (victim, killer, cause) = unpack_rpc_args!(args, i32, i32, u32);
+                let cause = match battle_constants.death_reason(cause as i32) {
+                    Some(name) => DeathCause::from_name(name, *version),
+                    None if audit => {
+                        return DecodedPacketPayload::Audit(format!(
+                            "receiveVehicleDeath(victim={}, killer={}, unknown cause {})",
+                            victim, killer, cause
+                        ));
+                    }
+                    None => Some(Recognized::Unknown(format!("{}", cause))),
                 };
-                let mut shots = Vec::new();
-                for shot_val in shots_array.iter() {
-                    let shot_dict = match shot_val {
+                DecodedPacketPayload::ShipDestroyed {
+                    victim: EntityId::from(victim),
+                    // receiveVehicleDeath writes killer 0 when no ship is responsible.
+                    killer: (killer != 0).then(|| EntityId::from(killer)),
+                    cause,
+                }
+            }
+            "onRibbon" => {
+                let (ribbon_id,) = unpack_rpc_args!(args, i8);
+                let ribbon = match ribbon_id {
+                    1 => Ribbon::TorpedoHit,
+                    3 => Ribbon::PlaneShotDown,
+                    4 => Ribbon::Incapacitation,
+                    5 => Ribbon::Destroyed,
+                    6 => Ribbon::SetFire,
+                    7 => Ribbon::Flooding,
+                    8 => Ribbon::Citadel,
+                    9 => Ribbon::Defended,
+                    10 => Ribbon::Captured,
+                    11 => Ribbon::AssistedInCapture,
+                    13 => Ribbon::SecondaryHit,
+                    14 => Ribbon::OverPenetration,
+                    15 => Ribbon::Penetration,
+                    16 => Ribbon::NonPenetration,
+                    17 => Ribbon::Ricochet,
+                    19 => Ribbon::Spotted,
+                    21 => Ribbon::DiveBombPenetration,
+                    25 => Ribbon::RocketPenetration,
+                    26 => Ribbon::RocketNonPenetration,
+                    27 => Ribbon::ShotDownByAircraft,
+                    28 => Ribbon::TorpedoProtectionHit,
+                    30 => Ribbon::RocketTorpedoProtectionHit,
+                    31 => Ribbon::DepthChargeHit,
+                    33 => Ribbon::BuffSeized,
+                    39 => Ribbon::SonarOneHit,
+                    40 => Ribbon::SonarTwoHits,
+                    41 => Ribbon::SonarNeutralized,
+                    other => {
+                        if audit {
+                            return DecodedPacketPayload::Audit(format!("onRibbon(unknown ribbon {other})"));
+                        }
+                        Ribbon::Unknown(other)
+                    }
+                };
+                DecodedPacketPayload::Ribbon(ribbon)
+            }
+            "receiveDamagesOnShip" => {
+                // ARRAY<DAMAGES>, DAMAGES = { vehicleID: ENTITY_ID, damage: FLOAT }.
+                let Some(ArgValue::Array(elems)) = args.first() else {
+                    return DecodedPacketPayload::EntityMethod(packet);
+                };
+                let mut v = vec![];
+                for elem in elems {
+                    let ArgValue::FixedDict(map) = elem else {
+                        continue;
+                    };
+                    let (Some(aggressor_raw), Some(damage)) =
+                        (map.get("vehicleID").and_then(|a| a.as_i32()), map.get("damage").and_then(|a| a.as_f32()))
+                    else {
+                        continue;
+                    };
+                    v.push(DamageReceived { aggressor: EntityId::from(aggressor_raw), damage });
+                }
+                DecodedPacketPayload::DamageReceived { victim: *entity_id, aggressors: v }
+            }
+            "onCheckGamePing" => {
+                let (ping,) = unpack_rpc_args!(args, u64);
+                DecodedPacketPayload::CheckPing(ping)
+            }
+            "updateMinimapVisionInfo" => {
+                let v = match &args[0] {
+                    ArgValue::Array(a) => a,
+                    _ => panic!(),
+                };
+                let mut updates = vec![];
+                for minimap_update in v.iter() {
+                    let minimap_update = match minimap_update {
                         ArgValue::FixedDict(m) => m,
-                        _ => continue,
+                        _ => panic!(),
                     };
-                    let pos = Self::extract_world_pos(shot_dict.get("pos"));
-                    let pitch: f32 = shot_dict.get("pitch").and_then(ArgValue::as_f32).unwrap_or(0.0);
-                    let speed: f32 = shot_dict.get("speed").and_then(ArgValue::as_f32).unwrap_or(0.0);
-                    let tar_pos = Self::extract_world_pos(shot_dict.get("tarPos"));
-                    let shot_id: u32 = shot_dict.get("shotID").and_then(ArgValue::as_u32).unwrap_or(0);
-                    let gun_barrel_id: u16 = match shot_dict.get("gunBarrelID") {
-                        Some(ArgValue::Uint16(v)) => *v,
-                        Some(ArgValue::Int16(v)) => *v as u16,
-                        Some(ArgValue::Uint8(v)) => *v as u16,
-                        _ => 0,
+                    let vehicle_id = minimap_update.get("vehicleID").unwrap();
+
+                    let packed_data: u32 = minimap_update.get("packedData").unwrap().try_into().unwrap();
+                    let update = RawMinimapUpdate::from_bytes(packed_data.to_le_bytes());
+                    let heading = update.heading() as f32 / 256. * 360. - 180.;
+
+                    // Check raw 11-bit values for the sentinel (0, 0) before float
+                    // conversion to avoid any floating-point precision issues.
+                    // Raw 0 maps to -2500 in world coords (the Python renderer
+                    // checks `x != -2500 or y != -2500`).
+                    let is_sentinel = update.x() == 0 && update.y() == 0;
+
+                    let x = update.x() as f32 / 512. - 1.5;
+                    let y = update.y() as f32 / 512. - 1.5;
+
+                    updates.push(MinimapUpdate {
+                        entity_id: match vehicle_id {
+                            ArgValue::Uint32(u) => EntityId::from(*u),
+                            _ => panic!(),
+                        },
+                        position: NormalizedPos::new(x, y),
+                        heading,
+                        is_sentinel,
+                        disappearing: update.is_disappearing(),
+                        unknown: update.unknown(),
+                    })
+                }
+
+                let args1 = match &args[1] {
+                    ArgValue::Array(a) => a,
+                    _ => panic!(),
+                };
+
+                DecodedPacketPayload::MinimapUpdate { updates, arg1: args1 }
+            }
+            "onBattleEnd" => {
+                let (winning_team, finish_type) = if args.len() >= 2 {
+                    let (winning_team, raw_finish) = unpack_rpc_args!(args, i8, u8);
+                    let ft = if let Some(ft) = FinishType::from_id(raw_finish as i32, battle_constants, *version) {
+                        ft
+                    } else {
+                        Recognized::Unknown(format!("{}", raw_finish))
                     };
-                    let server_time_left: f32 =
-                        shot_dict.get("serverTimeLeft").and_then(ArgValue::as_f32).unwrap_or(0.0);
-                    let shooter_height: f32 = shot_dict.get("shooterHeight").and_then(ArgValue::as_f32).unwrap_or(0.0);
-                    let hit_distance: f32 = shot_dict.get("hitDistance").and_then(ArgValue::as_f32).unwrap_or(0.0);
-                    shots.push(ArtilleryShotData {
-                        origin: pos,
-                        pitch,
-                        speed,
-                        target: tar_pos,
-                        shot_id: ShotId::from(shot_id),
-                        gun_barrel_id,
-                        server_time_left,
-                        shooter_height,
-                        hit_distance,
+                    (Some(winning_team), Some(ft))
+                } else {
+                    (None, None)
+                };
+                DecodedPacketPayload::BattleEnd { winning_team, finish_type }
+            }
+            "consumableUsed" | "onConsumableUsed" => {
+                // In 15.2+ the first arg changed from CONSUMABLE_ID (a plain integer) to
+                // CONSUMABLE_USAGE_PARAMS (a packed struct serialized as a Blob).
+                // b[0] = ConsumableUsageType: 0=None, 1=Default (<BB>), 2=Position (<BBff>), 3=Entity (<BBbQ>).
+                // b[1] = consumable type ID in all variants (except None).
+                let is_new_format = version.is_at_least(&Version::base(15, 2, 0));
+                let (raw_consumable, usage_params): (i32, Option<ConsumableUsageParams>) = if is_new_format {
+                    match &args[0] {
+                        ArgValue::Blob(b) => {
+                            // The blob is serialized by UsageConverter via struct.pack with the
+                            // format determined by ConsumableUsageType. Length checks guard against
+                            // truncated replay data (the game always writes the full struct).
+                            match b.first().copied() {
+                                Some(0) => {
+                                    // NONE — no consumable ID or extra data
+                                    (0, Some(ConsumableUsageParams::None))
+                                }
+                                Some(1) if b.len() >= 2 => {
+                                    // DEFAULT: struct.pack('<BB', usage_type, consumable_id) = 2 bytes
+                                    (b[1] as i32, Some(ConsumableUsageParams::Default))
+                                }
+                                Some(2) if b.len() >= 10 => {
+                                    // POSITION: struct.pack('<BBff', usage_type, consumable_id, x, z) = 10 bytes
+                                    let x = f32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+                                    let z = f32::from_le_bytes([b[6], b[7], b[8], b[9]]);
+                                    (b[1] as i32, Some(ConsumableUsageParams::Position(WorldPos2D { x, z })))
+                                }
+                                Some(3) if b.len() >= 11 => {
+                                    // ENTITY: struct.pack('<BBbQ', usage_type, consumable_id, target_type, target_id) = 11 bytes
+                                    let target_type = b[2] as i8;
+                                    let target_id =
+                                        u64::from_le_bytes([b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10]]);
+                                    (b[1] as i32, Some(ConsumableUsageParams::Entity { target_type, target_id }))
+                                }
+                                other => {
+                                    error!("onConsumableUsed (15.2+): unexpected blob: {:?}", other);
+                                    return DecodedPacketPayload::EntityMethod(packet);
+                                }
+                            }
+                        }
+                        other => {
+                            error!("onConsumableUsed (15.2+): expected Blob arg, got: {:?}", other);
+                            return DecodedPacketPayload::EntityMethod(packet);
+                        }
+                    }
+                } else {
+                    let id = match &args[0] {
+                        ArgValue::Int8(v) => *v as i32,
+                        ArgValue::Uint8(v) => *v as i32,
+                        ArgValue::Int16(v) => *v as i32,
+                        ArgValue::Uint16(v) => *v as i32,
+                        ArgValue::Int32(v) => *v,
+                        other => {
+                            error!("onConsumableUsed (pre-15.2): unexpected arg type: {:?}", other);
+                            return DecodedPacketPayload::EntityMethod(packet);
+                        }
+                    };
+                    (id, None)
+                };
+                let duration: f32 = match &args[1] {
+                    ArgValue::Float32(v) => *v,
+                    ArgValue::Float64(v) => *v as f32,
+                    other => {
+                        error!("onConsumableUsed: unexpected duration arg type: {:?}", other);
+                        return DecodedPacketPayload::EntityMethod(packet);
+                    }
+                };
+                // Try runtime-loaded consumable types from game data first
+                let consumable = if let Some(c) = Consumable::from_id(raw_consumable, common_constants, *version) {
+                    c
+                } else if audit {
+                    return DecodedPacketPayload::Audit(format!(
+                        "consumableUsed({},{},{})",
+                        entity_id, raw_consumable, duration
+                    ));
+                } else {
+                    Recognized::Unknown(format!("{}", raw_consumable))
+                };
+
+                DecodedPacketPayload::Consumable { entity: *entity_id, consumable, duration, usage_params }
+            }
+            "updateDetectionBySurfaceHydrophone" => {
+                let detected = match args.first() {
+                    Some(ArgValue::Uint8(v)) => *v != 0,
+                    Some(ArgValue::Int8(v)) => *v != 0,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                DecodedPacketPayload::DetectedByHydrophone { detected }
+            }
+            "updateSurfaceHydrophone" | "updateSurfaceHydrophoneBroadcast" => {
+                // The two channels carry different dicts: SURFACE_HYDROPHONE_ZONE_INFO
+                // has a zoneID, SURFACE_BROADCAST_ZONE_INFO does not.
+                let broadcast = *method == "updateSurfaceHydrophoneBroadcast";
+                let Some(ArgValue::Array(entries)) = args.first() else {
+                    return DecodedPacketPayload::EntityMethod(packet);
+                };
+                let mut contacts = Vec::new();
+                for entry in entries.iter() {
+                    let ArgValue::FixedDict(dict) = entry else { continue };
+                    let (Some(entity), Some(ArgValue::Vector2((x, z)))) =
+                        (dict.get("entityID").and_then(ArgValue::as_i32), dict.get("position2D"))
+                    else {
+                        continue;
+                    };
+                    contacts.push(HydrophoneZoneContact {
+                        zone_id: dict.get("zoneID").and_then(ArgValue::as_u32).map(|z| z as u8),
+                        entity_id: EntityId::from(entity),
+                        position: WorldPos2D { x: *x, z: *z },
                     });
                 }
-                salvos.push(ArtillerySalvo {
-                    owner_id: EntityId::from(owner_id),
-                    params_id: GameParamId::from(params_id),
-                    salvo_id,
-                    shots,
-                });
+                DecodedPacketPayload::HydrophoneContacts { contacts, broadcast }
             }
-            DecodedPacketPayload::ArtilleryShots { avatar_id: AvatarId::from(*entity_id), salvos }
-        } else if *method == "shootOnClient" {
-            let Some(weapon_type_raw) = args.first().and_then(ArgValue::as_u32) else {
-                return DecodedPacketPayload::EntityMethod(packet);
-            };
-            let gun_bits = GunBits::from(args.get(1).and_then(ArgValue::as_u32).unwrap_or(0));
-            DecodedPacketPayload::WeaponFired {
-                entity: *entity_id,
-                weapon_type: WeaponType::from_raw(weapon_type_raw),
-                gun_bits,
-            }
-        } else if *method == "shootATBAGuns" {
-            let Some(gun_bits_raw) = args.first().and_then(ArgValue::as_u32) else {
-                return DecodedPacketPayload::EntityMethod(packet);
-            };
-            DecodedPacketPayload::WeaponFired {
-                entity: *entity_id,
-                weapon_type: Recognized::Known(WeaponType::Secondaries),
-                gun_bits: GunBits::from(gun_bits_raw),
-            }
-        } else if *method == "receiveTorpedoes" {
-            let salvos_array = match &args[0] {
-                ArgValue::Array(a) => a,
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let mut torpedoes = Vec::new();
-            for salvo_val in salvos_array.iter() {
-                let salvo_dict = match salvo_val {
-                    ArgValue::FixedDict(m) => m,
-                    _ => continue,
+            "surfaceHydrophoneRemoveTarget" => {
+                let Some(entity) = args.first().and_then(ArgValue::as_i32) else {
+                    return DecodedPacketPayload::EntityMethod(packet);
                 };
-                let owner_id: i32 = salvo_dict.get("ownerID").and_then(ArgValue::as_i32).unwrap_or(0);
-                let params_id: u32 = salvo_dict.get("paramsID").and_then(ArgValue::as_u32).unwrap_or(0);
-                let salvo_id: u32 = salvo_dict.get("salvoID").and_then(ArgValue::as_u32).unwrap_or(0);
-                let skin_id: u32 = salvo_dict.get("skinID").and_then(ArgValue::as_u32).unwrap_or(0);
-                let torps_array = match salvo_dict.get("torpedoes") {
-                    Some(ArgValue::Array(a)) => a,
-                    _ => continue,
+                DecodedPacketPayload::HydrophoneContactLost { entity: EntityId::from(entity) }
+            }
+            "clearSubmarineHydrophone" | "hideHydrophoneIndicator" => DecodedPacketPayload::HydrophoneCleared,
+            "addSubmarineHydrophoneTargets" => {
+                let Some(ArgValue::Array(entries)) = args.first() else {
+                    return DecodedPacketPayload::EntityMethod(packet);
                 };
-                for torp_val in torps_array.iter() {
-                    let torp_dict = match torp_val {
+                let mut contacts = Vec::new();
+                for entry in entries.iter() {
+                    let ArgValue::FixedDict(dict) = entry else { continue };
+                    let (Some(entity), Some(params_id), Some(ArgValue::Vector3((x, y, z))), Some(yaw), Some(pitch)) = (
+                        dict.get("entityID").and_then(ArgValue::as_i32),
+                        dict.get("paramsID").and_then(ArgValue::as_u32),
+                        dict.get("position"),
+                        dict.get("yaw").and_then(ArgValue::as_f32),
+                        dict.get("pitch").and_then(ArgValue::as_f32),
+                    ) else {
+                        continue;
+                    };
+                    contacts.push(SubmarineHydrophoneContact {
+                        entity_id: EntityId::from(entity),
+                        params_id: GameParamId::from(params_id),
+                        position: WorldPos::new(*x, *y, *z),
+                        yaw,
+                        pitch,
+                    });
+                }
+                let zone_life_time =
+                    args.get(1).and_then(ArgValue::as_u32).map(|secs| Duration::from_secs(secs as u64));
+                DecodedPacketPayload::SubmarineHydrophoneContacts { holder: *entity_id, contacts, zone_life_time }
+            }
+            "receiveArtilleryShots" => {
+                let salvos_array = match &args[0] {
+                    ArgValue::Array(a) => a,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let mut salvos = Vec::new();
+                for salvo_val in salvos_array.iter() {
+                    let salvo_dict = match salvo_val {
                         ArgValue::FixedDict(m) => m,
                         _ => continue,
                     };
-                    let pos = Self::extract_world_pos(torp_dict.get("pos"));
-                    let dir = Direction(Self::extract_vec3(torp_dict.get("dir")));
-                    let shot_id: u32 = torp_dict.get("shotID").and_then(ArgValue::as_u32).unwrap_or(0);
-                    let armed = match torp_dict.get("armed") {
-                        Some(ArgValue::Uint8(v)) => *v != 0,
-                        Some(ArgValue::Int8(v)) => *v != 0,
-                        _ => false,
+                    let owner_id: i32 = salvo_dict.get("ownerID").and_then(ArgValue::as_i32).unwrap_or(0);
+                    let params_id: u32 = salvo_dict.get("paramsID").and_then(ArgValue::as_u32).unwrap_or(0);
+                    let salvo_id: u32 = salvo_dict.get("salvoID").and_then(ArgValue::as_u32).unwrap_or(0);
+                    let shots_array = match salvo_dict.get("shots") {
+                        Some(ArgValue::Array(a)) => a,
+                        _ => continue,
                     };
-                    let maneuver_dump = torp_dict.get("maneuverDump").and_then(|v| {
-                        let d = match v {
-                            ArgValue::FixedDict(d) => d,
-                            ArgValue::NullableFixedDict(Some(d)) => d,
-                            _ => return None,
+                    let mut shots = Vec::new();
+                    for shot_val in shots_array.iter() {
+                        let shot_dict = match shot_val {
+                            ArgValue::FixedDict(m) => m,
+                            _ => continue,
                         };
-                        Some(TorpedoManeuverDump {
-                            target_yaw: d.get("targetYaw").and_then(ArgValue::as_f32).unwrap_or(0.0),
-                            change_time: d.get("changeTime").and_then(ArgValue::as_f32).unwrap_or(0.0),
-                            stop_time: d.get("stopTime").and_then(ArgValue::as_f32).unwrap_or(0.0),
-                            current_time: d.get("currentTime").and_then(ArgValue::as_f32).unwrap_or(0.0),
-                            yaw_speed: d.get("yawSpeed").and_then(ArgValue::as_f32).unwrap_or(0.0),
-                            arm_pos: Self::extract_world_pos(d.get("armPos")),
-                            final_pos: Self::extract_world_pos(d.get("finalPos")),
-                        })
-                    });
-                    let acoustic_dump = torp_dict.get("acousticDump").and_then(|v| {
-                        let d = match v {
-                            ArgValue::FixedDict(d) => d,
-                            ArgValue::NullableFixedDict(Some(d)) => d,
-                            _ => return None,
+                        let pos = Self::extract_world_pos(shot_dict.get("pos"));
+                        let pitch: f32 = shot_dict.get("pitch").and_then(ArgValue::as_f32).unwrap_or(0.0);
+                        let speed: f32 = shot_dict.get("speed").and_then(ArgValue::as_f32).unwrap_or(0.0);
+                        let tar_pos = Self::extract_world_pos(shot_dict.get("tarPos"));
+                        let shot_id: u32 = shot_dict.get("shotID").and_then(ArgValue::as_u32).unwrap_or(0);
+                        let gun_barrel_id: u16 = match shot_dict.get("gunBarrelID") {
+                            Some(ArgValue::Uint16(v)) => *v,
+                            Some(ArgValue::Int16(v)) => *v as u16,
+                            Some(ArgValue::Uint8(v)) => *v as u16,
+                            _ => 0,
                         };
-                        Some(TorpedoAcousticDump {
-                            is_chasing_target: match d.get("isChasingTarget") {
-                                Some(ArgValue::Uint8(v)) => *v != 0,
-                                Some(ArgValue::Int8(v)) => *v != 0,
-                                _ => false,
-                            },
-                            prediction_lost: match d.get("predictionLost") {
-                                Some(ArgValue::Uint8(v)) => *v != 0,
-                                Some(ArgValue::Int8(v)) => *v != 0,
-                                _ => false,
-                            },
-                            modificators_level: match d.get("modificatorsLevel") {
-                                Some(ArgValue::Uint8(v)) => *v,
-                                Some(ArgValue::Int8(v)) => *v as u8,
-                                _ => 0,
-                            },
-                            activation_time: d.get("activationTime").and_then(ArgValue::as_f32).unwrap_or(0.0),
-                            degradation_time: d.get("degradationTime").and_then(ArgValue::as_f32).unwrap_or(0.0),
-                            speed_coef: d.get("speedCoef").and_then(ArgValue::as_f32).unwrap_or(0.0),
-                            rotation_yaw: d.get("rotationYaw").and_then(ArgValue::as_f32).unwrap_or(0.0),
-                            vertical_speed: d.get("verticalSpeed").and_then(ArgValue::as_f32).unwrap_or(0.0),
-                            target_yaw: d.get("targetYaw").and_then(ArgValue::as_f32).unwrap_or(0.0),
-                            target_depth: d.get("targetDepth").and_then(ArgValue::as_f32).unwrap_or(0.0),
-                        })
-                    });
-                    torpedoes.push(TorpedoData {
+                        let server_time_left: f32 =
+                            shot_dict.get("serverTimeLeft").and_then(ArgValue::as_f32).unwrap_or(0.0);
+                        let shooter_height: f32 =
+                            shot_dict.get("shooterHeight").and_then(ArgValue::as_f32).unwrap_or(0.0);
+                        let hit_distance: f32 = shot_dict.get("hitDistance").and_then(ArgValue::as_f32).unwrap_or(0.0);
+                        shots.push(ArtilleryShotData {
+                            origin: pos,
+                            pitch,
+                            speed,
+                            target: tar_pos,
+                            shot_id: ShotId::from(shot_id),
+                            gun_barrel_id,
+                            server_time_left,
+                            shooter_height,
+                            hit_distance,
+                        });
+                    }
+                    salvos.push(ArtillerySalvo {
                         owner_id: EntityId::from(owner_id),
                         params_id: GameParamId::from(params_id),
                         salvo_id,
-                        skin_id: GameParamId::from(skin_id),
-                        shot_id: ShotId::from(shot_id),
-                        origin: pos,
-                        direction: dir,
-                        armed,
-                        maneuver_dump,
-                        acoustic_dump,
+                        shots,
                     });
                 }
+                DecodedPacketPayload::ArtilleryShots { avatar_id: AvatarId::from(*entity_id), salvos }
             }
-            DecodedPacketPayload::TorpedoesReceived { avatar_id: AvatarId::from(*entity_id), torpedoes }
-        } else if *method == "receiveShotKills" {
-            // SHOTKILLS_PACK: Array of { ownerID: PLAYER_ID, hitType: UINT8, kills: Array<SHOTKILL> }
-            // SHOTKILL: { pos: VECTOR3, shotID: SHOT_ID, terminalBallisticsInfo: TERMINAL_BALLISTICS_INFO (AllowNone) }
-            let packs = match &args[0] {
-                ArgValue::Array(a) => a,
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let mut hits = Vec::new();
-            for pack in packs {
-                let pack_dict = match pack {
-                    ArgValue::FixedDict(d) => d,
-                    _ => continue,
+            "shootOnClient" => {
+                let Some(weapon_type_raw) = args.first().and_then(ArgValue::as_u32) else {
+                    return DecodedPacketPayload::EntityMethod(packet);
                 };
-                let owner_id: i32 = pack_dict.get("ownerID").and_then(ArgValue::as_i32).unwrap_or(0);
-                let hit_type: u8 = match pack_dict.get("hitType") {
-                    Some(ArgValue::Uint8(v)) => *v,
-                    Some(ArgValue::Int8(v)) => *v as u8,
-                    _ => 0,
+                let gun_bits = GunBits::from(args.get(1).and_then(ArgValue::as_u32).unwrap_or(0));
+                DecodedPacketPayload::WeaponFired {
+                    entity: *entity_id,
+                    weapon_type: WeaponType::from_raw(weapon_type_raw),
+                    gun_bits,
+                }
+            }
+            "shootATBAGuns" => {
+                let Some(gun_bits_raw) = args.first().and_then(ArgValue::as_u32) else {
+                    return DecodedPacketPayload::EntityMethod(packet);
                 };
-                let kills_array = match pack_dict.get("kills") {
-                    Some(ArgValue::Array(a)) => a,
-                    _ => continue,
+                DecodedPacketPayload::WeaponFired {
+                    entity: *entity_id,
+                    weapon_type: Some(Recognized::Known(WeaponType::Secondaries)),
+                    gun_bits: GunBits::from(gun_bits_raw),
+                }
+            }
+            "receiveTorpedoes" => {
+                let salvos_array = match &args[0] {
+                    ArgValue::Array(a) => a,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
                 };
-                for kill in kills_array {
-                    let kill_dict = match kill {
-                        ArgValue::FixedDict(d) => d,
+                let mut torpedoes = Vec::new();
+                for salvo_val in salvos_array.iter() {
+                    let salvo_dict = match salvo_val {
+                        ArgValue::FixedDict(m) => m,
                         _ => continue,
                     };
-                    let shot_id: u32 = kill_dict.get("shotID").and_then(ArgValue::as_u32).unwrap_or(0);
-                    let pos = Self::extract_world_pos(kill_dict.get("pos"));
-                    let terminal_ballistics = kill_dict.get("terminalBallisticsInfo").and_then(|v| {
-                        let d = match v {
-                            ArgValue::FixedDict(d) => d,
-                            ArgValue::NullableFixedDict(Some(d)) => d,
-                            _ => return None,
+                    let owner_id: i32 = salvo_dict.get("ownerID").and_then(ArgValue::as_i32).unwrap_or(0);
+                    let params_id: u32 = salvo_dict.get("paramsID").and_then(ArgValue::as_u32).unwrap_or(0);
+                    let salvo_id: u32 = salvo_dict.get("salvoID").and_then(ArgValue::as_u32).unwrap_or(0);
+                    let skin_id: u32 = salvo_dict.get("skinID").and_then(ArgValue::as_u32).unwrap_or(0);
+                    let torps_array = match salvo_dict.get("torpedoes") {
+                        Some(ArgValue::Array(a)) => a,
+                        _ => continue,
+                    };
+                    for torp_val in torps_array.iter() {
+                        let torp_dict = match torp_val {
+                            ArgValue::FixedDict(m) => m,
+                            _ => continue,
                         };
-                        let position = Self::extract_world_pos(d.get("position"));
-                        let velocity = Velocity(Self::extract_vec3(d.get("velocity")));
-                        let detonator_activated = match d.get("detonatorActivated") {
+                        let pos = Self::extract_world_pos(torp_dict.get("pos"));
+                        let dir = Direction(Self::extract_vec3(torp_dict.get("dir")));
+                        let shot_id: u32 = torp_dict.get("shotID").and_then(ArgValue::as_u32).unwrap_or(0);
+                        let armed = match torp_dict.get("armed") {
                             Some(ArgValue::Uint8(v)) => *v != 0,
                             Some(ArgValue::Int8(v)) => *v != 0,
                             _ => false,
                         };
-                        let material_angle = d.get("materialAngle").and_then(ArgValue::as_f32).unwrap_or(0.0);
-                        Some(TerminalBallisticsInfo { position, velocity, detonator_activated, material_angle })
-                    });
-                    hits.push(ShotHit {
-                        owner_id: EntityId::from(owner_id),
-                        hit_type: HitType::from_raw(hit_type, ships_constants, version),
-                        shot_id: ShotId::from(shot_id),
-                        position: pos,
-                        terminal_ballistics,
-                    });
+                        let maneuver_dump = torp_dict.get("maneuverDump").and_then(|v| {
+                            let d = match v {
+                                ArgValue::FixedDict(d) => d,
+                                ArgValue::NullableFixedDict(Some(d)) => d,
+                                _ => return None,
+                            };
+                            Some(TorpedoManeuverDump {
+                                target_yaw: d.get("targetYaw").and_then(ArgValue::as_f32).unwrap_or(0.0),
+                                change_time: d.get("changeTime").and_then(ArgValue::as_f32).unwrap_or(0.0),
+                                stop_time: d.get("stopTime").and_then(ArgValue::as_f32).unwrap_or(0.0),
+                                current_time: d.get("currentTime").and_then(ArgValue::as_f32).unwrap_or(0.0),
+                                yaw_speed: d.get("yawSpeed").and_then(ArgValue::as_f32).unwrap_or(0.0),
+                                arm_pos: Self::extract_world_pos(d.get("armPos")),
+                                final_pos: Self::extract_world_pos(d.get("finalPos")),
+                            })
+                        });
+                        let acoustic_dump = torp_dict.get("acousticDump").and_then(|v| {
+                            let d = match v {
+                                ArgValue::FixedDict(d) => d,
+                                ArgValue::NullableFixedDict(Some(d)) => d,
+                                _ => return None,
+                            };
+                            Some(TorpedoAcousticDump {
+                                is_chasing_target: match d.get("isChasingTarget") {
+                                    Some(ArgValue::Uint8(v)) => *v != 0,
+                                    Some(ArgValue::Int8(v)) => *v != 0,
+                                    _ => false,
+                                },
+                                prediction_lost: match d.get("predictionLost") {
+                                    Some(ArgValue::Uint8(v)) => *v != 0,
+                                    Some(ArgValue::Int8(v)) => *v != 0,
+                                    _ => false,
+                                },
+                                modificators_level: match d.get("modificatorsLevel") {
+                                    Some(ArgValue::Uint8(v)) => *v,
+                                    Some(ArgValue::Int8(v)) => *v as u8,
+                                    _ => 0,
+                                },
+                                activation_time: d.get("activationTime").and_then(ArgValue::as_f32).unwrap_or(0.0),
+                                degradation_time: d.get("degradationTime").and_then(ArgValue::as_f32).unwrap_or(0.0),
+                                speed_coef: d.get("speedCoef").and_then(ArgValue::as_f32).unwrap_or(0.0),
+                                rotation_yaw: d.get("rotationYaw").and_then(ArgValue::as_f32).unwrap_or(0.0),
+                                vertical_speed: d.get("verticalSpeed").and_then(ArgValue::as_f32).unwrap_or(0.0),
+                                target_yaw: d.get("targetYaw").and_then(ArgValue::as_f32).unwrap_or(0.0),
+                                target_depth: d.get("targetDepth").and_then(ArgValue::as_f32).unwrap_or(0.0),
+                            })
+                        });
+                        torpedoes.push(TorpedoData {
+                            owner_id: EntityId::from(owner_id),
+                            params_id: GameParamId::from(params_id),
+                            salvo_id,
+                            skin_id: GameParamId::from(skin_id),
+                            shot_id: ShotId::from(shot_id),
+                            origin: pos,
+                            direction: dir,
+                            armed,
+                            maneuver_dump,
+                            acoustic_dump,
+                        });
+                    }
+                }
+                DecodedPacketPayload::TorpedoesReceived { avatar_id: AvatarId::from(*entity_id), torpedoes }
+            }
+            "receiveShotKills" => {
+                // SHOTKILLS_PACK: Array of { ownerID: PLAYER_ID, hitType: UINT8, kills: Array<SHOTKILL> }
+                // SHOTKILL: { pos: VECTOR3, shotID: SHOT_ID, terminalBallisticsInfo: TERMINAL_BALLISTICS_INFO (AllowNone) }
+                let packs = match &args[0] {
+                    ArgValue::Array(a) => a,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let mut hits = Vec::new();
+                for pack in packs {
+                    let pack_dict = match pack {
+                        ArgValue::FixedDict(d) => d,
+                        _ => continue,
+                    };
+                    let owner_id: i32 = pack_dict.get("ownerID").and_then(ArgValue::as_i32).unwrap_or(0);
+                    let hit_type: u8 = match pack_dict.get("hitType") {
+                        Some(ArgValue::Uint8(v)) => *v,
+                        Some(ArgValue::Int8(v)) => *v as u8,
+                        _ => 0,
+                    };
+                    let kills_array = match pack_dict.get("kills") {
+                        Some(ArgValue::Array(a)) => a,
+                        _ => continue,
+                    };
+                    for kill in kills_array {
+                        let kill_dict = match kill {
+                            ArgValue::FixedDict(d) => d,
+                            _ => continue,
+                        };
+                        let shot_id: u32 = kill_dict.get("shotID").and_then(ArgValue::as_u32).unwrap_or(0);
+                        let pos = Self::extract_world_pos(kill_dict.get("pos"));
+                        let terminal_ballistics = kill_dict.get("terminalBallisticsInfo").and_then(|v| {
+                            let d = match v {
+                                ArgValue::FixedDict(d) => d,
+                                ArgValue::NullableFixedDict(Some(d)) => d,
+                                _ => return None,
+                            };
+                            let position = Self::extract_world_pos(d.get("position"));
+                            let velocity = Velocity(Self::extract_vec3(d.get("velocity")));
+                            let detonator_activated = match d.get("detonatorActivated") {
+                                Some(ArgValue::Uint8(v)) => *v != 0,
+                                Some(ArgValue::Int8(v)) => *v != 0,
+                                _ => false,
+                            };
+                            let material_angle = d.get("materialAngle").and_then(ArgValue::as_f32).unwrap_or(0.0);
+                            Some(TerminalBallisticsInfo { position, velocity, detonator_activated, material_angle })
+                        });
+                        hits.push(ShotHit {
+                            owner_id: EntityId::from(owner_id),
+                            hit_type: HitType::from_raw(hit_type, ships_constants, version),
+                            shot_id: ShotId::from(shot_id),
+                            position: pos,
+                            terminal_ballistics,
+                        });
+                    }
+                }
+                DecodedPacketPayload::ShotKills { avatar_id: AvatarId::from(*entity_id), hits }
+            }
+            "receiveTorpedoDirection" => {
+                // args: [ownerId PLAYER_ID, torpedoId SHOT_ID(UINT16), serverPos VECTOR3,
+                //        targetYaw FLOAT, targetDepth FLOAT, speedCoef FLOAT, curYawSpeed FLOAT,
+                //        curPitchSpeed FLOAT, canReachDepth BOOL]. Use width-tolerant integer
+                // reads: torpedoId is a UINT16 on the wire and must not bail the decode.
+                let Some(owner_id) = args.first().and_then(|a| a.as_i32()).map(EntityId::from) else {
+                    return DecodedPacketPayload::EntityMethod(packet);
+                };
+                let Some(shot_id) = args.get(1).and_then(|a| a.as_u32()).map(ShotId::from) else {
+                    return DecodedPacketPayload::EntityMethod(packet);
+                };
+                let position = Self::extract_world_pos(args.get(2));
+                let target_yaw = match args.get(3) {
+                    Some(ArgValue::Float32(v)) => *v,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let speed_coef = match args.get(5) {
+                    Some(ArgValue::Float32(v)) => *v,
+                    _ => 1.0,
+                };
+                DecodedPacketPayload::TorpedoDirection { owner_id, shot_id, position, target_yaw, speed_coef }
+            }
+            "receive_addMinimapSquadron" => {
+                // args: [plane_id, team_id, params_id, position, unknown]
+                let plane_id: PlaneId = match &args[0] {
+                    ArgValue::Uint64(v) => PlaneId::from(*v),
+                    ArgValue::Int64(v) => PlaneId::from(*v),
+                    ArgValue::Uint32(v) => PlaneId::from(*v as u64),
+                    ArgValue::Int32(v) => PlaneId::from(*v as i64),
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let team_id: u32 = match &args[1] {
+                    ArgValue::Uint32(v) => *v,
+                    ArgValue::Int32(v) => *v as u32,
+                    ArgValue::Uint64(v) => *v as u32,
+                    ArgValue::Int64(v) => *v as u32,
+                    ArgValue::Uint8(v) => *v as u32,
+                    ArgValue::Int8(v) => *v as u32,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let params_id: u64 = match &args[2] {
+                    ArgValue::Uint64(v) => *v,
+                    ArgValue::Int64(v) => *v as u64,
+                    ArgValue::Uint32(v) => *v as u64,
+                    ArgValue::Int32(v) => *v as u64,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let position = match &args[3] {
+                    ArgValue::Array(a) if a.len() >= 2 => {
+                        let x: f32 = (&a[0]).try_into().unwrap_or(0.0);
+                        let y: f32 = (&a[1]).try_into().unwrap_or(0.0);
+                        (x, y)
+                    }
+                    ArgValue::Vector2((x, y)) => (*x, *y),
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                DecodedPacketPayload::PlaneAdded {
+                    entity_id: *entity_id,
+                    plane_id,
+                    team_id,
+                    params_id: GameParamId::from(params_id),
+                    position: WorldPos2D { x: position.0, z: position.1 },
                 }
             }
-            DecodedPacketPayload::ShotKills { avatar_id: AvatarId::from(*entity_id), hits }
-        } else if *method == "receiveTorpedoDirection" {
-            // args: [ownerId PLAYER_ID, torpedoId SHOT_ID(UINT16), serverPos VECTOR3,
-            //        targetYaw FLOAT, targetDepth FLOAT, speedCoef FLOAT, curYawSpeed FLOAT,
-            //        curPitchSpeed FLOAT, canReachDepth BOOL]. Use width-tolerant integer
-            // reads: torpedoId is a UINT16 on the wire and must not bail the decode.
-            let Some(owner_id) = args.first().and_then(|a| a.as_i32()).map(EntityId::from) else {
-                return DecodedPacketPayload::EntityMethod(packet);
-            };
-            let Some(shot_id) = args.get(1).and_then(|a| a.as_u32()).map(ShotId::from) else {
-                return DecodedPacketPayload::EntityMethod(packet);
-            };
-            let position = Self::extract_world_pos(args.get(2));
-            let target_yaw = match args.get(3) {
-                Some(ArgValue::Float32(v)) => *v,
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let speed_coef = match args.get(5) {
-                Some(ArgValue::Float32(v)) => *v,
-                _ => 1.0,
-            };
-            DecodedPacketPayload::TorpedoDirection { owner_id, shot_id, position, target_yaw, speed_coef }
-        } else if *method == "receive_addMinimapSquadron" {
-            // args: [plane_id, team_id, params_id, position, unknown]
-            let plane_id: PlaneId = match &args[0] {
-                ArgValue::Uint64(v) => PlaneId::from(*v),
-                ArgValue::Int64(v) => PlaneId::from(*v),
-                ArgValue::Uint32(v) => PlaneId::from(*v as u64),
-                ArgValue::Int32(v) => PlaneId::from(*v as i64),
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let team_id: u32 = match &args[1] {
-                ArgValue::Uint32(v) => *v,
-                ArgValue::Int32(v) => *v as u32,
-                ArgValue::Uint64(v) => *v as u32,
-                ArgValue::Int64(v) => *v as u32,
-                ArgValue::Uint8(v) => *v as u32,
-                ArgValue::Int8(v) => *v as u32,
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let params_id: u64 = match &args[2] {
-                ArgValue::Uint64(v) => *v,
-                ArgValue::Int64(v) => *v as u64,
-                ArgValue::Uint32(v) => *v as u64,
-                ArgValue::Int32(v) => *v as u64,
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let position = match &args[3] {
-                ArgValue::Array(a) if a.len() >= 2 => {
-                    let x: f32 = (&a[0]).try_into().unwrap_or(0.0);
-                    let y: f32 = (&a[1]).try_into().unwrap_or(0.0);
-                    (x, y)
-                }
-                ArgValue::Vector2((x, y)) => (*x, *y),
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            DecodedPacketPayload::PlaneAdded {
-                entity_id: *entity_id,
-                plane_id,
-                team_id,
-                params_id: GameParamId::from(params_id),
-                position: WorldPos2D { x: position.0, z: position.1 },
+            "receive_removeMinimapSquadron" => {
+                let plane_id: PlaneId = match &args[0] {
+                    ArgValue::Uint64(v) => PlaneId::from(*v),
+                    ArgValue::Int64(v) => PlaneId::from(*v),
+                    ArgValue::Uint32(v) => PlaneId::from(*v as u64),
+                    ArgValue::Int32(v) => PlaneId::from(*v as i64),
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                DecodedPacketPayload::PlaneRemoved { entity_id: *entity_id, plane_id }
             }
-        } else if *method == "receive_removeMinimapSquadron" {
-            let plane_id: PlaneId = match &args[0] {
-                ArgValue::Uint64(v) => PlaneId::from(*v),
-                ArgValue::Int64(v) => PlaneId::from(*v),
-                ArgValue::Uint32(v) => PlaneId::from(*v as u64),
-                ArgValue::Int32(v) => PlaneId::from(*v as i64),
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            DecodedPacketPayload::PlaneRemoved { entity_id: *entity_id, plane_id }
-        } else if *method == "receive_updateMinimapSquadron" {
-            let plane_id: PlaneId = match &args[0] {
-                ArgValue::Uint64(v) => PlaneId::from(*v),
-                ArgValue::Int64(v) => PlaneId::from(*v),
-                ArgValue::Uint32(v) => PlaneId::from(*v as u64),
-                ArgValue::Int32(v) => PlaneId::from(*v as i64),
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let position = match &args[1] {
-                ArgValue::Array(a) if a.len() >= 2 => {
-                    let x: f32 = (&a[0]).try_into().unwrap_or(0.0);
-                    let y: f32 = (&a[1]).try_into().unwrap_or(0.0);
-                    (x, y)
+            "receive_updateMinimapSquadron" => {
+                let plane_id: PlaneId = match &args[0] {
+                    ArgValue::Uint64(v) => PlaneId::from(*v),
+                    ArgValue::Int64(v) => PlaneId::from(*v),
+                    ArgValue::Uint32(v) => PlaneId::from(*v as u64),
+                    ArgValue::Int32(v) => PlaneId::from(*v as i64),
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let position = match &args[1] {
+                    ArgValue::Array(a) if a.len() >= 2 => {
+                        let x: f32 = (&a[0]).try_into().unwrap_or(0.0);
+                        let y: f32 = (&a[1]).try_into().unwrap_or(0.0);
+                        (x, y)
+                    }
+                    ArgValue::Vector2((x, y)) => (*x, *y),
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                DecodedPacketPayload::PlanePosition {
+                    entity_id: *entity_id,
+                    plane_id,
+                    position: WorldPos2D { x: position.0, z: position.1 },
                 }
-                ArgValue::Vector2((x, y)) => (*x, *y),
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            DecodedPacketPayload::PlanePosition {
-                entity_id: *entity_id,
-                plane_id,
-                position: WorldPos2D { x: position.0, z: position.1 },
             }
-        } else if *method == "receive_wardAdded" {
-            // args: [squadronId, position, time, radius, teamId, ownerId, wardType]
-            let plane_id: PlaneId = match &args[0] {
-                ArgValue::Uint64(v) => PlaneId::from(*v),
-                ArgValue::Int64(v) => PlaneId::from(*v),
-                ArgValue::Uint32(v) => PlaneId::from(*v as u64),
-                ArgValue::Int32(v) => PlaneId::from(*v as i64),
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let position = match &args[1] {
-                ArgValue::Vector3((x, y, z)) => WorldPos::new(*x, *y, *z),
-                ArgValue::Array(a) if a.len() >= 3 => {
-                    let x: f32 = (&a[0]).try_into().unwrap_or(0.0);
-                    let y: f32 = (&a[1]).try_into().unwrap_or(0.0);
-                    let z: f32 = (&a[2]).try_into().unwrap_or(0.0);
-                    WorldPos::new(x, y, z)
+            "receive_wardAdded" => {
+                // args: [squadronId, position, time, radius, teamId, ownerId, wardType]
+                let plane_id: PlaneId = match &args[0] {
+                    ArgValue::Uint64(v) => PlaneId::from(*v),
+                    ArgValue::Int64(v) => PlaneId::from(*v),
+                    ArgValue::Uint32(v) => PlaneId::from(*v as u64),
+                    ArgValue::Int32(v) => PlaneId::from(*v as i64),
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let position = match &args[1] {
+                    ArgValue::Vector3((x, y, z)) => WorldPos::new(*x, *y, *z),
+                    ArgValue::Array(a) if a.len() >= 3 => {
+                        let x: f32 = (&a[0]).try_into().unwrap_or(0.0);
+                        let y: f32 = (&a[1]).try_into().unwrap_or(0.0);
+                        let z: f32 = (&a[2]).try_into().unwrap_or(0.0);
+                        WorldPos::new(x, y, z)
+                    }
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let radius: f32 = match &args[3] {
+                    ArgValue::Float32(v) => *v,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let owner_id: EntityId = match &args[5] {
+                    ArgValue::Uint32(v) => EntityId::from(*v),
+                    ArgValue::Int32(v) => EntityId::from(*v),
+                    ArgValue::Uint64(v) => EntityId::from(*v as u32),
+                    ArgValue::Int64(v) => EntityId::from(*v),
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                DecodedPacketPayload::WardAdded {
+                    entity_id: *entity_id,
+                    plane_id,
+                    position,
+                    radius: BigWorldDistance::from(radius),
+                    owner_id,
                 }
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let radius: f32 = match &args[3] {
-                ArgValue::Float32(v) => *v,
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let owner_id: EntityId = match &args[5] {
-                ArgValue::Uint32(v) => EntityId::from(*v),
-                ArgValue::Int32(v) => EntityId::from(*v),
-                ArgValue::Uint64(v) => EntityId::from(*v as u32),
-                ArgValue::Int64(v) => EntityId::from(*v),
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            DecodedPacketPayload::WardAdded {
-                entity_id: *entity_id,
-                plane_id,
-                position,
-                radius: BigWorldDistance::from(radius),
-                owner_id,
             }
-        } else if *method == "receive_wardRemoved" {
-            // args: [squadronId]
-            let plane_id: PlaneId = match &args[0] {
-                ArgValue::Uint64(v) => PlaneId::from(*v),
-                ArgValue::Int64(v) => PlaneId::from(*v),
-                ArgValue::Uint32(v) => PlaneId::from(*v as u64),
-                ArgValue::Int32(v) => PlaneId::from(*v as i64),
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            DecodedPacketPayload::WardRemoved { entity_id: *entity_id, plane_id }
-        } else if *method == "syncGun" {
-            // args: [weaponType: u8, gunId: u8, yaw: f32, pitch: f32, alive, reloadPerc, loadedAmmo]
-            let weapon_type = match &args[0] {
-                ArgValue::Uint8(v) => *v as u32,
-                ArgValue::Int8(v) => *v as u32,
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let gun_id = match &args[1] {
-                ArgValue::Uint8(v) => *v as u32,
-                ArgValue::Int8(v) => *v as u32,
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let yaw = match &args[2] {
-                ArgValue::Float32(v) => *v,
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let pitch = match &args[3] {
-                ArgValue::Float32(v) => *v,
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            DecodedPacketPayload::GunSync { entity_id: *entity_id, weapon_type, gun_id, yaw, pitch }
-        } else if *method == "setAmmoForWeapon" {
-            // args: [weaponType: u8, ammoParamsId: u32, isReload: bool (optional in older replays)]
-            let weapon_type = match &args[0] {
-                ArgValue::Uint8(v) => *v as u32,
-                ArgValue::Int8(v) => *v as u32,
-                ArgValue::Uint32(v) => *v,
-                ArgValue::Int32(v) => *v as u32,
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let ammo_param_id = match &args[1] {
-                ArgValue::Uint32(v) => GameParamId::from(*v),
-                ArgValue::Int32(v) => GameParamId::from(*v as u32),
-                ArgValue::Uint64(v) => GameParamId::from(*v),
-                ArgValue::Int64(v) => GameParamId::from(*v),
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let is_reload = if args.len() > 2 {
-                match &args[2] {
-                    ArgValue::Uint8(v) => *v != 0,
-                    ArgValue::Int8(v) => *v != 0,
-                    _ => false,
+            "receive_wardRemoved" => {
+                // args: [squadronId]
+                let plane_id: PlaneId = match &args[0] {
+                    ArgValue::Uint64(v) => PlaneId::from(*v),
+                    ArgValue::Int64(v) => PlaneId::from(*v),
+                    ArgValue::Uint32(v) => PlaneId::from(*v as u64),
+                    ArgValue::Int32(v) => PlaneId::from(*v as i64),
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                DecodedPacketPayload::WardRemoved { entity_id: *entity_id, plane_id }
+            }
+            "syncGun" => {
+                // args: [weaponType: u8, gunId: u8, yaw: f32, pitch: f32, alive, reloadPerc, loadedAmmo]
+                let weapon_type = match &args[0] {
+                    ArgValue::Uint8(v) => *v as u32,
+                    ArgValue::Int8(v) => *v as u32,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let gun_id = match &args[1] {
+                    ArgValue::Uint8(v) => *v as u32,
+                    ArgValue::Int8(v) => *v as u32,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let yaw = match &args[2] {
+                    ArgValue::Float32(v) => *v,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let pitch = match &args[3] {
+                    ArgValue::Float32(v) => *v,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                DecodedPacketPayload::GunSync {
+                    entity_id: *entity_id,
+                    weapon_type: WeaponType::from_raw(weapon_type),
+                    gun_id,
+                    yaw,
+                    pitch,
                 }
-            } else {
-                false
-            };
-            DecodedPacketPayload::SetAmmoForWeapon { entity_id: *entity_id, weapon_type, ammo_param_id, is_reload }
-        } else if *method == "syncShipCracks" {
-            // args: [state1: BLOB, state2: BLOB] — 72-byte physics body states for each hull half
-            let raw1 = match &args[0] {
-                ArgValue::String(s) => s.as_slice(),
-                ArgValue::Blob(b) => b.as_slice(),
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            let raw2 = match &args[1] {
-                ArgValue::String(s) => s.as_slice(),
-                ArgValue::Blob(b) => b.as_slice(),
-                _ => return DecodedPacketPayload::EntityMethod(packet),
-            };
-            DecodedPacketPayload::SyncShipCracks {
-                entity_id: *entity_id,
-                state1: PhysicsBodyState::parse(raw1),
-                state2: PhysicsBodyState::parse(raw2),
             }
-        } else {
-            DecodedPacketPayload::EntityMethod(packet)
+            "setAmmoForWeapon" => {
+                // args: [weaponType: u8, ammoParamsId: u32, isReload: bool (optional in older replays)]
+                let weapon_type = match &args[0] {
+                    ArgValue::Uint8(v) => *v as u32,
+                    ArgValue::Int8(v) => *v as u32,
+                    ArgValue::Uint32(v) => *v,
+                    ArgValue::Int32(v) => *v as u32,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let ammo_param_id = match &args[1] {
+                    ArgValue::Uint32(v) => GameParamId::from(*v),
+                    ArgValue::Int32(v) => GameParamId::from(*v as u32),
+                    ArgValue::Uint64(v) => GameParamId::from(*v),
+                    ArgValue::Int64(v) => GameParamId::from(*v),
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let is_reload = if args.len() > 2 {
+                    match &args[2] {
+                        ArgValue::Uint8(v) => *v != 0,
+                        ArgValue::Int8(v) => *v != 0,
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                DecodedPacketPayload::SetAmmoForWeapon {
+                    entity_id: *entity_id,
+                    weapon_type: WeaponType::from_raw(weapon_type),
+                    ammo_param_id,
+                    is_reload,
+                }
+            }
+            "syncShipCracks" => {
+                // args: [state1: BLOB, state2: BLOB] — 72-byte physics body states for each hull half
+                let raw1 = match &args[0] {
+                    ArgValue::String(s) => *s,
+                    ArgValue::Blob(b) => *b,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                let raw2 = match &args[1] {
+                    ArgValue::String(s) => *s,
+                    ArgValue::Blob(b) => *b,
+                    _ => return DecodedPacketPayload::EntityMethod(packet),
+                };
+                DecodedPacketPayload::SyncShipCracks {
+                    entity_id: *entity_id,
+                    state1: PhysicsBodyState::parse(raw1),
+                    state2: PhysicsBodyState::parse(raw2),
+                }
+            }
+            _ => DecodedPacketPayload::EntityMethod(packet),
         }
     }
 }
@@ -2701,6 +2870,8 @@ pub struct PacketDecoder<'a> {
     common_constants: &'a wowsunpack::game_constants::CommonConstants,
     #[builder(default = &DEFAULT_SHIPS_CONSTANTS)]
     ships_constants: &'a wowsunpack::game_constants::ShipsConstants,
+    player_member_map: Option<&'a HashMap<String, i64>>,
+    bot_member_map: Option<&'a HashMap<String, i64>>,
 }
 
 impl<'a> PacketDecoder<'a> {
@@ -2715,27 +2886,19 @@ impl<'a> PacketDecoder<'a> {
         DecodedPacket {
             clock: packet.clock,
             packet_type: packet.packet_type,
-            payload: DecodedPacketPayload::from(
-                &self.version,
-                self.audit,
-                &packet.payload,
-                packet.packet_type,
-                self.battle_constants,
-                self.common_constants,
-                self.ships_constants,
-            ),
+            payload: DecodedPacketPayload::from(self, &packet.payload),
             leftover: packet.leftover,
         }
     }
 }
 
-struct Decoder {
+struct Decoder<'a> {
     silent: bool,
     output: Option<Box<dyn std::io::Write>>,
-    packet_decoder: PacketDecoder<'static>,
+    packet_decoder: PacketDecoder<'a>,
 }
 
-impl Decoder {
+impl Decoder<'_> {
     fn write(&mut self, line: &str) {
         if !self.silent {
             match self.output.as_mut() {
@@ -2766,7 +2929,7 @@ mod raw_minimap_update {
 }
 use raw_minimap_update::RawMinimapUpdate;
 
-impl Analyzer for Decoder {
+impl Analyzer for Decoder<'_> {
     fn finish(&mut self) {}
 
     fn process(&mut self, packet: &Packet<'_, '_>) {
@@ -2789,13 +2952,13 @@ mod player_key_map_tests {
     /// Pre-0.10.7 clients (e.g. the 0.9.10 Smaland replay) carry a 34-field player
     /// FixedDict. Verified field-by-field against a real 0.9.10 replay: mapping the
     /// full set -- not just the eight the old code needed -- is what lets these
-    /// replays resolve connection state and ship builds instead of reading every
+    /// replays resolve connection state and ship modules instead of reading every
     /// player as disconnected with no build.
     #[test]
     fn pre_10_7_maps_connection_and_build_fields() {
         let m = PlayerStateData::player_key_map(&v(0, 9, 10));
         assert_eq!(m.get(PlayerStateData::KEY_IS_CONNECTED), Some(&15));
-        assert_eq!(m.get(PlayerStateData::KEY_SHIP_CONFIG_DUMP), Some(&28));
+        assert_eq!(m.get(PlayerStateData::KEY_SHIP_COMPONENTS), Some(&28));
         assert_eq!(m.get(PlayerStateData::KEY_IS_ALIVE), Some(&13));
         assert_eq!(m.get(PlayerStateData::KEY_IS_BOT), Some(&14));
         // Anchors that were already correct in the prior (partial) map.
@@ -2805,24 +2968,25 @@ mod player_key_map_tests {
         assert_eq!(m.get(PlayerStateData::KEY_TEAM_ID), Some(&32));
         // Fields that did not exist this early must be absent, not mis-indexed.
         assert_eq!(m.get(PlayerStateData::KEY_IS_CLIENT_LOADED), None);
-        assert_eq!(m.get(PlayerStateData::KEY_SHIP_COMPONENTS), None);
+        assert_eq!(m.get(PlayerStateData::KEY_SHIP_CONFIG_DUMP), None);
     }
 
-    /// 0.10.7-0.10.8 added isClientLoaded; still no antiAbuseEnabled/shipComponents.
+    /// 0.10.7-0.10.8 added isClientLoaded; still no antiAbuseEnabled/shipConfigDump.
     /// Verified against a real 0.10.7 replay.
     #[test]
     fn v10_7_layout() {
         let m = PlayerStateData::player_key_map(&v(0, 10, 7));
         assert_eq!(m.get(PlayerStateData::KEY_IS_CLIENT_LOADED), Some(&15));
         assert_eq!(m.get(PlayerStateData::KEY_IS_CONNECTED), Some(&16));
-        assert_eq!(m.get(PlayerStateData::KEY_SHIP_CONFIG_DUMP), Some(&29));
+        assert_eq!(m.get(PlayerStateData::KEY_SHIP_COMPONENTS), Some(&29));
         assert_eq!(m.get(PlayerStateData::KEY_MAX_HEALTH), Some(&22));
         assert_eq!(m.get(PlayerStateData::KEY_TEAM_ID), Some(&33));
         assert_eq!(m.get(PlayerStateData::KEY_ANTI_ABUSE_ENABLED), None);
-        assert_eq!(m.get(PlayerStateData::KEY_SHIP_COMPONENTS), None);
+        assert_eq!(m.get(PlayerStateData::KEY_SHIP_CONFIG_DUMP), None);
     }
 
-    /// 0.10.9-0.11.10 added antiAbuseEnabled(1) and shipComponents(30).
+    /// 0.10.9-0.11.10 added antiAbuseEnabled(1) and shipConfigDump(31), the first
+    /// layout to hand every participant's full loadout out at battle load.
     /// Verified against real replays across the range.
     #[test]
     fn v10_9_layout() {
@@ -2833,6 +2997,25 @@ mod player_key_map_tests {
         assert_eq!(m.get(PlayerStateData::KEY_SHIP_CONFIG_DUMP), Some(&31));
         assert_eq!(m.get(PlayerStateData::KEY_MAX_HEALTH), Some(&23));
         assert_eq!(m.get(PlayerStateData::KEY_TEAM_ID), Some(&35));
+    }
+
+    /// Every layout that carries shipComponents keeps it directly before shipId,
+    /// and one slot before shipConfigDump once that exists: BigWorld sorts the
+    /// FixedDict keys alphabetically, so the two "shipCo..." fields are adjacent.
+    #[test]
+    fn ship_component_indices_stay_adjacent_to_ship_id() {
+        for ver in [v(0, 9, 10), v(0, 10, 7), v(0, 10, 9), v(0, 11, 11), v(0, 12, 8)] {
+            let m = PlayerStateData::player_key_map(&ver);
+            let components = m.get(PlayerStateData::KEY_SHIP_COMPONENTS).copied().expect("shipComponents mapped");
+            let ship_id = m.get(PlayerStateData::KEY_SHIP_ID).copied().expect("shipId mapped");
+            match m.get(PlayerStateData::KEY_SHIP_CONFIG_DUMP).copied() {
+                Some(dump) => {
+                    assert_eq!(dump, components + 1, "{ver:?}: shipConfigDump must follow shipComponents");
+                    assert_eq!(ship_id, dump + 1, "{ver:?}: shipId must follow shipConfigDump");
+                }
+                None => assert_eq!(ship_id, components + 1, "{ver:?}: shipId must follow shipComponents"),
+            }
+        }
     }
 
     /// 0.11.11 onward shares the 38-field layout (every field this code reads matches
@@ -2854,102 +3037,287 @@ mod player_key_map_tests {
     }
 
     #[test]
-    fn v15_9_moves_player_fields_after_new_field() {
+    fn v15_9_moves_team_id_after_new_player_field() {
         let old = PlayerStateData::player_key_map(&v(15, 8, 0));
         let new = PlayerStateData::player_key_map(&v(15, 9, 0));
 
-        // Prior to 15.9: shipId was 33, teamId was 36, ttkStatus was 37
-        assert_eq!(old.get(PlayerStateData::KEY_SHIP_ID), Some(&33));
-        assert_eq!(old.get(PlayerStateData::KEY_SHIP_PARAMS_ID), Some(&34));
-        assert_eq!(old.get(PlayerStateData::KEY_SKIN_ID), Some(&35));
         assert_eq!(old.get(PlayerStateData::KEY_TEAM_ID), Some(&36));
-        assert_eq!(old.get(PlayerStateData::KEY_TTK_STATUS), Some(&37));
-
-        // In 15.9: new field at 33 shifts shipId to 34, teamId to 37, ttkStatus to 38
-        assert_eq!(new.get(PlayerStateData::KEY_SHIP_ID), Some(&34));
-        assert_eq!(new.get(PlayerStateData::KEY_SHIP_PARAMS_ID), Some(&35));
-        assert_eq!(new.get(PlayerStateData::KEY_SKIN_ID), Some(&36));
         assert_eq!(new.get(PlayerStateData::KEY_TEAM_ID), Some(&37));
         assert_eq!(new.get(PlayerStateData::KEY_TTK_STATUS), Some(&38));
 
         let raw_values = HashMap::from([
-            (11, Value::I64(12345)),
-            (25, Value::String(pickled::value::SharedFrozen::new("TestPlayer".to_string()))),
-            (33, Value::I64(32)), // new 15.9 field
-            (34, Value::I64(438_335)), // shipId / entityId
-            (35, Value::I64(4_076_779_344)), // shipParamsId
-            (36, Value::I64(4_156_157_872)), // skinId
-            (37, Value::I64(1)), // teamId
-            (38, Value::I64(0)), // ttkStatus
+            (33, Value::I64(32)),
+            (34, Value::I64(438_335)),
+            (35, Value::I64(4_076_779_344)),
+            (36, Value::I64(4_156_157_872)),
+            (37, Value::I64(1)),
         ]);
         let mapped_values = PlayerStateData::convert_raw_dict(&raw_values, &v(15, 9, 0), false);
-        let player = PlayerStateData::from_values(raw_values, mapped_values, &v(15, 9, 0));
+        let player =
+            PlayerStateData::from_values(raw_values, mapped_values, &v(15, 9, 0)).expect("ship and team present");
 
         assert_eq!(player.entity_id(), EntityId::from(438_335u32));
         assert_eq!(player.ship_params_id(), Some(GameParamId::from(4_076_779_344u32)));
         assert_eq!(player.team_id(), 1);
-        assert_eq!(player.username(), "TestPlayer");
     }
 
     #[test]
-    fn v15_10_moves_player_and_bot_fields_after_crew_config_dump() {
-        let p9 = PlayerStateData::player_key_map(&v(15, 9, 0));
-        let p10 = PlayerStateData::player_key_map(&v(15, 10, 0));
+    fn v15_9_moves_bot_team_id_after_new_player_field() {
+        let old = PlayerStateData::bot_key_map(&v(15, 8, 0));
+        assert_eq!(old.get(PlayerStateData::KEY_TEAM_ID), Some(&26));
+        assert_eq!(old.get(PlayerStateData::KEY_TTK_STATUS), Some(&27));
 
-        // In 15.9: clanTag was 6, crewParams was 7, shipId was 34, teamId was 37, ttkStatus was 38
-        assert_eq!(p9.get(PlayerStateData::KEY_CLAN_TAG), Some(&6));
-        assert_eq!(p9.get(PlayerStateData::KEY_CREW_PARAMS), Some(&7));
-        assert_eq!(p9.get(PlayerStateData::KEY_SHIP_ID), Some(&34));
-        assert_eq!(p9.get(PlayerStateData::KEY_SHIP_PARAMS_ID), Some(&35));
-        assert_eq!(p9.get(PlayerStateData::KEY_SKIN_ID), Some(&36));
-        assert_eq!(p9.get(PlayerStateData::KEY_TEAM_ID), Some(&37));
-        assert_eq!(p9.get(PlayerStateData::KEY_TTK_STATUS), Some(&38));
-
-        // In 15.10: crewConfigDump at 7 shifts crewParams to 8, shipId to 35, teamId to 38, ttkStatus to 39
-        assert_eq!(p10.get(PlayerStateData::KEY_CLAN_TAG), Some(&6));
-        assert_eq!(p10.get(PlayerStateData::KEY_CREW_CONFIG_DUMP), Some(&7));
-        assert_eq!(p10.get(PlayerStateData::KEY_CREW_PARAMS), Some(&8));
-        assert_eq!(p10.get(PlayerStateData::KEY_SHIP_ID), Some(&35));
-        assert_eq!(p10.get(PlayerStateData::KEY_SHIP_PARAMS_ID), Some(&36));
-        assert_eq!(p10.get(PlayerStateData::KEY_SKIN_ID), Some(&37));
-        assert_eq!(p10.get(PlayerStateData::KEY_TEAM_ID), Some(&38));
-        assert_eq!(p10.get(PlayerStateData::KEY_TTK_STATUS), Some(&39));
-
-        let b9 = PlayerStateData::bot_key_map(&v(15, 9, 0));
-        let b10 = PlayerStateData::bot_key_map(&v(15, 10, 0));
-
-        // In 15.9: clanTag was 5, crewParams was 6, shipId was 24, teamId was 27, ttkStatus was 28
-        assert_eq!(b9.get(PlayerStateData::KEY_CLAN_TAG), Some(&5));
-        assert_eq!(b9.get(PlayerStateData::KEY_CREW_PARAMS), Some(&6));
-        assert_eq!(b9.get(PlayerStateData::KEY_SHIP_ID), Some(&24));
-        assert_eq!(b9.get(PlayerStateData::KEY_TEAM_ID), Some(&27));
-        assert_eq!(b9.get(PlayerStateData::KEY_TTK_STATUS), Some(&28));
-
-        // In 15.10: crewConfigDump at 6 shifts crewParams to 7, shipId to 25, teamId to 28, ttkStatus to 29
-        assert_eq!(b10.get(PlayerStateData::KEY_CLAN_TAG), Some(&5));
-        assert_eq!(b10.get(PlayerStateData::KEY_CREW_CONFIG_DUMP), Some(&6));
-        assert_eq!(b10.get(PlayerStateData::KEY_CREW_PARAMS), Some(&7));
-        assert_eq!(b10.get(PlayerStateData::KEY_SHIP_ID), Some(&25));
-        assert_eq!(b10.get(PlayerStateData::KEY_TEAM_ID), Some(&28));
-        assert_eq!(b10.get(PlayerStateData::KEY_TTK_STATUS), Some(&29));
+        let version = v(15, 9, 0);
+        let new = PlayerStateData::bot_key_map(&version);
+        assert_eq!(new.get(PlayerStateData::KEY_TEAM_ID), Some(&27));
+        assert_eq!(new.get(PlayerStateData::KEY_TTK_STATUS), Some(&28));
 
         let raw_values = HashMap::from([
-            (12, Value::I64(12345)),
-            (26, Value::String(pickled::value::SharedFrozen::new("TestPlayer1510".to_string()))),
-            (7, Value::String(pickled::value::SharedFrozen::new("dummy_crew_config".to_string()))),
-            (34, Value::I64(1)), // shipFrags
-            (35, Value::I64(555_123)), // shipId / entityId
-            (36, Value::I64(4_076_779_344)), // shipParamsId
-            (37, Value::I64(4_156_157_872)), // skinId
-            (38, Value::I64(0)), // teamId
-            (39, Value::I64(0)), // ttkStatus
+            (0, Value::I64(-268_633_900)),
+            (10, Value::I64(268_633_900)),
+            (13, Value::Bool(true)),
+            (19, Value::String(":Bot:".to_string().into())),
+            (23, Value::I64(292_842)),
+            (24, Value::I64(292_842)),
+            (25, Value::I64(4_074_682_352)),
+            (26, Value::I64(4_074_682_352)),
+            (27, Value::I64(1)),
+            (28, Value::I64(1)),
         ]);
-        let mapped_values = PlayerStateData::convert_raw_dict(&raw_values, &v(15, 10, 0), false);
-        let player = PlayerStateData::from_values(raw_values, mapped_values, &v(15, 10, 0));
+        let mapped_values = PlayerStateData::convert_raw_dict(&raw_values, &version, true);
+        let player = PlayerStateData::from_values(raw_values, mapped_values, &version).expect("ship and team present");
 
-        assert_eq!(player.entity_id(), EntityId::from(555_123u32));
-        assert_eq!(player.ship_params_id(), Some(GameParamId::from(4_076_779_344u32)));
+        assert_eq!(player.team_id(), 1);
+    }
+
+    #[test]
+    fn v15_8_keeps_legacy_player_ship_fields() {
+        let raw_values = HashMap::from([
+            (33, Value::I64(968_041)),
+            (34, Value::I64(3_655_251_408)),
+            (35, Value::I64(3_655_251_408)),
+            (36, Value::I64(0)),
+        ]);
+        let mapped_values = PlayerStateData::convert_raw_dict(&raw_values, &v(15, 8, 0), false);
+        let player =
+            PlayerStateData::from_values(raw_values, mapped_values, &v(15, 8, 0)).expect("ship and team present");
+
+        assert_eq!(player.entity_id(), EntityId::from(968_041u32));
+        assert_eq!(player.ship_params_id(), Some(GameParamId::from(3_655_251_408u32)));
         assert_eq!(player.team_id(), 0);
-        assert_eq!(player.username(), "TestPlayer1510");
+    }
+
+    #[test]
+    fn a_record_without_a_team_is_not_read_as_team_zero() {
+        let raw_values = HashMap::from([(34, Value::I64(438_335)), (35, Value::I64(4_076_779_344))]);
+        let mapped_values = PlayerStateData::convert_raw_dict(&raw_values, &v(15, 9, 0), false);
+
+        assert!(PlayerStateData::from_values(raw_values, mapped_values, &v(15, 9, 0)).is_none());
+    }
+
+    #[test]
+    fn v15_9_reads_captain_id_from_crew_params() {
+        let values = HashMap::from([
+            (
+                7,
+                Value::List(pickled::value::Shared::new(vec![
+                    Value::I64(3_556_943_696),
+                    Value::List(pickled::value::Shared::new(vec![Value::I64(0), Value::I64(0)])),
+                ])),
+            ),
+            (34, Value::I64(438_335)),
+            (37, Value::I64(0)),
+        ]);
+        let mapped = PlayerStateData::convert_raw_dict(&values, &v(15, 9, 0), false);
+        let player = PlayerStateData::from_values(values, mapped, &v(15, 9, 0)).expect("ship and team present");
+
+        assert_eq!(player.crew_params_id(), Some(GameParamId::from(3_556_943_696u32)));
+    }
+
+    /// The client's published `PLAYER_NUM_MEMBER_MAP` / `BOT_NUM_MEMBER_MAP`,
+    /// ordered by index.
+    const V15_9_PLAYER_FIELDS: &[&str] = &[
+        "accountDBID",
+        "antiAbuseEnabled",
+        "avatarId",
+        "camouflageInfo",
+        "clanColor",
+        "clanID",
+        "clanTag",
+        "crewParams",
+        "dogTag",
+        "fragsCount",
+        "friendlyFireEnabled",
+        "id",
+        "invitationsEnabled",
+        "isAbuser",
+        "isAlive",
+        "isBot",
+        "isClientLoaded",
+        "isConnected",
+        "isHidden",
+        "isLeaver",
+        "isPreBattleOwner",
+        "isTShooter",
+        "keyTargetMarkers",
+        "killedBuildingsCount",
+        "maxHealth",
+        "name",
+        "playerMode",
+        "preBattleIdOnStart",
+        "preBattleSign",
+        "prebattleId",
+        "realm",
+        "shipComponents",
+        "shipConfigDump",
+        "shipFrags",
+        "shipId",
+        "shipParamsId",
+        "skinId",
+        "teamId",
+        "ttkStatus",
+    ];
+    const V15_10_PLAYER_FIELDS: &[&str] = &[
+        "accountDBID",
+        "antiAbuseEnabled",
+        "avatarId",
+        "camouflageInfo",
+        "clanColor",
+        "clanID",
+        "clanTag",
+        "crewConfigDump",
+        "crewParams",
+        "dogTag",
+        "fragsCount",
+        "friendlyFireEnabled",
+        "id",
+        "invitationsEnabled",
+        "isAbuser",
+        "isAlive",
+        "isBot",
+        "isClientLoaded",
+        "isConnected",
+        "isHidden",
+        "isLeaver",
+        "isPreBattleOwner",
+        "isTShooter",
+        "keyTargetMarkers",
+        "killedBuildingsCount",
+        "maxHealth",
+        "name",
+        "playerMode",
+        "preBattleIdOnStart",
+        "preBattleSign",
+        "prebattleId",
+        "realm",
+        "shipComponents",
+        "shipConfigDump",
+        "shipFrags",
+        "shipId",
+        "shipParamsId",
+        "skinId",
+        "teamId",
+        "ttkStatus",
+    ];
+    const V15_10_BOT_FIELDS: &[&str] = &[
+        "accountDBID",
+        "antiAbuseEnabled",
+        "camouflageInfo",
+        "clanColor",
+        "clanID",
+        "clanTag",
+        "crewConfigDump",
+        "crewParams",
+        "dogTag",
+        "fragsCount",
+        "friendlyFireEnabled",
+        "id",
+        "isAbuser",
+        "isAlive",
+        "isBot",
+        "isHidden",
+        "isTShooter",
+        "keyTargetMarkers",
+        "killedBuildingsCount",
+        "maxHealth",
+        "name",
+        "realm",
+        "shipComponents",
+        "shipConfigDump",
+        "shipFrags",
+        "shipId",
+        "shipParamsId",
+        "skinId",
+        "teamId",
+        "ttkStatus",
+    ];
+
+    fn indexed(fields: &[&'static str]) -> HashMap<&'static str, i64> {
+        fields.iter().copied().zip(0..).collect()
+    }
+
+    #[test]
+    fn fallback_layouts_match_the_clients_member_maps() {
+        assert_eq!(PlayerStateData::player_key_map(&v(15, 9, 0)), indexed(V15_9_PLAYER_FIELDS));
+        assert_eq!(PlayerStateData::player_key_map(&v(15, 10, 0)), indexed(V15_10_PLAYER_FIELDS));
+        assert_eq!(PlayerStateData::bot_key_map(&v(15, 10, 0)), indexed(V15_10_BOT_FIELDS));
+    }
+
+    /// Read with the 15.9 layout, a 15.10 human's isAlive lands on isBot and
+    /// prebattleId on realm, so every player decodes as a bot without a realm.
+    #[test]
+    fn v15_10_human_is_not_read_as_a_bot() {
+        let version = v(15, 10, 0);
+        let raw_values = HashMap::from([
+            (0, Value::I64(1_003_924_023)),
+            (15, Value::Bool(true)),
+            (16, Value::Bool(false)),
+            (30, Value::I64(0)),
+            (31, Value::String("NA".to_string().into())),
+            (35, Value::I64(438_335)),
+            (36, Value::I64(4_076_779_344)),
+            (37, Value::I64(4_156_157_872)),
+            (38, Value::I64(1)),
+        ]);
+        let mapped_values = PlayerStateData::convert_raw_dict(&raw_values, &version, false);
+        let player = PlayerStateData::from_values(raw_values, mapped_values, &version).expect("ship and team present");
+
+        assert!(!player.is_bot());
+        assert_eq!(player.realm(), Some("NA"));
+        assert_eq!(player.entity_id(), EntityId::from(438_335u32));
+        assert_eq!(player.ship_params_id(), Some(GameParamId::from(4_076_779_344u32)));
+        assert_eq!(player.team_id(), 1);
+    }
+}
+
+#[cfg(test)]
+mod convert_flat_dict_to_real_dict_tests {
+    use super::*;
+    use pickled::value::Shared;
+    use pickled::value::SharedFrozen;
+
+    fn list(items: Vec<Value>) -> Value {
+        Value::List(Shared::new(items))
+    }
+
+    fn tuple(items: Vec<Value>) -> Value {
+        Value::Tuple(SharedFrozen::new(items))
+    }
+
+    /// Runs against packet data the game may still be writing: a truncated or
+    /// version-drifted entry must be skipped rather than panic the whole scan.
+    #[test]
+    fn malformed_tuples_are_skipped_alongside_a_well_formed_entry() {
+        let value = list(vec![
+            tuple(vec![Value::Bool(true), Value::I64(1)]),
+            tuple(vec![Value::I64(2)]),
+            tuple(vec![]),
+            tuple(vec![Value::I64(3), Value::I64(42)]),
+        ]);
+
+        let result = convert_flat_dict_to_real_dict(&value);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result.get(&3), Some(&Value::I64(42)));
     }
 }

@@ -2,8 +2,10 @@
 //! packet streams. Replaces wows-replays' BattleController.
 
 pub mod components;
+pub mod countdown;
 pub mod ids;
 pub mod merged;
+pub mod process;
 pub mod read;
 pub mod report;
 pub mod resources;
@@ -13,6 +15,8 @@ pub mod view;
 pub mod world;
 
 mod ingest;
+#[cfg(test)]
+mod test_support;
 
 pub use scan::EntityTrack;
 pub use scan::PositionTimeline;

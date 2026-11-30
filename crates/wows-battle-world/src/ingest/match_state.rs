@@ -10,11 +10,14 @@ use wows_replays::analyzer::decoder::PlayerStateData;
 use wows_replays::game_constants::GameConstants;
 use wows_replays::types::ArenaId;
 use wows_replays::types::GameClock;
+use wows_replays::types::PlayerId;
 use wows_replays::types::TeamId;
 use wowsunpack::data::Version;
 use wowsunpack::game_types::BattleStage;
 use wowsunpack::rpc::typedefs::ArgValue;
 
+use crate::countdown::Countdown;
+use crate::countdown::TimeLeftSample;
 use crate::resources::EntityIndex;
 use crate::resources::KillLog;
 use crate::resources::MatchState;
@@ -40,7 +43,16 @@ pub fn handle_entity_property_match(
     match property {
         "timeLeft" => {
             if let Some(v) = value.as_i64() {
-                world.resource_mut::<MatchState>().time_left = Some(SecondsRemaining(v));
+                let sample = TimeLeftSample { remaining: SecondsRemaining(v), clock };
+                let mut ms = world.resource_mut::<MatchState>();
+                let countdown = match ms.countdown {
+                    Some(mut countdown) => {
+                        countdown.observe(sample);
+                        countdown
+                    }
+                    None => Countdown::new(sample),
+                };
+                ms.countdown = Some(countdown);
             }
         }
         "battleStage" => {
@@ -108,18 +120,14 @@ pub fn handle_game_room_state_changed(
     world: &mut World,
 ) {
     for player_state in player_states {
-        let Some(meta_ship_id) = player_state.get(PlayerStateData::KEY_ID) else {
+        let Some(player_id) = player_state.get(PlayerStateData::KEY_ID) else {
             continue;
         };
-        let meta_ship_id = *meta_ship_id.i64_ref().expect("player_id is not an i64");
+        let player_id = *player_id.i64_ref().expect("player_id is not an i64");
 
         let player = {
             let index = world.resource::<PlayerIndex>();
-            index
-                .0
-                .values()
-                .find(|p| p.initial_state().meta_ship_id() == wows_replays::types::AccountId::from(meta_ship_id))
-                .cloned()
+            index.0.values().find(|p| p.initial_state().player_id() == Some(PlayerId::from(player_id))).cloned()
         };
         let Some(player) = player else {
             continue;

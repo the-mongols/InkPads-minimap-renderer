@@ -28,9 +28,9 @@ pub(crate) fn default_arg_value<'argtype>(arg_type: &'argtype ArgType) -> ArgVal
             PrimitiveType::Float64 => ArgValue::Float64(0.0),
             PrimitiveType::Vector2 => ArgValue::Vector2((0.0, 0.0)),
             PrimitiveType::Vector3 => ArgValue::Vector3((0.0, 0.0, 0.0)),
-            PrimitiveType::String => ArgValue::String(Vec::new()),
-            PrimitiveType::UnicodeString => ArgValue::UnicodeString(Vec::new()),
-            PrimitiveType::Blob => ArgValue::Blob(Vec::new()),
+            PrimitiveType::String => ArgValue::String(&[]),
+            PrimitiveType::UnicodeString => ArgValue::UnicodeString(&[]),
+            PrimitiveType::Blob => ArgValue::Blob(&[]),
         },
         // Fixed-size arrays materialize their slots so element-set updates land;
         // variable arrays start empty and grow via add/extend updates.
@@ -67,34 +67,47 @@ impl<'a> BitReader<'a> {
         Self { data, bit_offset: 0 }
     }
 
-    /// Read `count` bits (0–8) and return them as a u8, MSB-first.
-    pub fn read_u8(&mut self, count: u8) -> u8 {
-        debug_assert!(count <= 8);
-        if count == 0 {
-            return 0;
+    /// Read `count` bits (0–32) and return them as a `u32`, MSB-first, returning
+    /// `None` if `count > 32` or fewer than `count` bits remain.
+    pub fn try_read_bits(&mut self, count: u8) -> Option<u32> {
+        if count > 32 || self.remaining() < count as usize {
+            return None;
         }
-        let mut result: u8 = 0;
+        if count == 0 {
+            return Some(0);
+        }
+        let mut result: u32 = 0;
         for _ in 0..count {
             let byte_idx = self.bit_offset / 8;
             let bit_idx = 7 - (self.bit_offset % 8); // MSB-first
-            result = (result << 1) | ((self.data[byte_idx] >> bit_idx) & 1);
+            result = (result << 1) | u32::from((self.data[byte_idx] >> bit_idx) & 1);
             self.bit_offset += 1;
         }
-        result
+        Some(result)
     }
 
-    /// Read full bytes into `buf`, advancing the bit offset.
-    /// The current bit position must be byte-aligned.
-    pub fn read_u8_slice(&mut self, buf: &mut [u8]) {
-        debug_assert!(self.bit_offset.is_multiple_of(8));
-        let byte_offset = self.bit_offset / 8;
-        buf.copy_from_slice(&self.data[byte_offset..byte_offset + buf.len()]);
-        self.bit_offset += buf.len() * 8;
+    /// Read `count` bits (0–8) and return them as a `u8`, MSB-first, returning
+    /// `None` if `count > 8` or fewer than `count` bits remain.
+    pub fn try_read_u8(&mut self, count: u8) -> Option<u8> {
+        if count > 8 {
+            return None;
+        }
+        self.try_read_bits(count).map(|v| v as u8)
     }
 
     /// Number of bits remaining.
     pub fn remaining(&self) -> usize {
-        self.data.len() * 8 - self.bit_offset
+        self.data.len().saturating_mul(8).saturating_sub(self.bit_offset)
+    }
+
+    /// The rest of the input as a borrowed byte slice, consuming it. Only
+    /// valid at byte alignment; values parsed from the result borrow the
+    /// original data rather than a copy.
+    pub fn remaining_bytes(&mut self) -> &'a [u8] {
+        debug_assert!(self.bit_offset.is_multiple_of(8));
+        let byte_offset = (self.bit_offset / 8).min(self.data.len());
+        self.bit_offset = self.data.len().saturating_mul(8);
+        &self.data[byte_offset..]
     }
 }
 
@@ -138,21 +151,20 @@ fn nested_update_command<'argtype>(
     is_slice: bool,
     t: &'argtype ArgType,
     mut prop_value: &mut ArgValue<'argtype>,
-    mut reader: BitReader,
+    mut reader: BitReader<'argtype>,
 ) -> PResult<PropertyNesting<'argtype>> {
     let t = t.peeled();
     match (t, &mut prop_value) {
         (ArgType::FixedDict((_, entries)), _) => {
-            let entry = entries
-                .get(reader.read_u8(entries.len().next_power_of_two().trailing_zeros() as u8) as usize)
-                .ok_or_else(|| failure(ParseError::InvalidPacketData))?;
+            let entry_bits = entries.len().next_power_of_two().trailing_zeros() as u8;
+            let entry_idx = reader.try_read_bits(entry_bits).ok_or_else(|| failure(ParseError::InvalidPacketData))?;
+            let entry = entries.get(entry_idx as usize).ok_or_else(|| failure(ParseError::InvalidPacketData))?;
             while !reader.remaining().is_multiple_of(8) {
-                reader.read_u8(1);
+                reader.try_read_u8(1).ok_or_else(|| failure(ParseError::InvalidPacketData))?;
             }
-            let mut remaining = vec![0; reader.remaining() / 8];
-            reader.read_u8_slice(&mut remaining[..]);
+            let mut remaining = reader.remaining_bytes();
             let value =
-                entry.prop_type.parse_value(&mut &remaining[..]).map_err(|_| failure(ParseError::InvalidPacketData))?;
+                entry.prop_type.parse_value(&mut remaining).map_err(|_| failure(ParseError::InvalidPacketData))?;
             match prop_value {
                 ArgValue::FixedDict(d) => {
                     d.insert(&entry.name, value.clone());
@@ -166,15 +178,18 @@ fn nested_update_command<'argtype>(
         }
         (ArgType::Array((_size, element_type)), ArgValue::Array(elements)) => {
             let idx_bits =
-                if is_slice { elements.len() + 1 } else { elements.len() }.next_power_of_two().trailing_zeros();
-            let idx1 = reader.read_u8(idx_bits as u8) as usize;
-            let idx2 = if is_slice { Some(reader.read_u8(idx_bits as u8) as usize) } else { None };
+                if is_slice { elements.len() + 1 } else { elements.len() }.next_power_of_two().trailing_zeros() as u8;
+            let idx1 = reader.try_read_bits(idx_bits).ok_or_else(|| failure(ParseError::InvalidPacketData))? as usize;
+            let idx2 = if is_slice {
+                Some(reader.try_read_bits(idx_bits).ok_or_else(|| failure(ParseError::InvalidPacketData))? as usize)
+            } else {
+                None
+            };
 
             while !reader.remaining().is_multiple_of(8) {
-                reader.read_u8(1);
+                reader.try_read_u8(1).ok_or_else(|| failure(ParseError::InvalidPacketData))?;
             }
-            let mut remaining = vec![0; reader.remaining() / 8];
-            reader.read_u8_slice(&mut remaining[..]);
+            let remaining = reader.remaining_bytes();
 
             if remaining.is_empty() {
                 // An empty payload removes the [idx1, idx2) range (slice form only).
@@ -187,7 +202,7 @@ fn nested_update_command<'argtype>(
             // advancing parse means the bytes are misaligned, not benign padding,
             // so fail rather than fabricate a half-decoded element.
             let mut new_elements = vec![];
-            let mut i = &remaining[..];
+            let mut i = remaining;
             while !i.is_empty() {
                 let before = i.len();
                 match element_type.parse_value(&mut i) {
@@ -230,31 +245,33 @@ fn nested_update_command<'argtype>(
 /// the parent navigation arm reads the value directly via this helper instead of
 /// recursing into [`get_nested_prop_path_helper`], which would consume the
 /// value's leading bits as a spurious continuation flag.
-fn read_aligned_scalar<'argtype>(t: &'argtype ArgType, reader: &mut BitReader) -> PResult<ArgValue<'argtype>> {
+fn read_aligned_scalar<'argtype>(
+    t: &'argtype ArgType,
+    reader: &mut BitReader<'argtype>,
+) -> PResult<ArgValue<'argtype>> {
     while !reader.remaining().is_multiple_of(8) {
-        reader.read_u8(1);
+        reader.try_read_u8(1).ok_or_else(|| failure(ParseError::InvalidPacketData))?;
     }
-    let mut buf = vec![0; reader.remaining() / 8];
-    reader.read_u8_slice(&mut buf[..]);
-    t.parse_value(&mut &buf[..]).map_err(|_| failure(ParseError::InvalidPacketData))
+    let mut buf = reader.remaining_bytes();
+    t.parse_value(&mut buf).map_err(|_| failure(ParseError::InvalidPacketData))
 }
 
 pub(crate) fn get_nested_prop_path_helper<'argtype>(
     is_slice: bool,
     t: &'argtype ArgType,
     prop_value: &mut ArgValue<'argtype>,
-    mut reader: BitReader,
+    mut reader: BitReader<'argtype>,
 ) -> PResult<PropertyNesting<'argtype>> {
     let t = t.peeled();
-    let cont = reader.read_u8(1);
+    let cont = reader.try_read_u8(1).ok_or_else(|| failure(ParseError::InvalidPacketData))?;
     if cont == 0 {
         return nested_update_command(is_slice, t, prop_value, reader);
     }
     match (t, prop_value) {
         (ArgType::FixedDict((_, propspec)), ArgValue::FixedDict(propvalue)) => {
-            let prop = propspec
-                .get(reader.read_u8(propspec.len().next_power_of_two().trailing_zeros() as u8) as usize)
-                .ok_or_else(|| failure(ParseError::InvalidPacketData))?;
+            let bits = propspec.len().next_power_of_two().trailing_zeros() as u8;
+            let prop_idx = reader.try_read_bits(bits).ok_or_else(|| failure(ParseError::InvalidPacketData))?;
+            let prop = propspec.get(prop_idx as usize).ok_or_else(|| failure(ParseError::InvalidPacketData))?;
             // A scalar child is a leaf with no further `cont` bit: set it here and
             // surface it as a SetKey at this dict, the same shape the `cont == 0`
             // path produces, rather than recursing (which would misread the value).
@@ -269,9 +286,9 @@ pub(crate) fn get_nested_prop_path_helper<'argtype>(
             Ok(nesting)
         }
         (ArgType::FixedDict((_, propspec)), ArgValue::NullableFixedDict(Some(propvalue))) => {
-            let prop = propspec
-                .get(reader.read_u8(propspec.len().next_power_of_two().trailing_zeros() as u8) as usize)
-                .ok_or_else(|| failure(ParseError::InvalidPacketData))?;
+            let bits = propspec.len().next_power_of_two().trailing_zeros() as u8;
+            let prop_idx = reader.try_read_bits(bits).ok_or_else(|| failure(ParseError::InvalidPacketData))?;
+            let prop = propspec.get(prop_idx as usize).ok_or_else(|| failure(ParseError::InvalidPacketData))?;
             if matches!(prop.prop_type.peeled(), ArgType::Primitive(_)) {
                 let value = read_aligned_scalar(&prop.prop_type, &mut reader)?;
                 propvalue.insert(prop.name.as_str(), value.clone());
@@ -283,7 +300,8 @@ pub(crate) fn get_nested_prop_path_helper<'argtype>(
             Ok(nesting)
         }
         (ArgType::Array((_size, element_type)), ArgValue::Array(arr)) => {
-            let idx = reader.read_u8(arr.len().next_power_of_two().trailing_zeros() as u8) as usize;
+            let bits = arr.len().next_power_of_two().trailing_zeros() as u8;
+            let idx = reader.try_read_bits(bits).ok_or_else(|| failure(ParseError::InvalidPacketData))? as usize;
             // A property that was default-constructed (uninitialized at entity
             // create, materialized lazily) can have an empty array here; grow it
             // with defaults so navigating to element `idx` applies the update
@@ -541,5 +559,20 @@ mod test {
         // One 3-byte element plus a stray byte: 4 bytes for a 3-byte element.
         let data = [4u8, 1, 0, 0];
         assert!(nested_update_command(true, &t, &mut value, BitReader::new(&data)).is_err());
+    }
+
+    #[test]
+    fn bit_reader_returns_none_on_truncated_input() {
+        let mut reader = BitReader::new(&[]);
+        assert_eq!(reader.remaining(), 0);
+        assert_eq!(reader.try_read_u8(1), None);
+        assert_eq!(reader.try_read_bits(4), None);
+        assert_eq!(reader.try_read_u8(0), Some(0));
+
+        let mut one_byte = BitReader::new(&[0b1010_0000]);
+        assert_eq!(one_byte.try_read_u8(4), Some(0b1010));
+        assert_eq!(one_byte.try_read_u8(5), None);
+        assert_eq!(one_byte.try_read_u8(4), Some(0));
+        assert_eq!(one_byte.remaining(), 0);
     }
 }

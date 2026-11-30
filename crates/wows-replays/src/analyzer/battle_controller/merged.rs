@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use wowsunpack::data::Version;
 use wowsunpack::data::ship_config::ShipConfig;
+use wowsunpack::data::ship_config::parse_ship_config;
 use wowsunpack::game_types::GameParamId;
 use wowsunpack::rpc::entitydefs::EntitySpec;
 
@@ -19,39 +20,23 @@ use crate::game_constants::GameConstants;
 use crate::packet2::Packet;
 use crate::packet2::PacketType;
 use crate::packet2::Parser;
-use crate::types::ArenaId;
 use crate::types::EntityId;
 
 use super::controller::CrewModifiersCompactParams;
 use super::controller::EntityType;
 use super::controller::VehicleProps;
 
-/// Walk a replay's stream to find the first `onArenaStateReceived` and
-/// extract its arena id. Lets callers reject merge candidates that
-/// don't belong to the same match *before* a full re-parse is kicked off.
-pub fn scan_arena_id(specs: &[EntitySpec], version: Version, replay: &ReplayFile) -> Option<ArenaId> {
-    let mut parser = Parser::with_version(specs, version);
-    let mut remaining = &replay.packet_data[..];
-    while !remaining.is_empty() {
-        let packet = parser.parse_packet(&mut remaining).ok()?;
-        if let PacketType::EntityMethod(em) = &packet.payload
-            && em.method == "onArenaStateReceived"
-            && let Some(wowsunpack::rpc::typedefs::ArgValue::Int64(v)) = em.args.first()
-        {
-            return Some(ArenaId::from(*v));
-        }
-    }
-    None
-}
-
 /// Per-vehicle facts collected from initial EntityCreate packets, regardless
 /// of which perspective spotted the entity first. Lets renderers display max
 /// HP and consumable inventories for every player from the first frame of a
 /// merged session, even before the primary perspective has spotted them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct VehicleFacts {
-    pub vehicle_id: GameParamId,
-    pub max_health: f32,
+    /// `None` until a shipConfig blob or roster entry names the ship.
+    pub vehicle_id: Option<GameParamId>,
+    /// `None` until a create packet, property update, or roster entry names a
+    /// positive max health.
+    pub max_health: Option<f32>,
     pub ship_config: ShipConfig,
     pub crew: CrewModifiersCompactParams,
 }
@@ -98,27 +83,14 @@ impl<'c> VehicleFactsAccumulator<'c> {
                 fold_props_into(&mut self.facts, base.entity_id, &base.props, self.version, self.constants);
             }
             PacketType::EntityProperty(ep) => {
-                // Fold any single-property update that carries one of the
-                // fields we care about. shipConfig (and sometimes maxHealth)
-                // arrives this way after the initial create, especially for
-                // own-team ships once the player customizes their loadout.
-                let mut single = HashMap::new();
-                single.insert(ep.property, ep.value.clone());
-                let parsed = VehicleProps::from_create_props(&single, self.version, self.constants);
-
-                let entry = self.facts.entry(ep.entity_id).or_default();
-                if entry.max_health == 0.0 && parsed.max_health() > 0.0 {
-                    entry.max_health = parsed.max_health();
-                }
-                if entry.ship_config.abilities().is_empty() && !parsed.ship_config().abilities().is_empty() {
-                    entry.ship_config = parsed.ship_config().clone();
-                    if entry.vehicle_id.raw() == 0 && parsed.ship_config().ship_params_id().raw() != 0 {
-                        entry.vehicle_id = parsed.ship_config().ship_params_id();
-                    }
-                }
-                if entry.crew.params_id().raw() == 0 && parsed.crew_modifiers_compact_params().params_id().raw() != 0 {
-                    entry.crew = parsed.crew_modifiers_compact_params().clone();
-                }
+                fold_entity_property_into(
+                    &mut self.facts,
+                    ep.entity_id,
+                    ep.property,
+                    &ep.value,
+                    self.version,
+                    self.constants,
+                );
             }
             _ => {}
         }
@@ -126,14 +98,25 @@ impl<'c> VehicleFactsAccumulator<'c> {
             for player in player_states.iter().chain(bot_states.iter()) {
                 let entity_id = player.entity_id();
                 let entry = self.facts.entry(entity_id).or_default();
-                if entry.max_health == 0.0 && player.max_health() > 0 {
-                    entry.max_health = player.max_health() as f32;
-                }
-                if entry.vehicle_id.raw() == 0
-                    && let Some(spid) = player.ship_params_id()
-                    && spid.raw() != 0
+                if entry.max_health.is_none()
+                    && let Some(max_health) = player.max_health().filter(|health| *health > 0)
                 {
-                    entry.vehicle_id = spid;
+                    entry.max_health = Some(max_health as f32);
+                }
+                if let Some(spid) = player.ship_params_id() {
+                    entry.vehicle_id = Some(spid);
+                    entry.ship_config.set_ship_params_id(spid);
+                    if let Some(blob) = player.ship_config_dump()
+                        && let Ok(mut ship_config) = parse_ship_config(&blob, &self.version)
+                    {
+                        ship_config.set_ship_params_id(spid);
+                        if entry.ship_config.abilities().is_empty() {
+                            entry.ship_config = ship_config;
+                        }
+                    }
+                }
+                if let Some(crew_id) = player.crew_params_id() {
+                    entry.crew.set_params_id(crew_id);
                 }
             }
         }
@@ -142,17 +125,6 @@ impl<'c> VehicleFactsAccumulator<'c> {
     /// Consume the accumulator and return the collected facts.
     pub fn into_facts(self) -> HashMap<EntityId, VehicleFacts> {
         self.facts
-    }
-}
-
-impl Default for VehicleFacts {
-    fn default() -> Self {
-        VehicleFacts {
-            vehicle_id: GameParamId::default(),
-            max_health: 0.0,
-            ship_config: ShipConfig::default(),
-            crew: CrewModifiersCompactParams::default(),
-        }
     }
 }
 
@@ -168,10 +140,8 @@ impl Default for VehicleFacts {
 /// Also folds in `maxHealth` from any later `EntityProperty(maxHealth)`
 /// update, since some ships only broadcast it on first damage.
 ///
-/// Also seeds `max_health` + `vehicle_id` from `onArenaStateReceived` for
-/// ships the active perspective never detects (the corresponding
-/// `EntityCreate` never arrives but `onArenaStateReceived` lists every
-/// participant with their max HP and ship params id).
+/// Also seeds `max_health`, ship configuration, and captain id from
+/// `onArenaStateReceived` for ships the active perspective never detects.
 pub fn gather_replay_facts(
     constants: &GameConstants,
     version: Version,
@@ -191,7 +161,7 @@ pub fn gather_replay_facts(
         let before = combined.len();
         let mut acc = VehicleFactsAccumulator::new(version, constants);
         let mut parser = Parser::with_version(specs, version);
-        let mut remaining = &replay.packet_data[..];
+        let mut remaining = replay.packet_data();
         while !remaining.is_empty() {
             let Ok(packet) = parser.parse_packet(&mut remaining) else { break };
             let decoded = decoder.decode(&packet);
@@ -200,21 +170,22 @@ pub fn gather_replay_facts(
         let replay_facts = acc.into_facts();
         for (entity_id, src) in replay_facts {
             let dst = combined.entry(entity_id).or_default();
-            if dst.vehicle_id.raw() == 0 && src.vehicle_id.raw() != 0 {
-                dst.vehicle_id = src.vehicle_id;
+            if let Some(vehicle_id) = src.vehicle_id {
+                dst.vehicle_id = Some(vehicle_id);
+                dst.ship_config.set_ship_params_id(vehicle_id);
             }
-            if dst.max_health == 0.0 && src.max_health > 0.0 {
+            if dst.max_health.is_none() {
                 dst.max_health = src.max_health;
             }
             if dst.ship_config.abilities().is_empty() && !src.ship_config.abilities().is_empty() {
                 dst.ship_config = src.ship_config;
             }
-            if dst.crew.params_id().raw() == 0 && src.crew.params_id().raw() != 0 {
-                dst.crew = src.crew;
+            if src.crew.params_id().is_some() || src.crew.has_learned_skills() {
+                dst.crew.merge_from(&src.crew);
             }
         }
         let with_ship_config = combined.values().filter(|f| !f.ship_config.abilities().is_empty()).count();
-        let with_max_health = combined.values().filter(|f| f.max_health > 0.0).count();
+        let with_max_health = combined.values().filter(|f| f.max_health.is_some()).count();
         tracing::info!(
             replay_idx,
             player = %replay.meta.playerName,
@@ -229,6 +200,48 @@ pub fn gather_replay_facts(
     combined
 }
 
+/// Fold a single `EntityProperty` update into `out` if it carries vehicle-relevant data.
+///
+/// Ignores unrelated properties so non-vehicle entities receiving property updates
+/// do not create empty `VehicleFacts` entries.
+pub fn fold_entity_property_into(
+    out: &mut HashMap<EntityId, VehicleFacts>,
+    entity_id: EntityId,
+    property: &str,
+    value: &wowsunpack::rpc::typedefs::ArgValue<'_>,
+    version: Version,
+    constants: &GameConstants,
+) {
+    let mut single = HashMap::new();
+    single.insert(property, value.clone());
+    let parsed = VehicleProps::from_create_props(&single, version, constants);
+
+    let max_health = parsed.max_health();
+    let ship_config = parsed.ship_config();
+    let parsed_crew = parsed.crew_modifiers_compact_params();
+    let has_vehicle_data = max_health.is_some()
+        || !ship_config.abilities().is_empty()
+        || parsed_crew.params_id().is_some()
+        || parsed_crew.has_learned_skills();
+    if !has_vehicle_data {
+        return;
+    }
+
+    let entry = out.entry(entity_id).or_default();
+    if entry.max_health.is_none() {
+        entry.max_health = max_health;
+    }
+    if entry.ship_config.abilities().is_empty() && !ship_config.abilities().is_empty() {
+        entry.ship_config = ship_config.clone();
+        if entry.vehicle_id.is_none() {
+            entry.vehicle_id = ship_config.ship_params_id();
+        }
+    }
+    if parsed_crew.params_id().is_some() || parsed_crew.has_learned_skills() {
+        entry.crew.merge_from(parsed_crew);
+    }
+}
+
 pub fn fold_props_into(
     out: &mut HashMap<EntityId, VehicleFacts>,
     entity_id: EntityId,
@@ -236,11 +249,9 @@ pub fn fold_props_into(
     version: Version,
     constants: &GameConstants,
 ) {
-    // The packet-level `vehicle_id` field on EntityCreate / CellPlayerCreate
-    // is misnamed in the wows_replays types: it's some BigWorld internal
-    // (likely the avatar's entity_id), not a GameParams ID. Multiple ships
-    // share the same value within a single replay. The only authoritative
-    // source for the ship class param ID is the parsed shipConfig blob.
+    // No create packet carries the ship class param ID. The `vehicle_id` field
+    // on EntityCreate / CellPlayerCreate is BigWorld's vehicle/passenger link,
+    // unused by WoWs. The only authoritative source is the parsed shipConfig blob.
     let parsed = VehicleProps::from_create_props(props, version, constants);
     let parsed_vehicle_id = parsed.ship_config().ship_params_id();
     let parsed_max_health = parsed.max_health();
@@ -249,16 +260,72 @@ pub fn fold_props_into(
 
     let entry = out.entry(entity_id).or_default();
 
-    if entry.vehicle_id.raw() == 0 && parsed_vehicle_id.raw() != 0 {
+    if entry.vehicle_id.is_none() {
         entry.vehicle_id = parsed_vehicle_id;
     }
-    if entry.max_health == 0.0 && parsed_max_health > 0.0 {
+    if entry.max_health.is_none() {
         entry.max_health = parsed_max_health;
     }
     if entry.ship_config.abilities().is_empty() && !parsed_ship_config.abilities().is_empty() {
         entry.ship_config = parsed_ship_config;
     }
-    if entry.crew.params_id().raw() == 0 && parsed_crew.params_id().raw() != 0 {
-        entry.crew = parsed_crew;
+    if parsed_crew.params_id().is_some() || parsed_crew.has_learned_skills() {
+        entry.crew.merge_from(&parsed_crew);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wowsunpack::rpc::typedefs::ArgValue;
+
+    #[test]
+    fn fold_props_merges_skills_into_roster_crew() {
+        let version = Version::from_client_exe("15,9,0,13357625");
+        let constants = GameConstants::defaults();
+        let skills = ArgValue::Array(vec![
+            ArgValue::Array(vec![]),
+            ArgValue::Array(vec![ArgValue::Uint8(2), ArgValue::Uint8(9)]),
+            ArgValue::Array(vec![]),
+            ArgValue::Array(vec![]),
+            ArgValue::Array(vec![]),
+            ArgValue::Array(vec![]),
+        ]);
+        let crew_fields = HashMap::from([("paramsId", ArgValue::Uint32(123)), ("learnedSkills", skills)]);
+        let props: HashMap<&str, ArgValue<'_>> =
+            HashMap::from([("crewModifiersCompactParams", ArgValue::FixedDict(crew_fields))]);
+        let entity_id = EntityId::from(438_335u32);
+        let mut facts = HashMap::new();
+        facts.entry(entity_id).or_insert_with(VehicleFacts::default).crew.set_params_id(GameParamId::from(456u32));
+
+        fold_props_into(&mut facts, entity_id, &props, version, &constants);
+
+        let crew = &facts[&entity_id].crew;
+        assert_eq!(crew.params_id(), Some(GameParamId::from(456u32)));
+        assert_eq!(crew.learned_skills().battleship(), &[2, 9]);
+    }
+
+    #[test]
+    fn entity_property_ignores_unrelated_non_vehicle_properties() {
+        let version = Version::from_client_exe("15,9,0,13357625");
+        let constants = GameConstants::defaults();
+        let mut facts = HashMap::new();
+
+        // Non-vehicle / unrelated property must not allocate an empty VehicleFacts entry.
+        let non_vehicle_id = EntityId::from(999_001u32);
+        fold_entity_property_into(&mut facts, non_vehicle_id, "timeLeft", &ArgValue::Int16(600), version, &constants);
+        assert!(!facts.contains_key(&non_vehicle_id));
+
+        // Positive maxHealth on a vehicle entity creates/updates the entry.
+        let vehicle_id = EntityId::from(999_002u32);
+        fold_entity_property_into(
+            &mut facts,
+            vehicle_id,
+            "maxHealth",
+            &ArgValue::Float32(45_000.0),
+            version,
+            &constants,
+        );
+        assert_eq!(facts[&vehicle_id].max_health, Some(45_000.0));
     }
 }

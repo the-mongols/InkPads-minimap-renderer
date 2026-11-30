@@ -21,8 +21,19 @@ pub type WResult<T> = Result<T, winnow::error::ErrMode<ContextError>>;
 pub enum ParseError {
     #[error("packed string at 0x{offset:X} extends beyond file (need 0x{needed:X}, have 0x{available:X})")]
     PackedStringOutOfBounds { offset: usize, needed: usize, available: usize },
+    #[error("offset 0x{offset:X} is out of bounds (file length 0x{available:X})")]
+    OffsetOutOfBounds { offset: usize, available: usize },
+    #[error("invalid UTF-8 in null-terminated string at 0x{offset:X}: {detail}")]
+    InvalidUtf8 { offset: usize, detail: String },
     #[error("winnow parse error at 0x{offset:X}: {detail}")]
     WinnowError { offset: usize, detail: String },
+}
+
+/// Resolve a relative pointer with checked arithmetic: `base_offset + rel_value`.
+pub fn try_resolve_relptr(base_offset: usize, rel_value: i64) -> Option<usize> {
+    let base = i128::try_from(base_offset).ok()?;
+    let target = base.checked_add(i128::from(rel_value))?;
+    usize::try_from(target).ok()
 }
 
 /// Resolve a relative pointer: base_offset + rel_value = absolute file offset.
@@ -43,7 +54,10 @@ pub fn parse_packed_string_fields(input: &mut &[u8]) -> WResult<(u32, u32, i64)>
 /// Packed strings are stored as: char_count (u32), padding (u32), text_relptr (i64).
 /// The actual string data is at `struct_base + text_relptr`.
 pub fn parse_packed_string(file_data: &[u8], struct_base: usize) -> Result<String, Report<ParseError>> {
-    let input = &mut &file_data[struct_base..];
+    let slice = file_data
+        .get(struct_base..)
+        .ok_or_else(|| Report::new(ParseError::OffsetOutOfBounds { offset: struct_base, available: file_data.len() }))?;
+    let input = &mut &*slice;
     let (char_count, _padding, text_relptr) = parse_packed_string_fields(input)
         .map_err(|e| Report::new(ParseError::WinnowError { offset: struct_base, detail: format!("{e}") }))?;
 
@@ -51,8 +65,16 @@ pub fn parse_packed_string(file_data: &[u8], struct_base: usize) -> Result<Strin
         return Ok(String::new());
     }
 
-    let text_offset = resolve_relptr(struct_base, text_relptr);
-    let text_end = text_offset + char_count as usize;
+    let text_offset = try_resolve_relptr(struct_base, text_relptr).ok_or_else(|| {
+        Report::new(ParseError::OffsetOutOfBounds { offset: struct_base, available: file_data.len() })
+    })?;
+    let text_end = text_offset.checked_add(char_count as usize).ok_or_else(|| {
+        Report::new(ParseError::PackedStringOutOfBounds {
+            offset: text_offset,
+            needed: usize::MAX,
+            available: file_data.len(),
+        })
+    })?;
     if text_end > file_data.len() {
         return Err(Report::new(ParseError::PackedStringOutOfBounds {
             offset: text_offset,
@@ -66,11 +88,19 @@ pub fn parse_packed_string(file_data: &[u8], struct_base: usize) -> Result<Strin
     Ok(String::from_utf8_lossy(text_bytes).into_owned())
 }
 
+/// Fallible null-terminated UTF-8 string reader starting at `offset`.
+pub fn try_read_null_terminated_string(file_data: &[u8], offset: usize) -> Result<&str, ParseError> {
+    let remaining = file_data
+        .get(offset..)
+        .ok_or(ParseError::OffsetOutOfBounds { offset, available: file_data.len() })?;
+    let end = remaining.iter().position(|&b| b == 0).unwrap_or(remaining.len());
+    std::str::from_utf8(&remaining[..end])
+        .map_err(|e| ParseError::InvalidUtf8 { offset, detail: e.to_string() })
+}
+
 /// Read a null-terminated string from `file_data` starting at `offset`.
 pub fn read_null_terminated_string(file_data: &[u8], offset: usize) -> &str {
-    let remaining = &file_data[offset..];
-    let end = remaining.iter().position(|&b| b == 0).unwrap_or(remaining.len());
-    std::str::from_utf8(&remaining[..end]).expect("invalid UTF-8 in null-terminated string")
+    try_read_null_terminated_string(file_data, offset).expect("invalid offset or UTF-8 in null-terminated string")
 }
 
 // ── Shared BigWorld types ───────────────────────────────────────────────────
@@ -183,7 +213,13 @@ pub fn parse_matrix_array(input: &mut &[u8], count: usize) -> WResult<Vec<Matrix
 
 /// Read an i64 relptr at `base + relptr_offset` and resolve it to an absolute offset.
 pub fn resolve_relptr_at(data: &[u8], base: usize, relptr_offset: usize) -> WResult<usize> {
-    let input = &mut &data[base + relptr_offset..];
+    let Some(off) = base.checked_add(relptr_offset) else {
+        return Err(winnow::error::ErrMode::Backtrack(ContextError::new()));
+    };
+    let Some(slice) = data.get(off..) else {
+        return Err(winnow::error::ErrMode::Backtrack(ContextError::new()));
+    };
+    let input = &mut &*slice;
     let relptr = le_i64.parse_next(input)?;
-    Ok(resolve_relptr(base, relptr))
+    try_resolve_relptr(base, relptr).ok_or_else(|| winnow::error::ErrMode::Backtrack(ContextError::new()))
 }

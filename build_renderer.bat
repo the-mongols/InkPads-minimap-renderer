@@ -19,7 +19,9 @@ goto no_binary
 echo [SUCCESS] Renderer built successfully at target\release\minimap_renderer.exe
 echo [3/3] Copying binary to bot folders...
 copy /y target\release\minimap_renderer.exe inkpads-bot\minimap_renderer.exe >nul
-copy /y target\release\minimap_renderer.exe ..\InkPads\packages\renderer\inkpads-bot\minimap_renderer.exe >nul
+if exist ..\InkPads\packages\renderer\inkpads-bot (
+    copy /y target\release\minimap_renderer.exe ..\InkPads\packages\renderer\inkpads-bot\minimap_renderer.exe >nul
+)
 if errorlevel 1 (
     echo [WARNING] Failed to copy binary to bot folders.
 ) else (

@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace
+        run: cargo check --workspace --all-targets
+      - name: Clippy
+        run: cargo clippy --workspace --no-deps -- -D warnings
+      - name: Run unit tests
+        run: cargo test --workspace --lib
+
+  python-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install bot dependencies
+        run: pip install -r inkpads-bot/requirements.txt
+      - name: Syntax check
+        run: python -m py_compile inkpads-bot/bot.py inkpads-bot/analyzer.py
+      - name: Run unit tests
+        run: python -m unittest discover -s inkpads-bot/tests -v

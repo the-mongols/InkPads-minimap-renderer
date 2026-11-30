@@ -49,6 +49,7 @@ arc = ["wows_replays/arc", "wows-replay-insights?/arc"]
 vfs = ["wows-battle-world?/vfs", "wows_replays/vfs", "wowsunpack/vfs-mmap"]
 
 [dependencies]
+wows-core = { workspace = true }
 wows_replays = { workspace = true, default-features = false }
 wowsunpack = { workspace = true, default-features = false }
 wows-replay-insights = { workspace = true, optional = true, features = ["build"] }

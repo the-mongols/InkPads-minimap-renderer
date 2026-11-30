@@ -303,23 +303,9 @@ struct SvgIconMap {
     ribbons: HashMap<String, String>,
 }
 
-fn rasterize_svg_file(path: &std::path::Path, target_w: u32, target_h: u32) -> Option<RgbaImage> {
-    let data = std::fs::read(path).ok()?;
-    let opt = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(&data, &opt).ok()?;
-
-    let internal_size = target_w.max(target_h) * 4;
-    let tree_size = tree.size();
-    let sx = internal_size as f32 / tree_size.width();
-    let sy = internal_size as f32 / tree_size.height();
-    let scale = sx.min(sy);
-
-    let mut pixmap = tiny_skia::Pixmap::new(internal_size, internal_size)?;
-    let offset_x = (internal_size as f32 - tree_size.width() * scale) / 2.0;
-    let offset_y = (internal_size as f32 - tree_size.height() * scale) / 2.0;
-    let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(offset_x, offset_y);
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
-
+/// Find the non-transparent bounding box of a premultiplied `Pixmap`, crop to it,
+/// and convert to straight-alpha `RgbaImage`. Returns `None` if fully transparent.
+fn crop_and_unpremultiply_pixmap(pixmap: &tiny_skia::Pixmap) -> Option<RgbaImage> {
     let w = pixmap.width();
     let h = pixmap.height();
     let pix_data = pixmap.data();
@@ -340,7 +326,7 @@ fn rasterize_svg_file(path: &std::path::Path, target_w: u32, target_h: u32) -> O
     }
 
     if max_x < min_x || max_y < min_y {
-        return RgbaImage::from_raw(target_w, target_h, vec![0u8; (target_w * target_h * 4) as usize]);
+        return None;
     }
 
     let crop_x = min_x;
@@ -366,6 +352,30 @@ fn rasterize_svg_file(path: &std::path::Path, target_w: u32, target_h: u32) -> O
             cropped.put_pixel(x, y, image::Rgba([r, g, b, a]));
         }
     }
+    Some(cropped)
+}
+
+fn rasterize_svg_file(path: &std::path::Path, target_w: u32, target_h: u32) -> Option<RgbaImage> {
+    let data = std::fs::read(path).ok()?;
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(&data, &opt).ok()?;
+
+    let internal_size = target_w.max(target_h) * 4;
+    let tree_size = tree.size();
+    let sx = internal_size as f32 / tree_size.width();
+    let sy = internal_size as f32 / tree_size.height();
+    let scale = sx.min(sy);
+
+    let mut pixmap = tiny_skia::Pixmap::new(internal_size, internal_size)?;
+    let offset_x = (internal_size as f32 - tree_size.width() * scale) / 2.0;
+    let offset_y = (internal_size as f32 - tree_size.height() * scale) / 2.0;
+    let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(offset_x, offset_y);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    let Some(cropped) = crop_and_unpremultiply_pixmap(&pixmap) else {
+        return RgbaImage::from_raw(target_w, target_h, vec![0u8; (target_w * target_h * 4) as usize]);
+    };
+    let (crop_w, crop_h) = cropped.dimensions();
 
     let fit_sx = target_w as f32 / crop_w as f32;
     let fit_sy = target_h as f32 / crop_h as f32;
@@ -396,58 +406,17 @@ fn rasterize_svg_aspect(path: &std::path::Path, target_h: u32) -> Option<RgbaIma
     let transform = tiny_skia::Transform::from_scale(scale, scale);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    let w = pixmap.width();
-    let h = pixmap.height();
-    let pix_data = pixmap.data();
-    let mut min_x = w;
-    let mut min_y = h;
-    let mut max_x = 0u32;
-    let mut max_y = 0u32;
-    for y in 0..h {
-        for x in 0..w {
-            let idx = (y * w + x) as usize * 4;
-            if pix_data[idx + 3] > 0 {
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
-            }
-        }
-    }
-
-    if max_x < min_x || max_y < min_y {
+    let Some(cropped) = crop_and_unpremultiply_pixmap(&pixmap) else {
         return RgbaImage::from_raw(target_h, target_h, vec![0u8; (target_h * target_h * 4) as usize]);
-    }
-
-    let crop_x = min_x;
-    let crop_y = min_y;
-    let crop_w = (max_x + 1) - crop_x;
-    let crop_h = (max_y + 1) - crop_y;
-
-    let mut cropped = RgbaImage::new(crop_w, crop_h);
-    for y in 0..crop_h {
-        for x in 0..crop_w {
-            let src_idx = ((crop_y + y) * w + crop_x + x) as usize * 4;
-            let a = pix_data[src_idx + 3];
-            let (r, g, b) = if a > 0 {
-                let af = a as f32 / 255.0;
-                (
-                    (pix_data[src_idx] as f32 / af).min(255.0) as u8,
-                    (pix_data[src_idx + 1] as f32 / af).min(255.0) as u8,
-                    (pix_data[src_idx + 2] as f32 / af).min(255.0) as u8,
-                )
-            } else {
-                (0, 0, 0)
-            };
-            cropped.put_pixel(x, y, image::Rgba([r, g, b, a]));
-        }
-    }
+    };
+    let (crop_w, crop_h) = cropped.dimensions();
 
     let target_w = if crop_h > 0 {
         ((crop_w as f32 / crop_h as f32) * target_h as f32).round() as u32
     } else {
         target_h
-    }.max(1);
+    }
+    .max(1);
 
     let resized = image::imageops::resize(&cropped, target_w, target_h, image::imageops::FilterType::Lanczos3);
     Some(resized)

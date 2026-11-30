@@ -4,8 +4,22 @@
 //! the desktop app, the headless minimap renderer, the CLI, and external tools
 //! such as Discord bots.
 
+#[cfg(feature = "battle-report")]
+pub mod battle_report;
+pub mod cap_layout;
+#[cfg(feature = "battle-report")]
+pub mod match_contribution;
+
+pub mod hull_impact;
+
+#[cfg(feature = "battle-report")]
+pub mod personal_rating;
+pub mod timeline;
+
 #[cfg(feature = "build")]
 pub mod build;
 
 #[cfg(feature = "build")]
 pub use build::ResolvedBuild;
+
+pub mod fire_chance;

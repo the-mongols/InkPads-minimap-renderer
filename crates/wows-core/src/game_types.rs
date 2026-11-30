@@ -19,7 +19,7 @@ use crate::units::Meters;
 
 /// Per-replay-session entity identifier for game objects (ships, buildings, smoke screens).
 /// The wire format is u32 but some packet types use i32 or i64.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
@@ -110,7 +110,7 @@ impl From<u32> for GunBits {
 /// methods like `receiveShotKills`, `receiveArtilleryShots`, etc.).
 /// This type distinguishes avatar entity IDs from vehicle/ship entity IDs to
 /// prevent silent mismatches.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
@@ -237,7 +237,7 @@ impl From<i64> for ArenaId {
 }
 
 /// A persistent player account identifier (db_id, avatar_id).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
@@ -273,8 +273,42 @@ impl From<i64> for AccountId {
     }
 }
 
+/// The game's per-battle player id: `id` in the client's player data and in
+/// `tempArenaInfo`'s `vehicles[]`. Distinct from the account database id
+/// (`accountDBID`) and from the avatar entity id. It does not resolve against
+/// Vortex, so it must never be sent where a WG account id is expected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct PlayerId(i64);
+
+impl PlayerId {
+    pub fn raw(self) -> i64 {
+        self.0
+    }
+}
+
+impl fmt::Display for PlayerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<i64> for PlayerId {
+    fn from(v: i64) -> Self {
+        PlayerId(v)
+    }
+}
+
+impl From<u32> for PlayerId {
+    fn from(v: u32) -> Self {
+        PlayerId(v as i64)
+    }
+}
+
 /// A game parameter type identifier from GameParams (ships, equipment, etc.).
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(transparent))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
@@ -393,6 +427,506 @@ impl WeaponLockType {
             _ => return Recognized::Unknown(raw),
         };
         Recognized::Known(known)
+    }
+}
+
+/// One reason a ship is visible to the opposing team, from the client's
+/// `VisionFlags` bit enum.
+///
+/// The bit positions are read from a modern client build. Bits outside this set
+/// are preserved by [`VisibilityFlags::unknown_bits`] rather than dropped, so a
+/// build that adds or omits flags still round-trips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+#[repr(u32)]
+pub enum VisionFlag {
+    /// Direct line-of-sight spotting by a ship.
+    Ship = 0,
+    /// Spotted by a carrier's attacking squadron.
+    MainPlane = 1,
+    /// Spotted through the always-on short-range x-ray vision every ship has.
+    CommonXRay = 2,
+    /// Hydroacoustic-style detection visible only to the spotter, not the team.
+    RlsPersonal = 3,
+    /// Surveillance radar.
+    Rls = 4,
+    /// Hydroacoustic search.
+    Sonar = 5,
+    /// Firing from within a smoke screen.
+    Smoke = 6,
+    /// Spotted by a submarine's sonar ping.
+    Pinger = 7,
+    /// Spotted by a non-attacking squadron (spotter, fighter, smoke plane).
+    MiscPlane = 8,
+    /// Spotted by the Submarine Surveillance consumable.
+    SubmarineLocator = 9,
+    /// Spotted by a reconnaissance squadron.
+    Recon = 10,
+    /// Spotted by anti-missile systems.
+    AntiMissile = 11,
+}
+
+impl VisionFlag {
+    /// Every flag, in ascending bit order.
+    pub const ALL: [VisionFlag; 12] = [
+        VisionFlag::Ship,
+        VisionFlag::MainPlane,
+        VisionFlag::CommonXRay,
+        VisionFlag::RlsPersonal,
+        VisionFlag::Rls,
+        VisionFlag::Sonar,
+        VisionFlag::Smoke,
+        VisionFlag::Pinger,
+        VisionFlag::MiscPlane,
+        VisionFlag::SubmarineLocator,
+        VisionFlag::Recon,
+        VisionFlag::AntiMissile,
+    ];
+
+    pub fn bit(self) -> u32 {
+        1 << (self as u32)
+    }
+
+    /// The client's own identifier for this flag.
+    pub fn name(self) -> &'static str {
+        match self {
+            VisionFlag::Ship => "BY_SHIP",
+            VisionFlag::MainPlane => "BY_MAIN_PLANE",
+            VisionFlag::CommonXRay => "BY_COMMON_XRAY",
+            VisionFlag::RlsPersonal => "BY_RLS_PERSONAL",
+            VisionFlag::Rls => "BY_RLS",
+            VisionFlag::Sonar => "BY_SONAR",
+            VisionFlag::Smoke => "IN_SMOKE",
+            VisionFlag::Pinger => "BY_PINGER",
+            VisionFlag::MiscPlane => "BY_MISC_PLANE",
+            VisionFlag::SubmarineLocator => "BY_SUBMARINE_LOCATOR",
+            VisionFlag::Recon => "BY_RECON",
+            VisionFlag::AntiMissile => "BY_ANTI_MISSILE",
+        }
+    }
+}
+
+impl fmt::Display for VisionFlag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
+/// The `Vehicle.visibilityFlags` bitmask: why this ship is currently visible to
+/// the team opposing it. Zero means undetected (the client's `INVISIBLE`).
+///
+/// The property is `ALL_CLIENTS`, so it is populated for allies and enemies
+/// alike. It says how the ship is detected, never by whom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct VisibilityFlags(u32);
+
+impl VisibilityFlags {
+    /// Every bit this table assigns a meaning to.
+    const KNOWN: u32 = {
+        let mut mask = 0;
+        let mut bit = 0;
+        while bit < VisionFlag::ALL.len() {
+            mask |= 1 << bit;
+            bit += 1;
+        }
+        mask
+    };
+
+    pub fn new(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub fn raw(self) -> u32 {
+        self.0
+    }
+
+    /// Any flag set at all. A ship in smoke that is firing is detected, so this
+    /// is true whenever the game considers the ship spotted for any reason.
+    pub fn is_detected(self) -> bool {
+        self.0 != 0
+    }
+
+    pub fn contains(self, flag: VisionFlag) -> bool {
+        self.0 & flag.bit() != 0
+    }
+
+    /// The recognized flags that are set, in ascending bit order.
+    pub fn flags(self) -> impl Iterator<Item = VisionFlag> {
+        VisionFlag::ALL.into_iter().filter(move |flag| self.contains(*flag))
+    }
+
+    /// Set bits with no known meaning in this build. Non-zero means the client
+    /// added a flag this table does not cover yet.
+    pub fn unknown_bits(self) -> u32 {
+        self.0 & !Self::KNOWN
+    }
+
+    /// Spotted by aircraft of any kind.
+    pub fn by_any_plane(self) -> bool {
+        self.contains(VisionFlag::MainPlane) || self.contains(VisionFlag::MiscPlane) || self.contains(VisionFlag::Recon)
+    }
+
+    /// Spotted by radar, whether team-wide or spotter-only.
+    pub fn by_any_rls(self) -> bool {
+        self.contains(VisionFlag::Rls) || self.contains(VisionFlag::RlsPersonal)
+    }
+
+    /// Spotted through a hull-penetrating source rather than line of sight.
+    /// Mirrors the client's `BY_XRAY`, which deliberately excludes
+    /// `BY_COMMON_XRAY`.
+    pub fn by_xray(self) -> bool {
+        self.by_any_rls() || self.contains(VisionFlag::Sonar) || self.contains(VisionFlag::SubmarineLocator)
+    }
+
+    /// Whether this detection is shared with the spotter's team. Radar marked
+    /// spotter-only and submarine pings stay private to whoever made them.
+    pub fn visible_for_team(self) -> bool {
+        self.0 & !(VisionFlag::RlsPersonal.bit() | VisionFlag::Pinger.bit()) != 0
+    }
+}
+
+impl fmt::Display for VisibilityFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.is_detected() {
+            return write!(f, "INVISIBLE");
+        }
+        let mut first = true;
+        for flag in self.flags() {
+            if !first {
+                write!(f, "|")?;
+            }
+            write!(f, "{flag}")?;
+            first = false;
+        }
+        let unknown = self.unknown_bits();
+        if unknown != 0 {
+            if !first {
+                write!(f, "|")?;
+            }
+            write!(f, "UNKNOWN({unknown:#x})")?;
+        }
+        Ok(())
+    }
+}
+
+impl From<u32> for VisibilityFlags {
+    fn from(raw: u32) -> Self {
+        Self(raw)
+    }
+}
+
+/// The `Vehicle.burningFlags` bitmask: which damage-over-time effects are
+/// active, and on which hull sections.
+///
+/// Layout mirrors the client's masks: bits 0-3 are the four fire sections,
+/// bits 4-7 the four flooding sections, bit 8 acid, bit 9 wild fire.
+///
+/// A fire section here is a `BurnNodeIndex` in `wowsunpack::models::fire_nodes`,
+/// which owns the section count and the index-to-bit mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct BurningFlags(u16);
+
+impl BurningFlags {
+    const BURN: u16 = 0x000F;
+    const FLOOD: u16 = 0x00F0;
+    const ACID: u16 = 0x0100;
+    const WILD_FIRE: u16 = 0x0200;
+    const KNOWN: u16 = Self::BURN | Self::FLOOD | Self::ACID | Self::WILD_FIRE;
+
+    pub const fn new(raw: u16) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    /// Which of the four fire sections are alight, as a 4-bit mask.
+    pub const fn fire_sections(self) -> u16 {
+        self.0 & Self::BURN
+    }
+
+    /// Which of the four flooding sections are open, as a 4-bit mask shifted
+    /// down so section N is bit N, matching [`Self::fire_sections`].
+    pub const fn flood_sections(self) -> u16 {
+        (self.0 & Self::FLOOD) >> 4
+    }
+
+    pub const fn fire_count(self) -> u32 {
+        self.fire_sections().count_ones()
+    }
+
+    pub const fn flood_count(self) -> u32 {
+        self.flood_sections().count_ones()
+    }
+
+    pub const fn is_burning(self) -> bool {
+        self.fire_sections() != 0
+    }
+
+    pub const fn is_flooding(self) -> bool {
+        self.flood_sections() != 0
+    }
+
+    pub const fn has_acid(self) -> bool {
+        self.0 & Self::ACID != 0
+    }
+
+    pub const fn has_wild_fire(self) -> bool {
+        self.0 & Self::WILD_FIRE != 0
+    }
+
+    /// Any damage-over-time effect at all.
+    pub const fn is_any(self) -> bool {
+        self.0 & Self::KNOWN != 0
+    }
+
+    /// Set bits with no known meaning in this build. Non-zero means the client
+    /// added an effect this table does not cover yet.
+    pub const fn unknown_bits(self) -> u16 {
+        self.0 & !Self::KNOWN
+    }
+}
+
+impl fmt::Display for BurningFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == 0 {
+            return write!(f, "NONE");
+        }
+        let mut first = true;
+        let mut sep = |f: &mut fmt::Formatter<'_>| -> fmt::Result {
+            if !first {
+                write!(f, "|")?;
+            }
+            first = false;
+            Ok(())
+        };
+        if self.is_burning() {
+            sep(f)?;
+            write!(f, "BURN({:#06b})", self.fire_sections())?;
+        }
+        if self.is_flooding() {
+            sep(f)?;
+            write!(f, "FLOOD({:#06b})", self.flood_sections())?;
+        }
+        if self.has_acid() {
+            sep(f)?;
+            write!(f, "ACID")?;
+        }
+        if self.has_wild_fire() {
+            sep(f)?;
+            write!(f, "WILD_FIRE")?;
+        }
+        let unknown = self.unknown_bits();
+        if unknown != 0 {
+            sep(f)?;
+            write!(f, "UNKNOWN({unknown:#x})")?;
+        }
+        Ok(())
+    }
+}
+
+impl From<u16> for BurningFlags {
+    fn from(raw: u16) -> Self {
+        Self(raw)
+    }
+}
+
+/// One bit of the account attribute mask carried by `Avatar.attrs`.
+///
+/// Values are the client's `ACCOUNT_ATTR` constants. Bits 16-20, 23-28 and 34
+/// are unassigned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[repr(u64)]
+pub enum AccountAttr {
+    CooperativeBattlesOnly = 0,
+    TournamentBattlesOnly = 1,
+    Clan = 2,
+    Mercenary = 3,
+    Rating = 4,
+    UserInfo = 5,
+    Statistics = 6,
+    ArenaChange = 7,
+    ChatAdmin = 8,
+    Admin = 9,
+    Roaming = 10,
+    DailyMultipliedXp = 11,
+    Payments = 12,
+    OutOfSessionWallet = 13,
+    ExcludedFromFairplay = 14,
+    ComplaintsImmune = 15,
+    DailyBonus1 = 21,
+    DailyBonus2 = 22,
+    Alpha = 29,
+    CBeta = 30,
+    OBeta = 31,
+    Premium = 32,
+    Aogas = 33,
+    IgrBase = 35,
+    IgrPremium = 36,
+    FullAccessBotsAi = 37,
+    ServerReplaysAccess = 38,
+}
+
+impl AccountAttr {
+    /// Every flag, in ascending bit order.
+    pub const ALL: [AccountAttr; 27] = [
+        AccountAttr::CooperativeBattlesOnly,
+        AccountAttr::TournamentBattlesOnly,
+        AccountAttr::Clan,
+        AccountAttr::Mercenary,
+        AccountAttr::Rating,
+        AccountAttr::UserInfo,
+        AccountAttr::Statistics,
+        AccountAttr::ArenaChange,
+        AccountAttr::ChatAdmin,
+        AccountAttr::Admin,
+        AccountAttr::Roaming,
+        AccountAttr::DailyMultipliedXp,
+        AccountAttr::Payments,
+        AccountAttr::OutOfSessionWallet,
+        AccountAttr::ExcludedFromFairplay,
+        AccountAttr::ComplaintsImmune,
+        AccountAttr::DailyBonus1,
+        AccountAttr::DailyBonus2,
+        AccountAttr::Alpha,
+        AccountAttr::CBeta,
+        AccountAttr::OBeta,
+        AccountAttr::Premium,
+        AccountAttr::Aogas,
+        AccountAttr::IgrBase,
+        AccountAttr::IgrPremium,
+        AccountAttr::FullAccessBotsAi,
+        AccountAttr::ServerReplaysAccess,
+    ];
+
+    pub const fn bit(self) -> u64 {
+        1u64 << (self as u64)
+    }
+
+    /// The client's own identifier for this flag.
+    pub const fn name(self) -> &'static str {
+        match self {
+            AccountAttr::CooperativeBattlesOnly => "COOPERATIVE_BATTLES_ONLY",
+            AccountAttr::TournamentBattlesOnly => "TOURNAMENT_BATTLES_ONLY",
+            AccountAttr::Clan => "CLAN",
+            AccountAttr::Mercenary => "MERCENARY",
+            AccountAttr::Rating => "RATING",
+            AccountAttr::UserInfo => "USER_INFO",
+            AccountAttr::Statistics => "STATISTICS",
+            AccountAttr::ArenaChange => "ARENA_CHANGE",
+            AccountAttr::ChatAdmin => "CHAT_ADMIN",
+            AccountAttr::Admin => "ADMIN",
+            AccountAttr::Roaming => "ROAMING",
+            AccountAttr::DailyMultipliedXp => "DAILY_MULTIPLIED_XP",
+            AccountAttr::Payments => "PAYMENTS",
+            AccountAttr::OutOfSessionWallet => "OUT_OF_SESSION_WALLET",
+            AccountAttr::ExcludedFromFairplay => "EXCLUDED_FROM_FAIRPLAY",
+            AccountAttr::ComplaintsImmune => "COMPLAINTS_IMMUNE",
+            AccountAttr::DailyBonus1 => "DAILY_BONUS_1",
+            AccountAttr::DailyBonus2 => "DAILY_BONUS_2",
+            AccountAttr::Alpha => "ALPHA",
+            AccountAttr::CBeta => "CBETA",
+            AccountAttr::OBeta => "OBETA",
+            AccountAttr::Premium => "PREMIUM",
+            AccountAttr::Aogas => "AOGAS",
+            AccountAttr::IgrBase => "IGR_BASE",
+            AccountAttr::IgrPremium => "IGR_PREMIUM",
+            AccountAttr::FullAccessBotsAi => "FULL_ACCESS_BOTS_AI",
+            AccountAttr::ServerReplaysAccess => "SERVER_REPLAYS_ACCESS",
+        }
+    }
+}
+
+impl fmt::Display for AccountAttr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.name())
+    }
+}
+
+/// The `Avatar.attrs` bitmask: entitlements and roles of the account that
+/// recorded the replay. It describes the recording player only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct AccountAttrs(u64);
+
+impl AccountAttrs {
+    /// Every bit this table assigns a meaning to.
+    const KNOWN: u64 = {
+        let mut mask = 0;
+        let mut i = 0;
+        while i < AccountAttr::ALL.len() {
+            mask |= AccountAttr::ALL[i].bit();
+            i += 1;
+        }
+        mask
+    };
+
+    pub const fn new(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    pub const fn contains(self, attr: AccountAttr) -> bool {
+        self.0 & attr.bit() != 0
+    }
+
+    /// The recognized flags that are set, in ascending bit order.
+    pub fn attrs(self) -> impl Iterator<Item = AccountAttr> {
+        AccountAttr::ALL.into_iter().filter(move |attr| self.contains(*attr))
+    }
+
+    /// Set bits with no known meaning in this build.
+    pub const fn unknown_bits(self) -> u64 {
+        self.0 & !Self::KNOWN
+    }
+
+    /// Premium account, either bought outright or granted through IGR.
+    pub const fn is_premium(self) -> bool {
+        self.contains(AccountAttr::Premium) || self.contains(AccountAttr::IgrPremium)
+    }
+}
+
+impl fmt::Display for AccountAttrs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == 0 {
+            return write!(f, "NONE");
+        }
+        let mut first = true;
+        for attr in self.attrs() {
+            if !first {
+                write!(f, "|")?;
+            }
+            write!(f, "{attr}")?;
+            first = false;
+        }
+        let unknown = self.unknown_bits();
+        if unknown != 0 {
+            if !first {
+                write!(f, "|")?;
+            }
+            write!(f, "UNKNOWN({unknown:#x})")?;
+        }
+        Ok(())
+    }
+}
+
+impl From<u64> for AccountAttrs {
+    fn from(raw: u64) -> Self {
+        Self(raw)
     }
 }
 
@@ -910,6 +1444,29 @@ impl From<f32> for ElapsedClock {
     }
 }
 
+/// Seconds left in the match, counting down continuously at game rate. Shown
+/// as whole seconds rounded up.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct TimeRemaining(pub f32);
+
+impl TimeRemaining {
+    pub fn seconds(self) -> f32 {
+        self.0
+    }
+
+    /// Whole seconds as the game shows them: rounded up, never below zero.
+    pub fn shown_seconds(self) -> i64 {
+        self.0.max(0.0).ceil() as i64
+    }
+
+    /// The countdown `seconds` of game time later, stopping at zero.
+    pub fn counted_down(self, seconds: f32) -> Self {
+        Self((self.0 - seconds).max(0.0))
+    }
+}
+
 // =============================================================================
 // Game Event Enums
 // =============================================================================
@@ -941,7 +1498,7 @@ pub enum VoiceLine {
 }
 
 /// Enumerates the ribbons which appear in the top-right.
-#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub enum Ribbon {
@@ -1164,7 +1721,6 @@ impl Ribbon {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
 pub enum DeathCause {
-    None,
     Artillery,
     Secondaries,
     Torpedo,
@@ -1203,13 +1759,10 @@ pub enum DeathCause {
 }
 
 impl DeathCause {
-    pub fn from_id(id: i32, constants: &BattleConstants, version: Version) -> Option<Recognized<Self>> {
-        constants.death_reason(id).map(|name| Self::from_name(name, version))
-    }
-
-    pub fn from_name(name: &str, _version: Version) -> Recognized<Self> {
-        match name {
-            "NONE" => Recognized::Known(DeathCause::None),
+    /// `None` for `NONE`, the game's name for no cause.
+    pub fn from_name(name: &str, _version: Version) -> Option<Recognized<Self>> {
+        let cause = match name {
+            "NONE" => return None,
             "ARTILLERY" => Recognized::Known(DeathCause::Artillery),
             "ATBA" => Recognized::Known(DeathCause::Secondaries),
             "TORPEDO" => Recognized::Known(DeathCause::Torpedo),
@@ -1246,12 +1799,13 @@ impl DeathCause {
             "EVENT_6" => Recognized::Known(DeathCause::Event6),
             "MISSILE" => Recognized::Known(DeathCause::Missile),
             other => Recognized::Unknown(other.to_string()),
-        }
+        };
+
+        Some(cause)
     }
 
     pub const fn name(&self) -> &'static str {
         match self {
-            DeathCause::None => "NONE",
             DeathCause::Artillery => "ARTILLERY",
             DeathCause::Secondaries => "ATBA",
             DeathCause::Torpedo => "TORPEDO",
@@ -1346,9 +1900,9 @@ pub enum ConsumableUsageParams {
 
 /// Total available charges for a consumable slot.
 ///
-/// `AbilityCategory::num_consumables` uses `-1` to mean "unlimited" (base
-/// Damage Control, for instance). [`from_game_params`] converts at the
-/// boundary so the sentinel never leaks past this type.
+/// GameParams writes `numConsumables = -1` for an unlimited pool (base Damage
+/// Control, for instance). [`from_game_params`] converts at the parse
+/// boundary.
 ///
 /// [`from_game_params`]: ChargeCount::from_game_params
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1360,8 +1914,13 @@ pub enum ChargeCount {
 }
 
 impl ChargeCount {
-    pub fn from_game_params(num_consumables: isize) -> Self {
-        if num_consumables < 0 { ChargeCount::Unlimited } else { ChargeCount::Finite(num_consumables as u32) }
+    /// `None` for a negative count other than the `-1` unlimited marker, or one
+    /// past `u32`.
+    pub fn from_game_params(num_consumables: i64) -> Option<Self> {
+        match num_consumables {
+            -1 => Some(ChargeCount::Unlimited),
+            count => u32::try_from(count).ok().map(ChargeCount::Finite),
+        }
     }
 
     pub fn saturating_sub(self, used: u32) -> Self {
@@ -1880,11 +2439,12 @@ impl BuoyancyState {
 }
 
 impl BuoyancyState {
-    pub fn from_id(id: i32, constants: &BattleConstants, version: Version) -> Option<Recognized<Self>> {
-        constants.depth_state(id).map(|name| Self::from_name(name, version))
+    pub fn from_id(id: i32, constants: &BattleConstants, _version: Version) -> Option<Recognized<Self>> {
+        constants.depth_state(id).map(Self::from_name)
     }
 
-    pub fn from_name(name: &str, _version: Version) -> Recognized<Self> {
+    /// The state named as battle.xml and GameParams name it, e.g. "PERISCOPE".
+    pub fn from_name(name: &str) -> Recognized<Self> {
         match name {
             "INVALID_STATE" => Recognized::Known(BuoyancyState::Invalid),
             "SURFACE" => Recognized::Known(BuoyancyState::Surface),
@@ -1910,9 +2470,7 @@ impl fmt::Display for BuoyancyState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
-#[derive(Default)]
 pub enum WeaponType {
-    #[default]
     Artillery,
     Secondaries,
     Torpedoes,
@@ -1945,36 +2503,46 @@ impl WeaponType {
     /// (`scripts/WeaponType.pyc`, e.g. in the `onSetWeaponLock` packet) to a
     /// variant. That enum is wider than the selectable weapons modeled here;
     /// non-selectable types (air defense, depth charges, lasers, waves, air
-    /// support, missiles, squadron) and the -1 `NONE` sentinel are preserved as
-    /// `Unknown(raw)`.
-    pub fn from_raw(raw: u32) -> crate::recognized::Recognized<Self, u32> {
-        use crate::recognized::Recognized;
+    /// support, missiles, squadron) are preserved as `Unknown(raw)`.
+    ///
+    /// `None` for -1 `NONE`, which arrives as `u32::MAX`.
+    pub fn from_raw(raw: u32) -> Option<Recognized<Self, u32>> {
         let known = match raw as i32 {
+            -1 => return None,
             0 => Self::Artillery,
             1 => Self::Secondaries,
             2 => Self::Torpedoes,
             3 => Self::Planes,
             6 => Self::Pinger,
-            _ => return Recognized::Unknown(raw),
+            _ => return Some(Recognized::Unknown(raw)),
         };
-        Recognized::Known(known)
+
+        Some(Recognized::Known(known))
     }
 }
 
 impl WeaponType {
+    /// `None` for `NONE`; an id missing from `SHIP_WEAPON_TYPES` is `Unknown(id)`.
     pub fn from_id(id: i32, constants: &ShipsConstants, version: Version) -> Option<Recognized<Self>> {
-        constants.weapon_type(id).map(|name| Self::from_name(name, version))
+        match constants.weapon_type(id) {
+            Some(name) => Self::from_name(name, version),
+            None => Some(Recognized::Unknown(id.to_string())),
+        }
     }
 
-    pub fn from_name(name: &str, _version: Version) -> Recognized<Self> {
-        match name {
+    /// `None` for `NONE`, the game's name for no weapon.
+    pub fn from_name(name: &str, _version: Version) -> Option<Recognized<Self>> {
+        let weapon = match name {
+            "NONE" => return None,
             "ARTILLERY" => Recognized::Known(WeaponType::Artillery),
             "ATBA" => Recognized::Known(WeaponType::Secondaries),
             "TORPEDO" => Recognized::Known(WeaponType::Torpedoes),
             "AIRPLANES" => Recognized::Known(WeaponType::Planes),
             "PINGER" => Recognized::Known(WeaponType::Pinger),
             other => Recognized::Unknown(other.to_string()),
-        }
+        };
+
+        Some(weapon)
     }
 }
 
@@ -2129,6 +2697,182 @@ impl BattleType {
 impl fmt::Display for BattleType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+/// Game mode, mapped from the `GAME_MODE` class in `shared_constants.py`.
+/// The ids are the game's own and have gaps at 3 through 6. The game's
+/// `INVALID` (-1, no mode) has no variant; [`GameMode::from_id`] reads it as
+/// `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub enum GameMode {
+    Test,
+    Standart,
+    Singlebase,
+    Domination,
+    Tutorial,
+    Megabase,
+    Forts,
+    StandardDomination,
+    Epicenter,
+    AssaultDefense,
+    Pve,
+    ArmsRace,
+    EpicenterRing,
+    AntiStandard,
+    AttackDefense,
+    TorpedoBeat,
+    TeamBattleRoyale,
+    EscapeToPortal,
+    DominationAsymm,
+    KeyBattle,
+    Portal2021,
+    TeamBattleRoyale2021,
+    ConvoyEvent,
+    ConvoyAirship,
+    TwoTeamsBattleRoyale,
+    PinataEvent,
+    Respawns,
+    RespawnsSectors,
+}
+
+impl GameMode {
+    pub const ALL: [GameMode; 28] = [
+        GameMode::Test,
+        GameMode::Standart,
+        GameMode::Singlebase,
+        GameMode::Domination,
+        GameMode::Tutorial,
+        GameMode::Megabase,
+        GameMode::Forts,
+        GameMode::StandardDomination,
+        GameMode::Epicenter,
+        GameMode::AssaultDefense,
+        GameMode::Pve,
+        GameMode::ArmsRace,
+        GameMode::EpicenterRing,
+        GameMode::AntiStandard,
+        GameMode::AttackDefense,
+        GameMode::TorpedoBeat,
+        GameMode::TeamBattleRoyale,
+        GameMode::EscapeToPortal,
+        GameMode::DominationAsymm,
+        GameMode::KeyBattle,
+        GameMode::Portal2021,
+        GameMode::TeamBattleRoyale2021,
+        GameMode::ConvoyEvent,
+        GameMode::ConvoyAirship,
+        GameMode::TwoTeamsBattleRoyale,
+        GameMode::PinataEvent,
+        GameMode::Respawns,
+        GameMode::RespawnsSectors,
+    ];
+
+    pub const fn id(self) -> i32 {
+        match self {
+            GameMode::Test => 0,
+            GameMode::Standart => 1,
+            GameMode::Singlebase => 2,
+            GameMode::Domination => 7,
+            GameMode::Tutorial => 8,
+            GameMode::Megabase => 9,
+            GameMode::Forts => 10,
+            GameMode::StandardDomination => 11,
+            GameMode::Epicenter => 12,
+            GameMode::AssaultDefense => 13,
+            GameMode::Pve => 14,
+            GameMode::ArmsRace => 15,
+            GameMode::EpicenterRing => 16,
+            GameMode::AntiStandard => 17,
+            GameMode::AttackDefense => 18,
+            GameMode::TorpedoBeat => 19,
+            GameMode::TeamBattleRoyale => 20,
+            GameMode::EscapeToPortal => 21,
+            GameMode::DominationAsymm => 22,
+            GameMode::KeyBattle => 23,
+            GameMode::Portal2021 => 24,
+            GameMode::TeamBattleRoyale2021 => 25,
+            GameMode::ConvoyEvent => 26,
+            GameMode::ConvoyAirship => 27,
+            GameMode::TwoTeamsBattleRoyale => 28,
+            GameMode::PinataEvent => 29,
+            GameMode::Respawns => 30,
+            GameMode::RespawnsSectors => 31,
+        }
+    }
+
+    /// `None` for -1, the game's id for no mode.
+    pub fn from_id(id: i32) -> Option<Recognized<GameMode, i32>> {
+        let mode = match id {
+            -1 => return None,
+            0 => Recognized::Known(GameMode::Test),
+            1 => Recognized::Known(GameMode::Standart),
+            2 => Recognized::Known(GameMode::Singlebase),
+            7 => Recognized::Known(GameMode::Domination),
+            8 => Recognized::Known(GameMode::Tutorial),
+            9 => Recognized::Known(GameMode::Megabase),
+            10 => Recognized::Known(GameMode::Forts),
+            11 => Recognized::Known(GameMode::StandardDomination),
+            12 => Recognized::Known(GameMode::Epicenter),
+            13 => Recognized::Known(GameMode::AssaultDefense),
+            14 => Recognized::Known(GameMode::Pve),
+            15 => Recognized::Known(GameMode::ArmsRace),
+            16 => Recognized::Known(GameMode::EpicenterRing),
+            17 => Recognized::Known(GameMode::AntiStandard),
+            18 => Recognized::Known(GameMode::AttackDefense),
+            19 => Recognized::Known(GameMode::TorpedoBeat),
+            20 => Recognized::Known(GameMode::TeamBattleRoyale),
+            21 => Recognized::Known(GameMode::EscapeToPortal),
+            22 => Recognized::Known(GameMode::DominationAsymm),
+            23 => Recognized::Known(GameMode::KeyBattle),
+            24 => Recognized::Known(GameMode::Portal2021),
+            25 => Recognized::Known(GameMode::TeamBattleRoyale2021),
+            26 => Recognized::Known(GameMode::ConvoyEvent),
+            27 => Recognized::Known(GameMode::ConvoyAirship),
+            28 => Recognized::Known(GameMode::TwoTeamsBattleRoyale),
+            29 => Recognized::Known(GameMode::PinataEvent),
+            30 => Recognized::Known(GameMode::Respawns),
+            31 => Recognized::Known(GameMode::RespawnsSectors),
+            other => Recognized::Unknown(other),
+        };
+
+        Some(mode)
+    }
+
+    /// Lowercase kebab-case token used in the query grammar.
+    pub const fn as_token(self) -> &'static str {
+        match self {
+            GameMode::Test => "test",
+            GameMode::Standart => "standard",
+            GameMode::Singlebase => "singlebase",
+            GameMode::Domination => "domination",
+            GameMode::Tutorial => "tutorial",
+            GameMode::Megabase => "megabase",
+            GameMode::Forts => "forts",
+            GameMode::StandardDomination => "standard-domination",
+            GameMode::Epicenter => "epicenter",
+            GameMode::AssaultDefense => "assault-defense",
+            GameMode::Pve => "pve",
+            GameMode::ArmsRace => "arms-race",
+            GameMode::EpicenterRing => "epicenter-ring",
+            GameMode::AntiStandard => "anti-standard",
+            GameMode::AttackDefense => "attack-defense",
+            GameMode::TorpedoBeat => "torpedo-beat",
+            GameMode::TeamBattleRoyale => "team-battle-royale",
+            GameMode::EscapeToPortal => "escape-to-portal",
+            GameMode::DominationAsymm => "domination-asymm",
+            GameMode::KeyBattle => "key-battle",
+            GameMode::Portal2021 => "portal-2021",
+            GameMode::TeamBattleRoyale2021 => "team-battle-royale-2021",
+            GameMode::ConvoyEvent => "convoy-event",
+            GameMode::ConvoyAirship => "convoy-airship",
+            GameMode::TwoTeamsBattleRoyale => "two-teams-battle-royale",
+            GameMode::PinataEvent => "pinata-event",
+            GameMode::Respawns => "respawns",
+            GameMode::RespawnsSectors => "respawns-sectors",
+        }
     }
 }
 
@@ -2718,6 +3462,248 @@ impl fmt::Display for DamageStatCategory {
     }
 }
 
+/// Payload-free counterpart of `HitEligibility`, used as the exclusion-tally
+/// key. Separate from `HitEligibility` because the tally counts reasons, not
+/// instances, and `BurnNodeIndex`/`ShellHitType` payloads would fragment it.
+///
+/// Only refusals appear here, and only over the population the eligibility
+/// model was asked about: our own main-battery HE hits on a ship. A shell that
+/// was never that population's member is a [`NarrowingReason`] instead, and a
+/// hit the model was never asked to judge, such as one landing on a ship that
+/// was already dead, is counted apart from both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExclusionReason {
+    SectionAlreadyBurning,
+    MergedSectionVictimBuildUnknown,
+    DamageControlActive,
+    DamageControlUnknown,
+    ObservationGap,
+    ConsumableModelUnreliable,
+    VictimFateUnknown,
+    HitTypeDoesNotRoll,
+    NoSectionGeometry,
+    ImpactUnplaceableOnVictim,
+    VictimPoseUnknown,
+    AmbiguousWithAnotherHit,
+}
+
+/// Why a `SetFire` ribbon of ours could not be credited to one of our shells.
+///
+/// The ribbon says a fire was ours and carries neither a victim nor a weapon,
+/// so every reason here is stated in terms of what our own shells were doing in
+/// the attribution window around it. The most specific reason wins: a ribbon
+/// with an eligible hit beside it is described by what happened to that hit, not
+/// by the AP shell that also landed nearby.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UnattributedFireReason {
+    /// An eligible hit of ours sat in the window with no burn transition on its
+    /// victim to match the ribbon against, so nothing ties the two together.
+    /// The ordinary cause is a victim outside the recording client's AOI, whose
+    /// `burningFlags` we never see change.
+    BurnStateNotObserved,
+    /// Every eligible hit in the window, or every burn transition they could
+    /// have matched, was already spent on an earlier ribbon. Two fires close
+    /// together with one candidate between them land here.
+    AlreadyCreditedToAnEarlierFire,
+    /// The only hits of ours in the window were dropped because one of our own
+    /// secondaries landed in the same section at the same time, so the fire
+    /// cannot be told from a secondary's.
+    ContestedByOurSecondary,
+    /// The only hits of ours in the window were dropped because another hit of
+    /// ours whose fire roll could not be ruled out landed in the same section:
+    /// a ricochet, an overpenetration, a hit type this build cannot name, or a
+    /// hit on the merged fire node of a victim whose build never resolved.
+    ContestedByAnotherHitOfOurs,
+    /// Every hit of ours in the window was refused by the eligibility model.
+    /// This is the one reason that says the model may be wrong rather than that
+    /// data is missing: it believed a fire was impossible at a moment the server
+    /// lit one.
+    EveryNearbyHitExcluded,
+    /// Hits of ours landed in the window but none of them could have started a
+    /// fire: AP or SAP shells, our own secondaries, shells that struck terrain
+    /// or water, and shells that landed on a ship that was already dead. Those
+    /// last two groups are merged with the shell-type filter because they share
+    /// the only property this bucket asserts, that no fire could have come from
+    /// them.
+    NoNearbyHitCouldStartAFire,
+    /// No shell of ours landed at all in the window. The fire was set by another
+    /// player, or by a weapon of ours the model does not track.
+    NoHitInWindow,
+}
+
+/// Why one of our hits was never a main-battery HE hit on a ship, and so was
+/// never a question the eligibility model could answer.
+///
+/// Apart from [`ExclusionReason`] because these are filters on the shell and on
+/// what it struck, not outcomes the model reached. Every HE shell that lands on
+/// a ship can start a fire; listing "this was an AP shell" beside "the section
+/// was already burning" reads as though some of them could not, which is why
+/// this partition is an accounting aid the corpus checks rather than something
+/// the breakdown renders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NarrowingReason {
+    /// AP, SAP, or a main-battery shell whose folded burn chance is not
+    /// positive.
+    ShellCannotBurn,
+    /// A secondary shell. Secondary fire arrives on the same packet path as the
+    /// main battery and is separable only by the equipped battery's `ammoList`.
+    NotMainBattery,
+    /// The shell's collision type says it struck terrain, water, a wave or
+    /// nothing at all, so it landed on no ship whatever the nearest-ship
+    /// heuristic keyed it to.
+    ImpactNotOnAShip,
+}
+
+/// A player's Personal Rating band, as wows-numbers.com names them.
+///
+/// A band is a range on a PR number rather than a stored value, which is what
+/// lets a consumer classify a rating it recorded before the band existed. The
+/// PR formula and the expected-values data it needs live in
+/// `wows-replay-insights`; only the boundaries are here, because the replay
+/// search compiles a band filter into a range over an already-indexed PR column
+/// and must not pull the replay-parsing stack in to do it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub enum PersonalRatingCategory {
+    Bad,
+    BelowAverage,
+    Average,
+    Good,
+    VeryGood,
+    Great,
+    Unicum,
+    SuperUnicum,
+}
+
+impl PersonalRatingCategory {
+    /// Every band, weakest first. The order is the `Ord` order, which
+    /// `ceiling` and `from_pr` both read.
+    pub const ALL: [PersonalRatingCategory; 8] = [
+        Self::Bad,
+        Self::BelowAverage,
+        Self::Average,
+        Self::Good,
+        Self::VeryGood,
+        Self::Great,
+        Self::Unicum,
+        Self::SuperUnicum,
+    ];
+
+    /// The inclusive PR floor of this band. `None` for `Bad`: nothing sits
+    /// below it, so it has no bound rather than a bound of zero.
+    ///
+    /// The one statement of these constants. `ceiling` and `from_pr` both
+    /// derive from it, so a band cannot be moved in one place and left behind
+    /// in another.
+    pub fn floor(self) -> Option<f64> {
+        match self {
+            Self::Bad => None,
+            Self::BelowAverage => Some(750.0),
+            Self::Average => Some(1100.0),
+            Self::Good => Some(1350.0),
+            Self::VeryGood => Some(1550.0),
+            Self::Great => Some(1750.0),
+            Self::Unicum => Some(2100.0),
+            Self::SuperUnicum => Some(2450.0),
+        }
+    }
+
+    /// The exclusive PR ceiling of this band: the next band's floor. `None`
+    /// for `SuperUnicum`, which is unbounded above.
+    pub fn ceiling(self) -> Option<f64> {
+        Self::ALL.into_iter().find(|band| *band > self).and_then(Self::floor)
+    }
+
+    /// The band a PR value falls in.
+    pub fn from_pr(pr: f64) -> Self {
+        Self::ALL.into_iter().rev().find(|band| band.floor().is_none_or(|floor| pr >= floor)).unwrap_or(Self::Bad)
+    }
+
+    /// The inclusive win-rate floor of this band, as a percentage, on the
+    /// wows-numbers scale. `None` for `Bad`, which has nothing below it.
+    pub fn win_rate_floor(self) -> Option<f64> {
+        match self {
+            Self::Bad => None,
+            Self::BelowAverage => Some(47.0),
+            Self::Average => Some(50.0),
+            Self::Good => Some(52.0),
+            Self::VeryGood => Some(54.0),
+            Self::Great => Some(56.0),
+            Self::Unicum => Some(60.0),
+            Self::SuperUnicum => Some(65.0),
+        }
+    }
+
+    /// The band a PvP win rate falls in. `win_rate` is a percentage, so 54.3
+    /// rather than 0.543.
+    pub fn from_win_rate(win_rate: f64) -> Self {
+        Self::ALL
+            .into_iter()
+            .rev()
+            .find(|band| band.win_rate_floor().is_none_or(|floor| win_rate >= floor))
+            .unwrap_or(Self::Bad)
+    }
+
+    /// The display name for this band.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Bad => "Bad",
+            Self::BelowAverage => "Below Average",
+            Self::Average => "Average",
+            Self::Good => "Good",
+            Self::VeryGood => "Very Good",
+            Self::Great => "Great",
+            Self::Unicum => "Unicum",
+            Self::SuperUnicum => "Super Unicum",
+        }
+    }
+
+    /// The lowercase token this band is written as in the replay search
+    /// grammar.
+    pub fn as_token(self) -> &'static str {
+        match self {
+            Self::Bad => "bad",
+            Self::BelowAverage => "below-average",
+            Self::Average => "average",
+            Self::Good => "good",
+            Self::VeryGood => "very-good",
+            Self::Great => "great",
+            Self::Unicum => "unicum",
+            Self::SuperUnicum => "super-unicum",
+        }
+    }
+
+    /// The band `s` names, case-insensitively. The hyphenated `as_token`
+    /// spelling and the run-together one are both accepted, so a user who
+    /// types `superunicum` reaches the same band the dropdown offers as
+    /// `super-unicum`.
+    pub fn from_token(s: &str) -> Option<Self> {
+        let lower = s.to_ascii_lowercase();
+        Self::ALL.into_iter().find(|band| {
+            let token = band.as_token();
+            lower == token || lower == token.replace('-', "")
+        })
+    }
+}
+
+/// Revision of the match contribution (MC) formula in `wows-replay-insights`.
+///
+/// Lives here for the same reason as [`PersonalRatingCategory`]: the replay
+/// index stores it beside each MC and must find ratings from an older formula
+/// without pulling the replay-parsing stack in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct MatchContributionVersion(pub u32);
+
+impl MatchContributionVersion {
+    /// The revision `wows_replay_insights::match_contribution` computes. Raise it
+    /// with any change to that formula that alters the rating a battle gets,
+    /// so stored ratings from the older formula are recomputed.
+    pub const CURRENT: MatchContributionVersion = MatchContributionVersion(6);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2755,5 +3741,291 @@ mod tests {
         assert_eq!(Ribbon::from_id(54), Ribbon::Assist);
         assert_eq!(Ribbon::from_id(15), Ribbon::Penetration);
         assert_eq!(Ribbon::from_id(0), Ribbon::MainCaliber);
+    }
+
+    /// Bit values come from the client's `VisionFlags` bit-enum, which assigns
+    /// them by declaration order. Pin them so a reordering of `VisionFlag` or
+    /// `ALL` cannot silently remap every flag.
+    #[test]
+    fn vision_flag_bits_match_the_client() {
+        assert_eq!(VisionFlag::Ship.bit(), 1);
+        assert_eq!(VisionFlag::MainPlane.bit(), 2);
+        assert_eq!(VisionFlag::CommonXRay.bit(), 4);
+        assert_eq!(VisionFlag::RlsPersonal.bit(), 8);
+        assert_eq!(VisionFlag::Rls.bit(), 16);
+        assert_eq!(VisionFlag::Sonar.bit(), 32);
+        assert_eq!(VisionFlag::Smoke.bit(), 64);
+        assert_eq!(VisionFlag::Pinger.bit(), 128);
+        assert_eq!(VisionFlag::MiscPlane.bit(), 256);
+        assert_eq!(VisionFlag::SubmarineLocator.bit(), 512);
+        assert_eq!(VisionFlag::Recon.bit(), 1024);
+        assert_eq!(VisionFlag::AntiMissile.bit(), 2048);
+        // ALL must stay in ascending bit order for `flags()` to iterate in it.
+        let mut expected = 1;
+        for flag in VisionFlag::ALL {
+            assert_eq!(flag.bit(), expected);
+            expected <<= 1;
+        }
+    }
+
+    #[test]
+    fn visibility_flags_decompose() {
+        // Observed on the wire: BY_SHIP | IN_SMOKE, a ship firing from smoke.
+        let flags = VisibilityFlags::new(65);
+        assert!(flags.is_detected());
+        assert_eq!(flags.flags().collect::<Vec<_>>(), vec![VisionFlag::Ship, VisionFlag::Smoke]);
+        assert_eq!(flags.to_string(), "BY_SHIP|IN_SMOKE");
+        assert_eq!(flags.unknown_bits(), 0);
+
+        assert_eq!(VisibilityFlags::default().to_string(), "INVISIBLE");
+        assert!(!VisibilityFlags::default().is_detected());
+
+        // BY_RECON | BY_MISC_PLANE | BY_SHIP, observed on a 15.1 replay.
+        let planes = VisibilityFlags::new(1281);
+        assert!(planes.by_any_plane());
+        assert!(!planes.by_xray());
+
+        // Spotter-only sources do not reveal the ship to the spotter's team.
+        assert!(!VisibilityFlags::new(VisionFlag::RlsPersonal.bit()).visible_for_team());
+        assert!(!VisibilityFlags::new(VisionFlag::Pinger.bit()).visible_for_team());
+        assert!(VisibilityFlags::new(VisionFlag::Rls.bit()).visible_for_team());
+
+        // A bit this table does not know is surfaced, not dropped.
+        let future = VisibilityFlags::new(1 | 1 << 20);
+        assert_eq!(future.unknown_bits(), 1 << 20);
+        assert_eq!(future.to_string(), "BY_SHIP|UNKNOWN(0x100000)");
+    }
+
+    #[test]
+    fn burning_flags_decompose() {
+        assert_eq!(BurningFlags::default().to_string(), "NONE");
+        assert!(!BurningFlags::default().is_any());
+
+        // Fire in sections 0 and 2, flooding in section 0.
+        let flags = BurningFlags::new(0b0001_0101);
+        assert_eq!(flags.fire_sections(), 0b0101);
+        assert_eq!(flags.fire_count(), 2);
+        assert_eq!(flags.flood_sections(), 0b0001, "flood bits report as section indices");
+        assert_eq!(flags.flood_count(), 1);
+        assert!(flags.is_burning() && flags.is_flooding());
+        assert!(!flags.has_acid() && !flags.has_wild_fire());
+        assert_eq!(flags.to_string(), "BURN(0b0101)|FLOOD(0b0001)");
+
+        // Fire and flooding occupy disjoint nibbles, so neither leaks into the other.
+        let flood_only = BurningFlags::new(0x00F0);
+        assert_eq!(flood_only.fire_count(), 0);
+        assert_eq!(flood_only.flood_count(), 4);
+
+        let exotic = BurningFlags::new(0x0300);
+        assert!(exotic.has_acid() && exotic.has_wild_fire());
+        assert!(!exotic.is_burning() && !exotic.is_flooding());
+        assert!(exotic.is_any());
+        assert_eq!(exotic.to_string(), "ACID|WILD_FIRE");
+
+        let future = BurningFlags::new(0x0001 | 0x8000);
+        assert_eq!(future.unknown_bits(), 0x8000);
+        assert_eq!(future.to_string(), "BURN(0b0001)|UNKNOWN(0x8000)");
+    }
+
+    #[test]
+    fn account_attrs_decompose() {
+        // Both values observed on real replays; they differ only in PREMIUM.
+        let premium = AccountAttrs::new(0x1_0000_1050);
+        assert_eq!(
+            premium.attrs().collect::<Vec<_>>(),
+            vec![AccountAttr::Rating, AccountAttr::Statistics, AccountAttr::Payments, AccountAttr::Premium]
+        );
+        assert!(premium.is_premium());
+        assert_eq!(premium.unknown_bits(), 0);
+        assert_eq!(premium.to_string(), "RATING|STATISTICS|PAYMENTS|PREMIUM");
+
+        let plain = AccountAttrs::new(0x1050);
+        assert!(!plain.is_premium());
+        assert_eq!(plain.raw(), 0x1050);
+
+        // IGR premium counts as premium even without the outright bit.
+        assert!(AccountAttrs::new(AccountAttr::IgrPremium.bit()).is_premium());
+
+        assert_eq!(AccountAttrs::default().to_string(), "NONE");
+
+        // Bits 16-20 are unassigned, so they surface rather than being dropped.
+        let future = AccountAttrs::new(AccountAttr::Clan.bit() | 1 << 16);
+        assert_eq!(future.unknown_bits(), 1 << 16);
+        assert_eq!(future.to_string(), "CLAN|UNKNOWN(0x10000)");
+    }
+
+    #[test]
+    fn every_documented_game_mode_id_round_trips() {
+        for mode in GameMode::ALL {
+            let back = GameMode::from_id(mode.id());
+            assert_eq!(back.and_then(|back| back.known().copied()), Some(mode), "{mode:?} did not round trip");
+        }
+    }
+
+    #[test]
+    fn the_id_table_matches_the_games_own_values() {
+        // Spot-checked against GAME_MODE in the deobfuscated shared_constants.
+        // The gaps at 3..=6 are the game's, not an omission here.
+        assert_eq!(GameMode::from_id(-1), None, "-1 is the game's id for no mode");
+        assert_eq!(GameMode::Standart.id(), 1);
+        assert_eq!(GameMode::Domination.id(), 7);
+        assert_eq!(GameMode::ArmsRace.id(), 15);
+        assert_eq!(GameMode::RespawnsSectors.id(), 31);
+        for gap in 3..=6 {
+            assert!(
+                GameMode::from_id(gap).is_some_and(|mode| mode.known().is_none()),
+                "{gap} is a gap in the game's table"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_id_degrades_rather_than_failing() {
+        // A future build can add a mode. It must survive as its raw id, not
+        // collapse onto a neighbouring variant.
+        match GameMode::from_id(9_001) {
+            Some(Recognized::Unknown(raw)) => assert_eq!(raw, 9_001),
+            other => panic!("got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tokens_are_unique_and_kebab_case() {
+        let mut seen = std::collections::BTreeSet::new();
+        for mode in GameMode::ALL {
+            let token = mode.as_token();
+            assert!(seen.insert(token), "{token} is offered by two modes");
+            assert!(
+                token.bytes().all(|b| b.is_ascii_lowercase() || b == b'-' || b.is_ascii_digit()),
+                "{token} is not kebab-case"
+            );
+        }
+    }
+
+    #[test]
+    fn all_carries_exactly_the_games_id_table() {
+        // Transcribed from GAME_MODE in the deobfuscated shared_constants. The
+        // gaps at 3..=6 are the game's. A changed or swapped id fails here.
+        let expected: [i32; 28] =
+            [0, 1, 2, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
+        let actual: Vec<i32> = GameMode::ALL.iter().map(|m| m.id()).collect();
+        assert_eq!(actual, expected.to_vec());
+    }
+
+    #[test]
+    fn every_mode_id_fits_the_wire_type() {
+        // `ReplayMeta.gameMode` is `u32` on the wire, so a mode whose id a `u32`
+        // cannot hold could never appear in an indexed row.
+        for mode in GameMode::ALL {
+            assert!(u32::try_from(mode.id()).is_ok(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn win_rate_bands_sit_on_their_floors() {
+        assert_eq!(PersonalRatingCategory::from_win_rate(0.0), PersonalRatingCategory::Bad);
+        assert_eq!(PersonalRatingCategory::from_win_rate(46.9), PersonalRatingCategory::Bad);
+        assert_eq!(PersonalRatingCategory::from_win_rate(47.0), PersonalRatingCategory::BelowAverage);
+        assert_eq!(PersonalRatingCategory::from_win_rate(49.9), PersonalRatingCategory::BelowAverage);
+        assert_eq!(PersonalRatingCategory::from_win_rate(50.0), PersonalRatingCategory::Average);
+        assert_eq!(PersonalRatingCategory::from_win_rate(52.0), PersonalRatingCategory::Good);
+        assert_eq!(PersonalRatingCategory::from_win_rate(54.0), PersonalRatingCategory::VeryGood);
+        assert_eq!(PersonalRatingCategory::from_win_rate(56.0), PersonalRatingCategory::Great);
+        assert_eq!(PersonalRatingCategory::from_win_rate(60.0), PersonalRatingCategory::Unicum);
+        assert_eq!(PersonalRatingCategory::from_win_rate(65.0), PersonalRatingCategory::SuperUnicum);
+        assert_eq!(PersonalRatingCategory::from_win_rate(100.0), PersonalRatingCategory::SuperUnicum);
+    }
+
+    #[test]
+    fn win_rate_floors_ascend_with_the_band_order() {
+        let floors: Vec<Option<f64>> =
+            PersonalRatingCategory::ALL.into_iter().map(PersonalRatingCategory::win_rate_floor).collect();
+        assert_eq!(floors[0], None);
+        for pair in floors[1..].windows(2) {
+            assert!(pair[0] < pair[1], "win-rate floors must ascend: {pair:?}");
+        }
+    }
+
+    #[test]
+    fn pr_category_boundaries() {
+        assert_eq!(PersonalRatingCategory::from_pr(0.0), PersonalRatingCategory::Bad);
+        assert_eq!(PersonalRatingCategory::from_pr(749.0), PersonalRatingCategory::Bad);
+        assert_eq!(PersonalRatingCategory::from_pr(750.0), PersonalRatingCategory::BelowAverage);
+        assert_eq!(PersonalRatingCategory::from_pr(1099.0), PersonalRatingCategory::BelowAverage);
+        assert_eq!(PersonalRatingCategory::from_pr(1100.0), PersonalRatingCategory::Average);
+        assert_eq!(PersonalRatingCategory::from_pr(1349.0), PersonalRatingCategory::Average);
+        assert_eq!(PersonalRatingCategory::from_pr(1350.0), PersonalRatingCategory::Good);
+        assert_eq!(PersonalRatingCategory::from_pr(1549.0), PersonalRatingCategory::Good);
+        assert_eq!(PersonalRatingCategory::from_pr(1550.0), PersonalRatingCategory::VeryGood);
+        assert_eq!(PersonalRatingCategory::from_pr(1749.0), PersonalRatingCategory::VeryGood);
+        assert_eq!(PersonalRatingCategory::from_pr(1750.0), PersonalRatingCategory::Great);
+        assert_eq!(PersonalRatingCategory::from_pr(2099.0), PersonalRatingCategory::Great);
+        assert_eq!(PersonalRatingCategory::from_pr(2100.0), PersonalRatingCategory::Unicum);
+        assert_eq!(PersonalRatingCategory::from_pr(2449.0), PersonalRatingCategory::Unicum);
+        assert_eq!(PersonalRatingCategory::from_pr(2450.0), PersonalRatingCategory::SuperUnicum);
+        assert_eq!(PersonalRatingCategory::from_pr(5000.0), PersonalRatingCategory::SuperUnicum);
+    }
+
+    #[test]
+    fn pr_category_names() {
+        assert_eq!(PersonalRatingCategory::Bad.name(), "Bad");
+        assert_eq!(PersonalRatingCategory::BelowAverage.name(), "Below Average");
+        assert_eq!(PersonalRatingCategory::Average.name(), "Average");
+        assert_eq!(PersonalRatingCategory::Good.name(), "Good");
+        assert_eq!(PersonalRatingCategory::VeryGood.name(), "Very Good");
+        assert_eq!(PersonalRatingCategory::Great.name(), "Great");
+        assert_eq!(PersonalRatingCategory::Unicum.name(), "Unicum");
+        assert_eq!(PersonalRatingCategory::SuperUnicum.name(), "Super Unicum");
+    }
+
+    #[test]
+    fn pr_category_ordering() {
+        for pair in PersonalRatingCategory::ALL.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} must sort below {:?}", pair[0], pair[1]);
+        }
+    }
+
+    #[test]
+    fn every_band_token_round_trips_and_accepts_the_run_together_spelling() {
+        for band in PersonalRatingCategory::ALL {
+            assert_eq!(PersonalRatingCategory::from_token(band.as_token()), Some(band));
+            assert_eq!(PersonalRatingCategory::from_token(&band.as_token().to_ascii_uppercase()), Some(band));
+            assert_eq!(PersonalRatingCategory::from_token(&band.as_token().replace('-', "")), Some(band));
+        }
+        assert_eq!(PersonalRatingCategory::from_token("superunicum"), Some(PersonalRatingCategory::SuperUnicum));
+        assert_eq!(PersonalRatingCategory::from_token("legendary"), None);
+    }
+
+    /// Each band's ceiling is the next band's floor, and the chain is closed at
+    /// both ends. A band whose ceiling drifted off the next band's floor would
+    /// leave a PR value belonging to no band or to two.
+    #[test]
+    fn the_bands_tile_the_pr_line_with_no_gap_and_no_overlap() {
+        assert_eq!(PersonalRatingCategory::Bad.floor(), None, "Bad must have no floor");
+        assert_eq!(PersonalRatingCategory::SuperUnicum.ceiling(), None, "SuperUnicum must have no ceiling");
+        for pair in PersonalRatingCategory::ALL.windows(2) {
+            let (lower, upper) = (pair[0], pair[1]);
+            assert_eq!(lower.ceiling(), upper.floor(), "{lower:?} does not meet {upper:?}");
+            let boundary = upper.floor().expect("only Bad has no floor");
+            assert_eq!(PersonalRatingCategory::from_pr(boundary), upper);
+            assert_eq!(PersonalRatingCategory::from_pr(boundary - 1.0), lower);
+        }
+    }
+
+    #[test]
+    fn player_id_round_trips_through_raw_and_from() {
+        let id = PlayerId::from(805405371i64);
+        assert_eq!(id.raw(), 805405371);
+        assert_eq!(PlayerId::from(id.raw()), id);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn player_id_round_trips_through_serde() {
+        let id = PlayerId::from(805405371i64);
+        let json = serde_json::to_string(&id).expect("PlayerId serializes");
+        assert_eq!(json, "805405371");
+        let back: PlayerId = serde_json::from_str(&json).expect("PlayerId deserializes");
+        assert_eq!(back, id);
     }
 }

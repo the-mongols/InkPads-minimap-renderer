@@ -273,8 +273,8 @@ pub struct KillFeedEntry {
     pub victim_color: [u8; 3],
     /// True if victim is self or ally
     pub victim_is_friendly: bool,
-    /// How the victim died
-    pub cause: Recognized<DeathCause>,
+    /// How the victim died (`None` when the game names no cause)
+    pub cause: Option<Recognized<DeathCause>>,
 }
 
 /// A single ribbon type with its accumulated count.

@@ -38,32 +38,128 @@ pub fn hash_bytes(data: &[u8]) -> String {
     full_hex[..HASH_LEN].to_string()
 }
 
+/// Compute the truncated SHA-256 hash of a file's contents.
+///
+/// Streams the file rather than reading it whole: content objects run to
+/// hundreds of megabytes, and auditing a store means doing this thousands of
+/// times.
+pub fn hash_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let full_hex = format!("{:x}", hasher.finalize());
+    Ok(full_hex[..HASH_LEN].to_string())
+}
+
+/// Validate that `hash` is a valid hex CAS key (at least 3 ASCII hex digits).
+pub fn is_valid_hash(hash: &str) -> bool {
+    hash.len() >= 3 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Safely join a relative sub-path from a manifest onto `base`, rejecting
+/// empty paths, `..`, root prefixes, or absolute components.
+pub fn safe_join_rel(base: &Path, rel: &str) -> Result<PathBuf, rootcause::Report> {
+    if rel.is_empty() {
+        bail!("manifest path cannot be empty");
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        bail!("manifest path '{rel}' must be relative");
+    }
+    let mut out = base.to_path_buf();
+    let mut has_normal = false;
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                out.push(part);
+                has_normal = true;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                bail!("manifest path '{rel}' contains disallowed component");
+            }
+        }
+    }
+    if !has_normal {
+        bail!("manifest path '{rel}' has no path components");
+    }
+    Ok(out)
+}
+
+/// Fallible version of [`cas_path`] that returns `None` if `hash` is malformed.
+pub fn try_cas_path(cas_root: &Path, hash: &str) -> Option<PathBuf> {
+    if !is_valid_hash(hash) {
+        return None;
+    }
+    Some(cas_root.join(&hash[..2]).join(&hash[2..]))
+}
+
 /// Returns the path within the CAS root for a given hash.
 /// Uses the first 2 hex characters as a fanout directory.
 /// e.g. `cas_root/ab/cdef1234567890ab1234`
 pub fn cas_path(cas_root: &Path, hash: &str) -> PathBuf {
-    cas_root.join(&hash[..2]).join(&hash[2..])
+    try_cas_path(cas_root, hash).unwrap_or_else(|| cas_root.join("_invalid").join(hash))
 }
 
 /// Whether a content object with the given hash is already stored.
 pub fn object_exists(cas_root: &Path, hash: &str) -> bool {
-    cas_path(cas_root, hash).exists()
+    try_cas_path(cas_root, hash).is_some_and(|p| p.exists())
 }
 
 /// Store data into the CAS. Returns the hash.
-/// Idempotent: skips writing if the hash file already exists.
+///
+/// Idempotent, and safe to call concurrently for the same content from several
+/// threads or processes. Builds share most of their objects, so two downloads
+/// running at once routinely reach this for the same hash; writing straight to
+/// the final path would let both write it at once and leave an interleaved file
+/// that [`object_exists`] then reports as present forever. Instead the bytes go
+/// to a uniquely-named temporary in the same directory and are renamed onto the
+/// final path, which is atomic within a directory on Windows and Unix alike: a
+/// concurrent reader sees either no file or a complete one.
 pub fn store(cas_root: &Path, data: &[u8]) -> Result<String, rootcause::Report> {
     let hash = hash_bytes(data);
     let path = cas_path(cas_root, &hash);
     if path.exists() {
         return Ok(hash);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .attach_with(|| format!("Failed to create CAS directory {}", parent.display()))?;
+    let Some(parent) = path.parent() else {
+        bail!("CAS object path {} has no parent directory", path.display());
+    };
+    std::fs::create_dir_all(parent).attach_with(|| format!("Failed to create CAS directory {}", parent.display()))?;
+
+    let temp_path = parent.join(temp_name(&hash));
+    std::fs::write(&temp_path, data).attach_with(|| format!("Failed to write CAS object {}", temp_path.display()))?;
+
+    // Losing the rename race is success: the destination is named after the
+    // content hash, so whatever got there first holds these exact bytes.
+    match std::fs::rename(&temp_path, &path) {
+        Ok(()) => Ok(hash),
+        Err(_) if path.exists() => {
+            let _ = std::fs::remove_file(&temp_path);
+            Ok(hash)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp_path);
+            Err(e).attach_with(|| format!("Failed to store CAS object {}", path.display()))?
+        }
     }
-    std::fs::write(&path, data).attach_with(|| format!("Failed to write CAS object {}", path.display()))?;
-    Ok(hash)
+}
+
+/// Name for a partially-written object, unique per writer so two threads or
+/// processes storing the same content never share a temporary.
+fn temp_name(hash: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!(".{}.{}.{}.tmp", &hash[2..], std::process::id(), ticket)
 }
 
 /// Create a symlink from `link_path` pointing to the CAS object.
@@ -72,7 +168,7 @@ pub fn store(cas_root: &Path, data: &[u8]) -> Result<String, rootcause::Report> 
 /// when created from WSL but consumed on Windows (or vice versa).
 /// Returns an error if the symlink cannot be created.
 pub fn link_file(cas_root: &Path, hash: &str, link_path: &Path) -> Result<(), rootcause::Report> {
-    let target = cas_path(cas_root, hash);
+    let target = try_cas_path(cas_root, hash).ok_or_else(|| report!("invalid CAS hash '{hash}'"))?;
     if let Some(parent) = link_path.parent() {
         std::fs::create_dir_all(parent)
             .attach_with(|| format!("Failed to create parent directory {}", parent.display()))?;
@@ -91,26 +187,39 @@ pub fn link_file(cas_root: &Path, hash: &str, link_path: &Path) -> Result<(), ro
     }
 
     if let Err(e) = try_symlink(&rel_target, link_path) {
-        #[cfg(target_os = "windows")]
-        if e.raw_os_error() == Some(1314) {
-            if std::fs::hard_link(&target, link_path).is_err() {
-                std::fs::copy(&target, link_path).attach_with(|| {
-                    format!(
-                        "Failed to copy CAS object {} to {}",
-                        target.display(),
-                        link_path.display()
-                    )
-                })?;
+        // On Windows without Developer Mode or SeCreateSymbolicLinkPrivilege (os error 1314),
+        // fall back to a hard link or file copy so offline extraction still succeeds.
+        if e.raw_os_error() == Some(1314) || target.exists() {
+            if std::fs::hard_link(&target, link_path).is_ok() {
+                return Ok(());
             }
-            return Ok(());
+            if std::fs::copy(&target, link_path).is_ok() {
+                return Ok(());
+            }
         }
-        bail!(
-            "Failed to create symlink {} -> {}: {e}",
-            link_path.display(),
-            rel_target.display()
-        );
+        Err::<(), _>(e).attach_with(|| {
+            format!("Failed to create symlink {} -> {}", link_path.display(), rel_target.display())
+        })?;
     }
     Ok(())
+}
+
+/// The content hash a link into the store points at, or `None` when the path is
+/// not a symlink aimed at a [`CAS_DIR`] object.
+///
+/// A link's target names the object the extraction stored for that path, which
+/// is the only record left when metadata never got the entry.
+pub fn link_target_hash(link_path: &Path) -> Option<String> {
+    let target = std::fs::read_link(link_path).ok()?;
+    let mut components = target.components().rev();
+    let name = components.next()?.as_os_str().to_str()?.to_string();
+    let fanout = components.next()?.as_os_str().to_str()?;
+    let store = components.next()?.as_os_str().to_str()?;
+    if store != CAS_DIR && store != LEGACY_CAS_DIR {
+        return None;
+    }
+    let hash = format!("{fanout}{name}");
+    (hash.len() == HASH_LEN && hash.chars().all(|c| c.is_ascii_hexdigit())).then_some(hash)
 }
 
 /// Compute a relative path from `from_dir` to `to_path`.
@@ -200,6 +309,26 @@ mod tests {
         assert_ne!(hash, hash_bytes(b"hello world!"));
     }
 
+    /// Streaming a file in chunks must agree with hashing its bytes in one go,
+    /// including across a buffer boundary.
+    #[test]
+    fn hashing_a_file_matches_hashing_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas_root = dir.path().join("common");
+
+        let data: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        let hash = store(&cas_root, &data).unwrap();
+
+        assert_eq!(hash_file(&cas_path(&cas_root, &hash)).unwrap(), hash_bytes(&data));
+    }
+
+    #[test]
+    fn hashing_a_missing_file_reports_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = hash_file(&dir.path().join("nothing")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
     #[test]
     fn store_and_retrieve() {
         let dir = tempfile::tempdir().unwrap();
@@ -215,6 +344,84 @@ mod tests {
         // Idempotent
         let hash2 = store(&cas_root, data).unwrap();
         assert_eq!(hash, hash2);
+    }
+
+    /// The hazard is not two writers producing wrong bytes -- they write
+    /// identical content, so interleaving them is invisible -- it is that a
+    /// direct write publishes the object at its final path progressively.
+    /// `object_exists` then reports it present from the first byte, a
+    /// concurrent `store` returns success on its fast path, and every reader
+    /// downstream (the CAS-backed VFS, `validate_cache`, the next build's
+    /// dedup check) can read a file that is not all there.
+    ///
+    /// So a reader is what asserts here, because a reader is what breaks, and
+    /// it samples the published length rather than reading the whole object:
+    /// an 8 MiB read is far too slow to land inside the window it is looking
+    /// for. Sampling the length catches it. Verified to fail against a direct
+    /// write, which tears on the order of ten times per run.
+    #[test]
+    fn an_object_is_never_visible_before_it_is_complete() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas_root = dir.path().join("common");
+
+        // Large enough that publishing it is not instantaneous, so a reader
+        // spinning alongside genuinely lands inside the write.
+        let data: Vec<u8> = (0..8 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let expected = hash_bytes(&data);
+        let expected_len = data.len() as u64;
+        let path = cas_path(&cas_root, &expected);
+
+        let torn = AtomicUsize::new(0);
+        let complete = AtomicUsize::new(0);
+        let done = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                let path = path.clone();
+                let (torn, complete, done) = (&torn, &complete, &done);
+                scope.spawn(move || {
+                    loop {
+                        // Read after sampling the flag, so the last pass always
+                        // sees the finished object and `complete` cannot be 0
+                        // just because the writer won the race.
+                        let finished = done.load(Ordering::Acquire);
+                        if let Ok(meta) = std::fs::metadata(&path) {
+                            if meta.len() == expected_len {
+                                complete.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                torn.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        if finished {
+                            break;
+                        }
+                    }
+                });
+            }
+
+            // Removed between rounds so the `path.exists()` fast path does not
+            // turn every round after the first into a no-op.
+            for _ in 0..8 {
+                let _ = std::fs::remove_file(&path);
+                store(&cas_root, &data).unwrap();
+            }
+            done.store(true, Ordering::Release);
+        });
+
+        assert!(complete.load(Ordering::Relaxed) > 0, "readers never saw the object at all, so nothing was checked");
+        assert_eq!(torn.load(Ordering::Relaxed), 0, "a reader saw the published object before all of it was there");
+
+        let stored = std::fs::read(&path).unwrap();
+        assert_eq!(hash_bytes(&stored), expected, "the stored object does not hash to its own name");
+
+        // No half-written temporaries left behind, and exactly one object.
+        let fanout = cas_root.join(&expected[..2]);
+        let entries: Vec<_> = std::fs::read_dir(&fanout).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(entries.len(), 1, "expected one object in the fanout directory, found {entries:?}");
     }
 
     #[test]
@@ -248,5 +455,23 @@ mod tests {
 
         assert!(cas_path(&cas_root, &hash_a).exists());
         assert!(!cas_path(&cas_root, &hash_b).exists());
+    }
+
+    #[test]
+    fn hash_validation_and_safe_join_reject_malformed_inputs() {
+        assert!(!is_valid_hash(""));
+        assert!(!is_valid_hash("ab"));
+        assert!(!is_valid_hash("zz1234"));
+        assert!(is_valid_hash("abcdef123456"));
+
+        let root = Path::new("/tmp/cas");
+        assert!(try_cas_path(root, "a").is_none());
+        assert!(!object_exists(root, "bad"));
+
+        assert!(safe_join_rel(root, "../escape").is_err());
+        assert!(safe_join_rel(root, "foo/../bar").is_err());
+        assert!(safe_join_rel(root, "").is_err());
+        assert!(safe_join_rel(root, "/abs/path").is_err());
+        assert_eq!(safe_join_rel(root, "15.10.0_12345").unwrap(), root.join("15.10.0_12345"));
     }
 }

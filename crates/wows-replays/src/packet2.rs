@@ -15,9 +15,9 @@ use std::collections::HashMap;
 use std::convert::TryInto;
 
 use crate::error::*;
+use crate::types::AccountAttrs;
 use crate::types::EntityId;
 use crate::types::GameClock;
-use crate::types::GameParamId;
 use crate::types::WeaponLockType;
 use crate::types::WeaponType;
 use wowsunpack::data::Version;
@@ -77,6 +77,11 @@ pub fn parse_rot3(i: &mut &[u8]) -> PResult<Rot3> {
     Ok(Rot3 { roll, pitch, yaw })
 }
 
+/// BigWorld spells "riding nothing" as entity id 0 on the wire.
+fn passenger_vehicle(raw: u32) -> Option<EntityId> {
+    (raw != 0).then(|| EntityId::from(raw))
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub struct PositionPacket {
     pub pid: EntityId,
@@ -119,7 +124,9 @@ pub struct EntityCreatePacket<'argtype> {
     pub spec_idx: usize,
     pub entity_type: &'argtype str,
     pub space_id: u32,
-    pub vehicle_id: GameParamId,
+    /// The entity this one is riding, in BigWorld's vehicle/passenger sense.
+    /// Always `None` in WoWs: the feature is unused, so the field is always 0.
+    pub vehicle_id: Option<EntityId>,
     pub position: Vec3,
     pub rotation: Rot3,
     pub state_length: u32,
@@ -149,9 +156,19 @@ pub struct BasePlayerCreatePacket<'argtype> {
     pub entity_id: EntityId,
     pub entity_type: &'argtype str,
     pub props: HashMap<&'argtype str, ArgValue<'argtype>>,
-    /// Trailing data after base properties (likely BigWorld component state)
+    /// BigWorld entity-component section, following the base properties inside
+    /// the same length-delimited blob. See [`CellPlayerCreatePacket::component_data`].
     #[serde(skip_serializing_if = "<[u8]>::is_empty")]
     pub component_data: Vec<u8>,
+}
+
+impl BasePlayerCreatePacket<'_> {
+    /// Entitlements and roles of the account that recorded this replay, from the
+    /// Avatar's `attrs` property. `None` on packets that carry no base properties
+    /// (the 0x26 stub, and every entity type other than Avatar).
+    pub fn account_attrs(&self) -> Option<AccountAttrs> {
+        self.props.get("attrs")?.as_u64().map(AccountAttrs::new)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -159,11 +176,21 @@ pub struct CellPlayerCreatePacket<'argtype> {
     pub entity_id: EntityId,
     pub entity_type: &'argtype str,
     pub space_id: u32,
-    pub vehicle_id: GameParamId,
+    /// The entity this one is riding, in BigWorld's vehicle/passenger sense.
+    /// Always `None` in WoWs: the feature is unused, so the field is always 0.
+    pub vehicle_id: Option<EntityId>,
     pub position: Vec3,
     pub rotation: Rot3,
     pub props: HashMap<&'argtype str, ArgValue<'argtype>>,
-    /// Trailing data after internal properties (likely BigWorld component state)
+    /// BigWorld entity-component section, following the internal properties.
+    ///
+    /// `PyEntity::initComponentsFromStream` reads a single byte here holding the
+    /// number of components declared for this entity type in `scripts/components.xml`
+    /// (via each `component_defs/*.def` `<ofEntity>` list), then streams each
+    /// component's attributes. Avatar declares `HotFixComponent` and
+    /// `DivisionsManagerComponentAvatar`, neither of which declares properties, so
+    /// in practice only the count byte is present. The section is absent entirely
+    /// when nothing remains in the blob, which is the case before ~0.9.
     #[serde(skip_serializing_if = "<[u8]>::is_empty")]
     pub component_data: Vec<u8>,
 }
@@ -177,7 +204,9 @@ pub struct EntityLeavePacket {
 pub struct EntityEnterPacket {
     pub entity_id: EntityId,
     pub space_id: u32,
-    pub vehicle_id: GameParamId,
+    /// The entity this one is riding, in BigWorld's vehicle/passenger sense.
+    /// Always `None` in WoWs: the feature is unused, so the field is always 0.
+    pub vehicle_id: Option<EntityId>,
 }
 
 #[derive(Debug, Serialize)]
@@ -302,8 +331,8 @@ pub struct OwnShipPacket {
 /// upstream client->cell `setWeaponLock` call, not here.
 #[derive(Debug, Serialize, Clone)]
 pub struct SetWeaponLockPacket {
-    /// Which weapon system this lock applies to.
-    pub weapon_type: Recognized<WeaponType, u32>,
+    /// Which weapon system this lock applies to; `None` for `NONE`.
+    pub weapon_type: Option<Recognized<WeaponType, u32>>,
     /// The lock mode (none / absolute point / relative point / target).
     pub lock_type: Recognized<WeaponLockType, u32>,
     /// Entity ID of the lock target. Meaningful only when `lock_type` is
@@ -415,11 +444,11 @@ pub struct Packet<'replay, 'argtype> {
     pub packet_type: PacketTypeId,
     pub clock: GameClock,
     pub payload: PacketType<'replay, 'argtype>,
-    pub raw: &'replay [u8],
+    pub raw: &'argtype [u8],
     /// Bytes remaining after the parser consumed data from the packet payload.
     /// Non-empty means the parser didn't consume the full packet.
     #[serde(skip_serializing_if = "<[u8]>::is_empty")]
-    pub leftover: &'replay [u8],
+    pub leftover: &'argtype [u8],
 }
 
 /// Packet type identifier from the BigWorld replay protocol.
@@ -752,11 +781,11 @@ impl<'argtype> Parser<'argtype> {
         self.diagnostics.borrow_mut().drain(..).collect()
     }
 
-    fn parse_entity_property_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'argtype>> {
+    fn parse_entity_property_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let entity_id = le_u32.parse_next(i)?;
         let prop_id = le_u32.parse_next(i)?;
         let payload_length = le_u32.parse_next(i)?;
-        let payload: &'a [u8] = take(payload_length as usize).parse_next(i)?;
+        let payload: &'argtype [u8] = take(payload_length as usize).parse_next(i)?;
 
         // Return structured errors rather than panicking. The caller's
         // parse_packet wraps any Err into an Invalid packet, but the error
@@ -784,12 +813,16 @@ impl<'argtype> Parser<'argtype> {
         })?;
 
         let consumed = payload.len() - pslice.len();
-        if let Some(d) = PayloadDiagnostic::for_leftover(
-            format!("EntityProperty::{}::{}", spec_entity.name, spec.name),
-            spec.prop_type.semantic_name().map(str::to_string),
-            payload.len(),
-            consumed,
-        ) {
+        // Leftover is the rare case; do not pay for the context strings on
+        // every packet.
+        if consumed < payload.len()
+            && let Some(d) = PayloadDiagnostic::for_leftover(
+                format!("EntityProperty::{}::{}", spec_entity.name, spec.name),
+                spec.prop_type.semantic_name().map(str::to_string),
+                payload.len(),
+                consumed,
+            )
+        {
             self.diagnostics.borrow_mut().push(d);
         }
 
@@ -800,11 +833,11 @@ impl<'argtype> Parser<'argtype> {
         }))
     }
 
-    fn parse_entity_method_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_entity_method_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let entity_id = le_u32.parse_next(i)?;
         let method_id = le_u32.parse_next(i)?;
         let payload_length = le_u32.parse_next(i)?;
-        let payload: &'a [u8] = take(payload_length as usize).parse_next(i)?;
+        let payload: &'argtype [u8] = take(payload_length as usize).parse_next(i)?;
         if !i.is_empty() {
             return Err(failure(ParseError::InvalidPacketData));
         }
@@ -831,7 +864,7 @@ impl<'argtype> Parser<'argtype> {
         // type). sort_size() reports INFINITY (0xffff) for any variable arg, so a
         // sum below that means the method is wholly fixed-size. Over-long payloads
         // are legitimate (methods can carry trailing data) and are not flagged.
-        let fixed_size: usize = spec.args.iter().map(|a| a.sort_size()).sum();
+        let fixed_size: usize = spec.args_fixed_size();
         if fixed_size < 0xffff && payload.len() < fixed_size {
             return Err(failure(ParseError::ExposedMethodMappingDrift {
                 method: spec.name.to_string(),
@@ -842,7 +875,7 @@ impl<'argtype> Parser<'argtype> {
             }));
         }
         let mut sub = payload;
-        let mut args = vec![];
+        let mut args = Vec::with_capacity(spec.args.len());
         for (idx, arg) in spec.args.iter().enumerate() {
             let pval = match arg.parse_value(&mut sub) {
                 Ok(x) => x,
@@ -862,28 +895,22 @@ impl<'argtype> Parser<'argtype> {
         Ok(PacketType::EntityMethod(EntityMethodPacket { entity_id: entity_id.into(), method: &spec.name, args }))
     }
 
-    fn parse_battle_results<'replay, 'b>(
-        &'b mut self,
-        i: &mut &'replay [u8],
-    ) -> PResult<PacketType<'replay, 'argtype>> {
+    fn parse_battle_results(&mut self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let len = le_u32.parse_next(i)?;
         // A mismatch here means the packet was not really battle-results in this
         // build's layout (packet-id mapping differs by version). Fail gracefully
         // rather than asserting so a single mis-mapped packet can't crash a batch.
         if len as usize != i.len() {
-            return Err(failure(ParseError::InvalidPacketData));
+            return Err(failure(ParseError::BattleResultsLengthMismatch { expected: len, remaining: i.len() }));
         }
-        let battle_results: &'replay [u8] = take(len as usize).parse_next(i)?;
+        let battle_results: &'argtype [u8] = take(len as usize).parse_next(i)?;
 
         let results = std::str::from_utf8(battle_results).map_err(|e| failure(ParseError::from(e)))?;
 
         Ok(PacketType::BattleResults(results))
     }
 
-    fn parse_nested_property_update<'replay, 'b>(
-        &'b mut self,
-        i: &mut &'replay [u8],
-    ) -> PResult<PacketType<'replay, 'argtype>> {
+    fn parse_nested_property_update(&mut self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let entity_id = le_u32.parse_next(i)?;
         let is_slice = le_u8.parse_next(i)?;
         let payload_size = le_u32.parse_next(i)?;
@@ -896,18 +923,22 @@ impl<'argtype> Parser<'argtype> {
             self.entities.get_mut(&entity_id).ok_or_else(|| failure(ParseError::UnknownEntity { entity_id }))?;
         let entity_type = entity.entity_type;
 
-        let spec = &self.specs[entity_type as usize - 1];
+        let spec = (entity_type as usize)
+            .checked_sub(1)
+            .and_then(|idx| self.specs.get(idx))
+            .ok_or_else(|| failure(ParseError::InvalidPacketData))?;
 
         if is_slice & 0xFE != 0 {
             return Err(failure(ParseError::InvalidPacketData));
         }
 
         let mut reader = crate::nested_property_path::BitReader::new(payload);
-        let cont = reader.read_u8(1);
+        let cont = reader.try_read_u8(1).ok_or_else(|| failure(ParseError::InvalidPacketData))?;
         if cont != 1 {
             return Err(failure(ParseError::InvalidPacketData));
         }
-        let prop_idx = reader.read_u8(spec.properties.len().next_power_of_two().trailing_zeros() as u8);
+        let prop_bits = spec.properties.len().next_power_of_two().trailing_zeros() as u8;
+        let prop_idx = reader.try_read_bits(prop_bits).ok_or_else(|| failure(ParseError::InvalidPacketData))?;
         // `prop_idx` is read with `next_power_of_two` bits, so it can name an index
         // past the spec's real property count on a corrupt or mis-specced packet;
         // bail gracefully instead of indexing `spec.properties` out of bounds.
@@ -921,8 +952,9 @@ impl<'argtype> Parser<'argtype> {
             // ribbons/buffs and only appears once the first one is earned). Grow
             // the property store with type-default values up to this index so the
             // update below applies, instead of dropping the packet.
-            for missing in entity.properties.len()..=prop_idx as usize {
-                let default = crate::nested_property_path::default_arg_value(&spec.properties[missing].prop_type);
+            let first_missing = entity.properties.len();
+            for missing in &spec.properties[first_missing..=prop_idx as usize] {
+                let default = crate::nested_property_path::default_arg_value(&missing.prop_type);
                 entity.properties.push(default);
             }
         }
@@ -941,30 +973,24 @@ impl<'argtype> Parser<'argtype> {
         }))
     }
 
-    fn parse_version_packet<'replay, 'b>(&'b self, i: &mut &'replay [u8]) -> PResult<PacketType<'replay, 'argtype>> {
+    fn parse_version_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let len = le_u32.parse_next(i)?;
         let data: &[u8] = take(len as usize).parse_next(i)?;
         let version = std::str::from_utf8(data).map_err(|e| failure(ParseError::from(e)))?;
         Ok(PacketType::Version(version.to_string()))
     }
 
-    fn parse_camera_mode_packet<'replay, 'b>(
-        &'b self,
-        i: &mut &'replay [u8],
-    ) -> PResult<PacketType<'replay, 'argtype>> {
+    fn parse_camera_mode_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let mode = le_u32.parse_next(i)?;
         Ok(PacketType::CameraMode(mode))
     }
 
-    fn parse_camera_freelook_packet<'replay, 'b>(
-        &'b self,
-        i: &mut &'replay [u8],
-    ) -> PResult<PacketType<'replay, 'argtype>> {
+    fn parse_camera_freelook_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let freelook = le_u8.parse_next(i)?;
         Ok(PacketType::CameraFreeLook(freelook))
     }
 
-    fn parse_position_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_position_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let pid = le_u32.parse_next(i)?;
         let space_id = le_u32.parse_next(i)?;
         let position = parse_vec3.parse_next(i)?;
@@ -982,7 +1008,7 @@ impl<'argtype> Parser<'argtype> {
         }))
     }
 
-    fn parse_player_orientation_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_player_orientation_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         if i.len() != 0x20 {
             return Err(failure(ParseError::InvalidPacketData));
         }
@@ -998,7 +1024,7 @@ impl<'argtype> Parser<'argtype> {
         }))
     }
 
-    fn parse_camera_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_camera_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         // Pre-~0.11 the packet is 56 bytes and omits the `unknown` f32 that sits
         // between `fov` and `position`; later builds added it (60 bytes total).
         // Detect by payload length so both layouts decode.
@@ -1022,7 +1048,7 @@ impl<'argtype> Parser<'argtype> {
         }))
     }
 
-    fn parse_entity_control_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_entity_control_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let entity_id = le_u32.parse_next(i)?;
         let is_controlled = le_u8.parse_next(i)?;
         Ok(PacketType::EntityControl(EntityControlPacket {
@@ -1031,7 +1057,7 @@ impl<'argtype> Parser<'argtype> {
         }))
     }
 
-    fn parse_non_volatile_position_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_non_volatile_position_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let entity_id = le_u32.parse_next(i)?;
         let space_id = le_u32.parse_next(i)?;
         let position = parse_vec3.parse_next(i)?;
@@ -1044,7 +1070,7 @@ impl<'argtype> Parser<'argtype> {
         }))
     }
 
-    fn parse_player_net_stats_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_player_net_stats_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let packed = le_u32.parse_next(i)?;
         let stats = RawPlayerNetStats::from_bytes(packed.to_le_bytes());
         Ok(PacketType::PlayerNetStats(PlayerNetStatsPacket {
@@ -1054,24 +1080,24 @@ impl<'argtype> Parser<'argtype> {
         }))
     }
 
-    fn parse_server_timestamp_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_server_timestamp_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         use winnow::binary::le_f64;
         let timestamp = le_f64.parse_next(i)?;
         Ok(PacketType::ServerTimestamp(ServerTimestampPacket { timestamp }))
     }
 
-    fn parse_server_tick_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_server_tick_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         use winnow::binary::le_f64;
         let tick_rate = le_f64.parse_next(i)?;
         Ok(PacketType::ServerTick(tick_rate))
     }
 
-    fn parse_own_ship_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_own_ship_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let entity_id = le_u32.parse_next(i)?;
         Ok(PacketType::OwnShip(OwnShipPacket { entity_id: entity_id.into() }))
     }
 
-    fn parse_set_weapon_lock_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_set_weapon_lock_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let weapon_type = le_u32.parse_next(i)?;
         let lock_type = le_u32.parse_next(i)?;
         let target_id = le_u32.parse_next(i)?;
@@ -1082,18 +1108,18 @@ impl<'argtype> Parser<'argtype> {
         }))
     }
 
-    fn parse_sub_controller_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_sub_controller_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let mode = le_i16.parse_next(i)?;
         Ok(PacketType::SubController(SubControllerPacket { mode }))
     }
 
-    fn parse_shot_tracking_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_shot_tracking_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let entity_id = le_u32.parse_next(i)?;
         let value = le_i64.parse_next(i)?;
         Ok(PacketType::ShotTracking(ShotTrackingPacket { entity_id: entity_id.into(), value }))
     }
 
-    fn parse_gun_marker_packet<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_gun_marker_packet(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let target_point = parse_vec3.parse_next(i)?;
         let diameter = le_f32.parse_next(i)?;
         let marker_position = parse_vec3.parse_next(i)?;
@@ -1111,12 +1137,16 @@ impl<'argtype> Parser<'argtype> {
         }))
     }
 
-    fn parse_unknown_packet<'a, 'b>(&'b self, i: &mut &'a [u8], payload_size: u32) -> PResult<PacketType<'a, 'b>> {
-        let contents: &'a [u8] = take(payload_size as usize).parse_next(i)?;
+    fn parse_unknown_packet(
+        &self,
+        i: &mut &'argtype [u8],
+        payload_size: u32,
+    ) -> PResult<PacketType<'argtype, 'argtype>> {
+        let contents: &'argtype [u8] = take(payload_size as usize).parse_next(i)?;
         Ok(PacketType::Unknown(contents))
     }
 
-    fn parse_base_player_create<'a, 'b>(&'b mut self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_base_player_create(&mut self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let entity_id = le_u32.parse_next(i)?;
         let entity_type = le_u16.parse_next(i)?;
         let spec = (entity_type as usize)
@@ -1124,11 +1154,18 @@ impl<'argtype> Parser<'argtype> {
             .and_then(|idx| self.specs.get(idx))
             .ok_or_else(|| failure(ParseError::EntityTypeOutOfBounds { entity_type, spec_count: self.specs.len() }))?;
 
+        // The base properties and the trailing component section share one
+        // length-delimited blob. Skipping this prefix silently shifts every base
+        // property four bytes early.
+        let data_len = le_u32.parse_next(i)?;
+        let data: &'argtype [u8] = take(data_len as usize).parse_next(i)?;
+        let mut sub = data;
+
         let mut props: HashMap<&str, _> = HashMap::new();
         let mut stored_props: Vec<_> = vec![];
         for prop_id in 0..spec.base_properties.len() {
             let spec = &spec.base_properties[prop_id];
-            let value = match spec.prop_type.parse_value(i) {
+            let value = match spec.prop_type.parse_value(&mut sub) {
                 Ok(x) => x,
                 Err(e) => {
                     return Err(failure(ParseError::RpcValueParseFailed {
@@ -1144,9 +1181,7 @@ impl<'argtype> Parser<'argtype> {
             props.insert(&spec.name, value);
         }
 
-        let component_data = i.to_vec();
-        // Consume remaining input
-        *i = &[];
+        let component_data = sub.to_vec();
 
         self.entities.insert(
             entity_id,
@@ -1164,11 +1199,11 @@ impl<'argtype> Parser<'argtype> {
         }))
     }
 
-    /// Parse a bare BasePlayerCreate (packet 0x26) that carries no inline base properties.
-    /// Unlike packet 0x0, this packet only has entity_id + entity_type + a small data blob
-    /// (typically 4 zero bytes). The entity receives its real property values later via
+    /// Parse a bare BasePlayerCreate (packet 0x26). Same layout as packet 0x0, but the
+    /// length-delimited blob is always empty, so the entity carries neither base
+    /// properties nor components. It receives its real property values later via
     /// property-update packets or gets superseded by a full BasePlayerCreate (packet 0x0).
-    fn parse_base_player_create_stub<'a, 'b>(&'b mut self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_base_player_create_stub(&mut self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let entity_id = le_u32.parse_next(i)?;
         let entity_type = le_u16.parse_next(i)?;
         let spec = (entity_type as usize)
@@ -1176,8 +1211,9 @@ impl<'argtype> Parser<'argtype> {
             .and_then(|idx| self.specs.get(idx))
             .ok_or_else(|| failure(ParseError::EntityTypeOutOfBounds { entity_type, spec_count: self.specs.len() }))?;
 
-        let component_data = i.to_vec();
-        *i = &[];
+        let data_len = le_u32.parse_next(i)?;
+        let component_data: &'argtype [u8] = take(data_len as usize).parse_next(i)?;
+        let component_data = component_data.to_vec();
 
         self.entities.insert(entity_id, Entity { entity_type, properties: vec![] });
         Ok(PacketType::BasePlayerCreate(BasePlayerCreatePacket {
@@ -1188,15 +1224,15 @@ impl<'argtype> Parser<'argtype> {
         }))
     }
 
-    fn parse_entity_create<'a, 'b>(&'b mut self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_entity_create(&mut self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let entity_id = le_u32.parse_next(i)?;
         let entity_type = le_u16.parse_next(i)?;
-        let vehicle_id = le_u32.parse_next(i)?;
         let space_id = le_u32.parse_next(i)?;
+        let vehicle_id = le_u32.parse_next(i)?;
         let position = parse_vec3.parse_next(i)?;
         let rotation = parse_rot3.parse_next(i)?;
         let state_length = le_u32.parse_next(i)?;
-        let state: &'a [u8] = take(i.len()).parse_next(i)?;
+        let state: &'argtype [u8] = take(i.len()).parse_next(i)?;
         if self.entities.contains_key(&entity_id) {
             //println!("DBG: Entity {} got created twice!", entity_id);
         }
@@ -1243,7 +1279,7 @@ impl<'argtype> Parser<'argtype> {
             spec_idx: entity_type as usize,
             entity_type: &entity_spec.name,
             space_id,
-            vehicle_id: vehicle_id.into(),
+            vehicle_id: passenger_vehicle(vehicle_id),
             position,
             rotation,
             state_length,
@@ -1251,7 +1287,7 @@ impl<'argtype> Parser<'argtype> {
         }))
     }
 
-    fn parse_cell_player_create<'a, 'b>(&'b mut self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_cell_player_create(&mut self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let entity_id = le_u32.parse_next(i)?;
         let space_id = le_u32.parse_next(i)?;
         // let _unknown = le_u16.parse_next(i)?;
@@ -1259,7 +1295,7 @@ impl<'argtype> Parser<'argtype> {
         let position = parse_vec3.parse_next(i)?;
         let rotation = parse_rot3.parse_next(i)?;
         let props_len = le_u32.parse_next(i)?;
-        let props_data: &'a [u8] = take(props_len as usize).parse_next(i)?;
+        let props_data: &'argtype [u8] = take(props_len as usize).parse_next(i)?;
 
         if !self.entities.contains_key(&entity_id) {
             return Err(failure(ParseError::UnknownEntity { entity_id }));
@@ -1280,12 +1316,18 @@ impl<'argtype> Parser<'argtype> {
             dirz,
             value.len()
         );*/
-        let entity_type = self.entities.get(&entity_id).unwrap().entity_type;
-        let spec = &self.specs[entity_type as usize - 1];
+        let entity_type = self
+            .entities
+            .get(&entity_id)
+            .ok_or_else(|| failure(ParseError::UnknownEntity { entity_id }))?
+            .entity_type;
+        let spec = (entity_type as usize)
+            .checked_sub(1)
+            .and_then(|idx| self.specs.get(idx))
+            .ok_or_else(|| failure(ParseError::InvalidPacketData))?;
 
         let mut sub = props_data;
         let mut props: HashMap<&str, _> = HashMap::new();
-        let mut stored_props: Vec<_> = vec![];
         for prop_id in 0..spec.internal_properties.len() {
             let spec = &spec.internal_properties[prop_id];
             let value = match spec.prop_type.parse_value(&mut sub) {
@@ -1300,7 +1342,6 @@ impl<'argtype> Parser<'argtype> {
                     }));
                 }
             };
-            stored_props.push(value.clone());
             props.insert(&spec.name, value);
         }
 
@@ -1309,7 +1350,7 @@ impl<'argtype> Parser<'argtype> {
         Ok(PacketType::CellPlayerCreate(CellPlayerCreatePacket {
             entity_id: entity_id.into(),
             entity_type: &spec.name,
-            vehicle_id: vehicle_id.into(),
+            vehicle_id: passenger_vehicle(vehicle_id),
             space_id,
             position,
             rotation,
@@ -1318,48 +1359,48 @@ impl<'argtype> Parser<'argtype> {
         }))
     }
 
-    fn parse_entity_leave<'a, 'b>(&'b self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_entity_leave(&self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let entity_id = le_u32.parse_next(i)?;
         Ok(PacketType::EntityLeave(EntityLeavePacket { entity_id: entity_id.into() }))
     }
 
-    fn parse_entity_enter<'a, 'b>(&'b mut self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_entity_enter(&mut self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let entity_id = le_u32.parse_next(i)?;
         let space_id = le_u32.parse_next(i)?;
         let vehicle_id = le_u32.parse_next(i)?;
         Ok(PacketType::EntityEnter(EntityEnterPacket {
             entity_id: entity_id.into(),
             space_id,
-            vehicle_id: vehicle_id.into(),
+            vehicle_id: passenger_vehicle(vehicle_id),
         }))
     }
 
-    fn parse_cruise_state<'a, 'b>(&'b mut self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_cruise_state(&mut self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let key = le_u32.parse_next(i)?;
         let value = le_i32.parse_next(i)?;
         Ok(PacketType::CruiseState(CruiseState { key, value }))
     }
 
-    fn parse_map_packet<'a, 'b>(&'b mut self, i: &mut &'a [u8]) -> PResult<PacketType<'a, 'b>> {
+    fn parse_map_packet(&mut self, i: &mut &'argtype [u8]) -> PResult<PacketType<'argtype, 'argtype>> {
         let space_id = le_u32.parse_next(i)?;
         let arena_id = le_i64.parse_next(i)?;
         let unknown1 = le_u32.parse_next(i)?;
         let unknown2 = le_u32.parse_next(i)?;
-        let blob: &'a [u8] = take(128usize).parse_next(i)?;
+        let blob: &'argtype [u8] = take(128usize).parse_next(i)?;
         let string_size = le_u32.parse_next(i)?;
-        let map_name: &'a [u8] = take(string_size as usize).parse_next(i)?;
+        let map_name: &'argtype [u8] = take(string_size as usize).parse_next(i)?;
         let map_name = std::str::from_utf8(map_name).map_err(|e| failure(ParseError::from(e)))?;
-        let matrix: &'a [u8] = take(4usize * 4 * 4).parse_next(i)?;
+        let matrix: &'argtype [u8] = take(4usize * 4 * 4).parse_next(i)?;
         let unknown = le_u8.parse_next(i)?;
         let packet = MapPacket { space_id, arena_id, unknown1, unknown2, blob, map_name, matrix, unknown };
         Ok(PacketType::Map(packet))
     }
 
-    fn parse_naked_packet<'a, 'b>(
-        &'b mut self,
+    fn parse_naked_packet(
+        &mut self,
         packet_type: PacketTypeId,
-        i: &mut &'a [u8],
-    ) -> PResult<PacketType<'a, 'b>> {
+        i: &mut &'argtype [u8],
+    ) -> PResult<PacketType<'argtype, 'argtype>> {
         /*
         PACKETS_MAPPING = {
             0x0: BasePlayerCreate,
@@ -1414,12 +1455,15 @@ impl<'argtype> Parser<'argtype> {
                 *i = &[];
                 PacketType::InitMarker
             }
-            PacketTypeId::Unknown(_) => self.parse_unknown_packet(i, (*i).len().try_into().unwrap())?,
+            PacketTypeId::Unknown(_) => {
+                let len = u32::try_from((*i).len()).map_err(|_| failure(ParseError::InvalidPacketData))?;
+                self.parse_unknown_packet(i, len)?
+            }
         };
         Ok(payload)
     }
 
-    pub fn parse_packet<'a, 'b>(&'b mut self, i: &mut &'a [u8]) -> PResult<Packet<'a, 'b>> {
+    pub fn parse_packet(&mut self, i: &mut &'argtype [u8]) -> PResult<Packet<'argtype, 'argtype>> {
         let packet_size = le_u32.parse_next(i)?;
         let raw_type = le_u32.parse_next(i)?;
         let packet_type = match &self.version {
@@ -1428,7 +1472,7 @@ impl<'argtype> Parser<'argtype> {
         };
         let raw_clock = le_f32.parse_next(i)?;
         let clock = GameClock(raw_clock);
-        let packet_data: &'a [u8] = take(packet_size as usize).parse_next(i)?;
+        let packet_data: &'argtype [u8] = take(packet_size as usize).parse_next(i)?;
         let raw = packet_data;
         let mut sub = packet_data;
         let (leftover, payload) = match self.parse_naked_packet(packet_type, &mut sub) {
@@ -1459,6 +1503,32 @@ mod tests {
 
     fn version(major: u32, minor: u32, patch: u32) -> Version {
         Version::base(major, minor, patch)
+    }
+
+    /// The value here is the one every modern replay carries for a premium
+    /// account; `0x1050` is the same account without premium.
+    #[test]
+    fn account_attrs_read_from_base_player_props() {
+        let mut props: HashMap<&str, ArgValue<'_>> = HashMap::new();
+        props.insert("attrs", ArgValue::Uint64(0x1_0000_1050));
+        let packet = BasePlayerCreatePacket {
+            entity_id: EntityId::from(1u32),
+            entity_type: "Avatar",
+            props,
+            component_data: vec![2],
+        };
+        let attrs = packet.account_attrs().expect("attrs is a base property of Avatar");
+        assert!(attrs.is_premium());
+        assert_eq!(attrs.to_string(), "RATING|STATISTICS|PAYMENTS|PREMIUM");
+
+        // The 0x26 stub carries an empty blob, so there is nothing to read.
+        let stub = BasePlayerCreatePacket {
+            entity_id: EntityId::from(1u32),
+            entity_type: "Account",
+            props: HashMap::new(),
+            component_data: Vec::new(),
+        };
+        assert_eq!(stub.account_attrs(), None);
     }
 
     /// The layout boundary is at 12.6.0: 12.5.0 and earlier use the legacy

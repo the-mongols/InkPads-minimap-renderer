@@ -29,6 +29,11 @@ fn r3o(v: Option<f32>) -> Option<f32> {
     v.map(r3)
 }
 
+/// A death cause as the digests print it; `None` when the game named no cause.
+fn cause_text<T: std::fmt::Debug>(cause: Option<&T>) -> String {
+    cause.map_or_else(|| "None".to_owned(), |cause| format!("{cause:?}"))
+}
+
 #[derive(Serialize)]
 struct PosEntry {
     id: u32,
@@ -47,7 +52,7 @@ struct MinimapEntry {
     y: f32,
     heading: f32,
     visible: bool,
-    visibility_flags: u32,
+    visibility_flags: Option<u32>,
     is_invisible: bool,
 }
 
@@ -55,14 +60,14 @@ struct MinimapEntry {
 struct VehicleEntry {
     id: u32,
     health: f32,
-    max_health: f32,
+    max_health: Option<f32>,
     is_alive: bool,
     is_invisible: bool,
-    visibility_flags: u32,
+    visibility_flags: Option<u32>,
     team_id: i8,
     owner: u32,
     selected_weapon: String,
-    ship_params_id: String,
+    ship_params_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -74,7 +79,7 @@ struct EntityKindEntry {
 #[derive(Serialize)]
 struct KillEntry {
     clock: f32,
-    killer: u32,
+    killer: Option<u32>,
     victim: u32,
     cause: String,
 }
@@ -94,7 +99,7 @@ struct ChatEntry {
 struct CapturePointEntry {
     index: usize,
     position: Option<(f32, f32, f32)>,
-    radius: f32,
+    radius: Option<f32>,
     control_point_type: String,
     team_id: i64,
     invader_team: i64,
@@ -162,7 +167,7 @@ struct PlayerEntry {
     name: String,
     entity_id: u32,
     team_id: i64,
-    meta_ship_id: i64,
+    player_id: Option<i64>,
     relation: String,
     is_bot: bool,
     vehicle_id: String,
@@ -206,6 +211,14 @@ struct ReportSnapshot {
     self_damage_stats: Vec<DamageStatEntry>,
     active_consumable_avatars: usize,
     active_consumable_total: usize,
+    /// Burn-bit transitions decoded for this build. A drop to zero on an older
+    /// build is the signature of `burningFlags` failing to decode, which reads
+    /// downstream as "nothing ever burned" rather than as missing data.
+    burn_state_changes: usize,
+    /// Vehicles the recording client actually observed, and the total number of
+    /// AOI windows across them.
+    presence_vehicles: usize,
+    presence_windows: usize,
 }
 
 fn make_world(
@@ -225,7 +238,7 @@ fn drive<G: ResourceLoader>(
     version: Version,
 ) {
     let mut parser = wows_replays::packet2::Parser::with_version(specs, version);
-    let mut remaining = &replay.packet_data[..];
+    let mut remaining = replay.packet_data();
     while !remaining.is_empty() {
         let packet = parser.parse_packet(&mut remaining).expect("packet parse");
         world.process(&packet);
@@ -258,7 +271,7 @@ fn report_snapshot(filename: &str) -> Option<ReportSnapshot> {
                 name: st.username().to_string(),
                 entity_id: st.entity_id().raw(),
                 team_id: st.team_id(),
-                meta_ship_id: st.meta_ship_id().raw(),
+                player_id: st.player_id().map(|id| id.raw()),
                 relation: format!("{:?}", p.relation()),
                 is_bot: p.is_bot(),
                 vehicle_id: format!("{:?}", p.vehicle().id()),
@@ -266,15 +279,20 @@ fn report_snapshot(filename: &str) -> Option<ReportSnapshot> {
             }
         })
         .collect();
-    players.sort_by(|a, b| (a.account_id, a.entity_id).cmp(&(b.account_id, b.entity_id)));
+    players.sort_by_key(|a| (a.account_id, a.entity_id));
 
     let mut frags: Vec<FragEntry> = report
         .frags()
         .iter()
         .map(|(killer, deaths)| {
             let st = killer.initial_state();
-            let mut victims: Vec<String> =
-                deaths.iter().map(|d| format!("{}@{:?}", d.killer().raw(), d.cause())).collect();
+            let mut victims: Vec<String> = deaths
+                .iter()
+                .map(|d| {
+                    let killer = d.killer().expect("frags are keyed by their killer");
+                    format!("{}@{}", killer.raw(), cause_text(d.cause()))
+                })
+                .collect();
             victims.sort();
             FragEntry { killer_account_id: st.db_id().raw(), killer_name: st.username().to_string(), victims }
         })
@@ -293,10 +311,10 @@ fn report_snapshot(filename: &str) -> Option<ReportSnapshot> {
             total: r3(e.total as f32),
         })
         .collect();
-    self_damage_stats
-        .sort_by(|a, b| (a.weapon.clone(), a.category.clone()).cmp(&(b.weapon.clone(), b.category.clone())));
+    self_damage_stats.sort_by_key(|a| (a.weapon.clone(), a.category.clone()));
 
     let active_consumable_total: usize = report.active_consumables().values().map(|v| v.len()).sum();
+    let presence_windows: usize = report.presence().windows.values().map(|w| w.len()).sum();
 
     Some(ReportSnapshot {
         arena_id: format!("{:?}", report.arena_id()),
@@ -319,6 +337,9 @@ fn report_snapshot(filename: &str) -> Option<ReportSnapshot> {
         self_damage_stats,
         active_consumable_avatars: report.active_consumables().len(),
         active_consumable_total,
+        burn_state_changes: report.burn_state_changes().len(),
+        presence_vehicles: report.presence().windows.len(),
+        presence_windows,
     })
 }
 
@@ -347,7 +368,7 @@ fn capture_point_entries(
         .map(|c| CapturePointEntry {
             index: c.index,
             position: c.position.map(|p| (r3(p.x), r3(p.y), r3(p.z))),
-            radius: r3(c.radius),
+            radius: c.radius.map(r3),
             control_point_type: format!("{:?}", c.control_point_type),
             team_id: c.team_id,
             invader_team: c.invader_team,
@@ -378,9 +399,9 @@ fn digest_snapshot(filename: &str) -> Digest {
             x: r3(t.pos.x),
             y: r3(t.pos.y),
             z: r3(t.pos.z),
-            yaw: r3(t.yaw.0),
-            pitch: r3(t.pitch.0),
-            roll: r3(t.roll.0),
+            yaw: r3(t.yaw.value()),
+            pitch: r3(t.pitch.value()),
+            roll: r3(t.roll.value()),
         })
         .collect();
     positions.sort_by_key(|e| e.id);
@@ -392,9 +413,9 @@ fn digest_snapshot(filename: &str) -> Digest {
             id: id.raw(),
             x: r3(m.pos.x),
             y: r3(m.pos.y),
-            heading: r3(m.heading.0),
+            heading: r3(m.heading.value()),
             visible: m.visible,
-            visibility_flags: m.visibility_flags.0,
+            visibility_flags: m.visibility_flags.map(|f| f.raw()),
             is_invisible: m.is_invisible,
         })
         .collect();
@@ -406,14 +427,14 @@ fn digest_snapshot(filename: &str) -> Digest {
         .map(|(id, vp)| VehicleEntry {
             id: id.raw(),
             health: r3(vp.health()),
-            max_health: r3(vp.max_health()),
+            max_health: vp.max_health().map(r3),
             is_alive: vp.is_alive(),
             is_invisible: vp.is_invisible(),
-            visibility_flags: vp.visibility_flags(),
+            visibility_flags: vp.visibility_flags().map(|f| f.raw()),
             team_id: vp.team_id(),
             owner: vp.owner(),
             selected_weapon: format!("{:?}", vp.selected_weapon()),
-            ship_params_id: format!("{:?}", vp.ship_config().ship_params_id()),
+            ship_params_id: vp.ship_config().ship_params_id().map(|id| format!("{id:?}")),
         })
         .collect();
     vehicles.sort_by_key(|e| e.id);
@@ -430,9 +451,9 @@ fn digest_snapshot(filename: &str) -> Digest {
         .iter()
         .map(|k| KillEntry {
             clock: r3(k.clock.0),
-            killer: k.killer.raw(),
+            killer: k.killer.map(|killer| killer.raw()),
             victim: k.victim.raw(),
-            cause: format!("{:?}", k.cause),
+            cause: cause_text(k.cause.as_ref()),
         })
         .collect();
 

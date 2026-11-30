@@ -8,8 +8,10 @@
 //! break both salvo matching and the produced shot_hits sequence.
 
 use bevy_ecs::entity::Entity;
+use bevy_ecs::query::With;
 use bevy_ecs::world::World;
 use wows_replays::analyzer::battle_controller::state::ResolvedShotHit;
+use wows_replays::analyzer::battle_controller::state::VictimPose;
 use wows_replays::analyzer::decoder::ArtillerySalvo;
 use wows_replays::analyzer::decoder::ShotHit;
 use wows_replays::analyzer::decoder::TorpedoData;
@@ -23,27 +25,53 @@ use wowsunpack::game_types::WorldPos;
 
 use crate::components::GameId;
 use crate::components::MinimapPlacement;
+use crate::components::ObservedVelocity;
 use crate::components::Projectile;
 use crate::components::ProjectileState;
 use crate::components::Transform3d;
+use crate::components::Vehicle;
+use crate::ids::IngestOptions;
 use crate::ids::ShotTracking;
+use crate::ids::SourceTeam;
 use crate::resources::ActiveShotOrder;
 use crate::resources::ActiveTorpedoOrder;
+use crate::resources::HitHistoryLog;
 use crate::resources::PlayerIndex;
+use crate::resources::SalvoEvent;
+use crate::resources::SalvoLog;
 use crate::resources::ShotHitLog;
+use crate::resources::SightingObserver;
+use crate::resources::TorpedoSighting;
+use crate::resources::TorpedoSightingLog;
+use crate::resources::VehicleFix;
 
 /// Spawn one `Projectile` entity per salvo and append to the ordered list.
 ///
-/// Gated on `Tracked`, mirroring BattleController's `track_shots` guard on the
-/// ArtilleryShots arm.
+/// Spawning is gated on `Tracked`, mirroring BattleController's `track_shots`
+/// guard on the ArtilleryShots arm.
+///
+/// When `options.record_salvo_history` is set, each salvo is also recorded in
+/// `SalvoLog` before the tracking gate, since that log is a record of what was
+/// fired rather than of what is in flight and needs no projectile entity.
 pub fn handle_artillery_shots(
     avatar_id: AvatarId,
     salvos: Vec<ArtillerySalvo>,
     clock: GameClock,
     world: &mut World,
-    tracking: ShotTracking,
+    options: &IngestOptions,
 ) {
-    if tracking != ShotTracking::Tracked {
+    if options.record_salvo_history {
+        let mut log = world.resource_mut::<SalvoLog>();
+        log.0.extend(salvos.iter().map(|salvo| SalvoEvent {
+            clock,
+            owner_id: salvo.owner_id,
+            params_id: salvo.params_id,
+            salvo_id: salvo.salvo_id,
+            first_shot: salvo.shots.first().map(|shot| shot.shot_id),
+            shots: salvo.shots.len() as u32,
+        }));
+    }
+    if options.shot_tracking != ShotTracking::Tracked {
         return;
     }
     for salvo in salvos {
@@ -52,7 +80,8 @@ pub fn handle_artillery_shots(
     }
 }
 
-/// Spawn one `Projectile` entity per torpedo and append to the ordered list.
+/// Spawn one `Projectile` entity per torpedo and append to the ordered list,
+/// and log the sighting with every vehicle's position.
 ///
 /// Not gated on shot tracking: BattleController always records torpedoes.
 pub fn handle_torpedoes_received(
@@ -60,7 +89,30 @@ pub fn handle_torpedoes_received(
     torpedoes: Vec<TorpedoData>,
     clock: GameClock,
     world: &mut World,
+    source_team: SourceTeam,
 ) {
+    let mut vehicles: Vec<VehicleFix> = world
+        .query_filtered::<(&GameId, &Transform3d, Option<&ObservedVelocity>), With<Vehicle>>()
+        .iter(world)
+        .map(|(id, transform, velocity)| VehicleFix {
+            entity_id: id.0,
+            position: transform.pos,
+            velocity: velocity.map(|v| v.0),
+            fixed_at: transform.last_updated,
+        })
+        .collect();
+    vehicles.sort_by_key(|fix| fix.entity_id);
+    let observer = match source_team.0 {
+        Some(team) => SightingObserver::Team(team),
+        None => SightingObserver::RecordingPlayer,
+    };
+    world.resource_mut::<TorpedoSightingLog>().0.push(TorpedoSighting {
+        clock,
+        observer,
+        torpedoes: torpedoes.clone(),
+        vehicles,
+    });
+
     for torpedo in torpedoes {
         let entity = world
             .spawn((Projectile, ProjectileState::Torpedo { torpedo, launched_at: clock, updated_at: clock, avatar_id }))
@@ -118,14 +170,17 @@ pub fn handle_torpedo_direction(
 /// never populated in that mode). Torpedo cleanup and salvo expiry still run, so
 /// active projectiles do not leak; under Untracked the active lists are empty
 /// anyway because the spawn arms that feed them are gated off.
+///
+/// When `options.record_hit_history` is set, each resolved hit is also pushed
+/// into `HitHistoryLog`, which (unlike `ShotHitLog`) is never cleared.
 pub fn handle_shot_kills(
     avatar_id: AvatarId,
     hits: Vec<ShotHit>,
     clock: GameClock,
     world: &mut World,
-    tracking: ShotTracking,
+    options: &IngestOptions,
 ) {
-    let record = tracking == ShotTracking::Tracked;
+    let record = options.shot_tracking == ShotTracking::Tracked;
 
     let self_ship_id =
         world.resource::<PlayerIndex>().0.iter().find(|(_, p)| p.relation().is_self()).map(|(eid, _)| *eid);
@@ -159,21 +214,20 @@ pub fn handle_shot_kills(
 
         let (salvo, fired_at) = match_active_salvo(world, hit.owner_id, hit.shot_id);
 
-        let victim_entity_id = resolve_victim(world, salvo.as_ref()).unwrap_or(self_ship_id);
+        let victim_entity_id = resolve_victim(world, hit.position).unwrap_or(self_ship_id);
 
-        let (victim_position, victim_yaw, victim_pitch, victim_roll) = victim_pose(world, victim_entity_id);
-
-        world.resource_mut::<ShotHitLog>().0.push(ResolvedShotHit {
+        let resolved = ResolvedShotHit {
             clock,
             hit,
             victim_entity_id,
             salvo,
             fired_at,
-            victim_position,
-            victim_yaw,
-            victim_pitch,
-            victim_roll,
-        });
+            victim_pose: victim_pose(world, victim_entity_id),
+        };
+        if options.record_hit_history {
+            world.resource_mut::<HitHistoryLog>().0.push(resolved.clone());
+        }
+        world.resource_mut::<ShotHitLog>().0.push(resolved);
     }
 
     expire_stale_salvos(world, clock);
@@ -229,45 +283,52 @@ fn match_active_salvo(
     (None, None)
 }
 
-/// Resolve the victim entity as the ship closest to the salvo's average target.
-/// Returns `None` when no salvo matched or the salvo has no shots, leaving the
-/// caller to fall back to the self ship.
-fn resolve_victim(world: &mut World, salvo: Option<&ArtillerySalvo>) -> Option<EntityId> {
-    let salvo = salvo?;
-    let n = salvo.shots.len() as f32;
-    if n < 1.0 {
-        return None;
-    }
-    let avg_target: WorldPos = salvo.shots.iter().map(|sh| sh.target).sum::<WorldPos>() / n;
-
+/// Resolve the victim entity as the ship whose last known position is closest in
+/// XZ to where this shell landed.
+///
+/// `receiveShotKills` names no victim, so this is a guess either way, but the
+/// impact position is the shell's own and the aim point is not: it is where the
+/// guns were laid when the salvo was fired, seconds of flight earlier, shared by
+/// every shell in the salvo. Resolving from it keyed a whole salvo to one ship,
+/// so a salvo straddling two ships recorded every shell against whichever of
+/// them the average happened to favour. Per-hit resolution from the impact
+/// removes that, and leaves the ordinary nearest-ship failures: the victim's
+/// position is its last known one rather than its position at impact, and a
+/// shell landing between two ships in a tight formation can sit nearer the one
+/// it missed.
+///
+/// `None` when no entity in the world carries a position to compare against,
+/// leaving the caller to fall back to the self ship.
+fn resolve_victim(world: &mut World, impact: WorldPos) -> Option<EntityId> {
     let mut q = world.query::<(&GameId, &Transform3d)>();
     q.iter(world)
         .min_by(|(_, a), (_, b)| {
-            let da = a.pos.distance_xz(&avg_target);
-            let db = b.pos.distance_xz(&avg_target);
+            let da = a.pos.distance_xz(&impact);
+            let db = b.pos.distance_xz(&impact);
             da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
         })
         .map(|(gid, _)| gid.0)
 }
 
-/// Get victim world position and orientation at impact, mirroring the original's
-/// preference for minimap-derived yaw with a Transform3d fallback.
-fn victim_pose(world: &mut World, victim: EntityId) -> (WorldPos, f32, f32, f32) {
-    let entity = world.resource::<crate::resources::EntityIndex>().get(victim);
-    let Some(entity) = entity else { return (WorldPos::default(), 0.0, 0.0, 0.0) };
-    let Ok(er) = world.get_entity(entity) else { return (WorldPos::default(), 0.0, 0.0, 0.0) };
-
-    let transform = er.get::<Transform3d>();
-    let position = transform.map(|t| t.pos).unwrap_or_default();
-    let (pitch, roll) = transform.map(|t| (t.pitch.0, t.roll.0)).unwrap_or((0.0, 0.0));
+/// Get the victim's world pose at impact, preferring minimap-derived yaw over
+/// the `Transform3d` yaw.
+///
+/// `None` for a victim with no `Transform3d`: `handle_entity_leave` strips it
+/// when a vehicle leaves the client's AOI while keeping `MinimapPlacement`, so
+/// a departed ship still has a live heading and no position at all. Reporting
+/// the pose as absent is the only honest answer there; a zero position reads
+/// as a ship at map centre and puts the impact hundreds of units off the hull.
+fn victim_pose(world: &mut World, victim: EntityId) -> Option<VictimPose> {
+    let entity = world.resource::<crate::resources::EntityIndex>().get(victim)?;
+    let er = world.get_entity(entity).ok()?;
+    let transform = er.get::<Transform3d>()?;
 
     let yaw = er
         .get::<MinimapPlacement>()
-        .map(|m| std::f32::consts::FRAC_PI_2 - m.heading.0.to_radians())
-        .or_else(|| transform.map(|t| t.yaw.0))
-        .unwrap_or(0.0);
+        .map(|m| std::f32::consts::FRAC_PI_2 - m.heading.to_radians().value())
+        .unwrap_or(transform.yaw.value());
 
-    (position, yaw, pitch, roll)
+    Some(VictimPose { position: transform.pos, yaw, pitch: transform.pitch.value(), roll: transform.roll.value() })
 }
 
 /// Drop salvos fired more than 30s before `clock`, mirroring the original's
@@ -295,5 +356,84 @@ fn salvo_fired_at(state: &ProjectileState) -> Option<GameClock> {
     match state {
         ProjectileState::Artillery { fired_at, .. } => Some(*fired_at),
         ProjectileState::Torpedo { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod victim_pose_tests {
+    use wows_replays::types::NormalizedPos;
+    use wowsunpack::game_types::Vec2;
+
+    use super::*;
+    use crate::components::MinimapPlacement;
+    use crate::components::Transform3d;
+    use crate::ingest::entities::handle_entity_leave;
+    use crate::resources::EntityIndex;
+    use crate::resources::PresenceLog;
+    use crate::units::Degrees;
+    use crate::units::Radians;
+
+    fn world_with_victim(id: EntityId) -> World {
+        let mut world = World::new();
+        world.insert_resource(EntityIndex::default());
+        world.insert_resource(PresenceLog::default());
+        let entity = world
+            .spawn((
+                GameId(id),
+                crate::components::Vehicle,
+                Transform3d {
+                    pos: WorldPos::new(120.0, 0.0, -40.0),
+                    yaw: Radians::from(0.5),
+                    pitch: Radians::from(0.1),
+                    roll: Radians::from(0.2),
+                    last_updated: GameClock(10.0),
+                },
+                MinimapPlacement {
+                    pos: NormalizedPos(Vec2::new(0.5, 0.5)),
+                    heading: Degrees::from(90.0),
+                    visible: true,
+                    visibility_flags: None,
+                    is_invisible: false,
+                    last_updated: GameClock(10.0),
+                },
+            ))
+            .id();
+        world.resource_mut::<EntityIndex>().insert(id, entity);
+        world
+    }
+
+    /// The live case: position and orientation come off the transform, yaw off
+    /// the minimap heading.
+    #[test]
+    fn a_tracked_victim_has_a_pose() {
+        let id = EntityId::from(5u32);
+        let mut world = world_with_victim(id);
+
+        let pose = victim_pose(&mut world, id).expect("a victim with a transform has a pose");
+        assert_eq!(pose.position, WorldPos::new(120.0, 0.0, -40.0));
+        assert_eq!(pose.pitch, 0.1);
+        assert_eq!(pose.roll, 0.2);
+        assert_eq!(pose.yaw, 0.0, "minimap heading of 90 degrees is a world yaw of 0");
+    }
+
+    /// `handle_entity_leave` strips `Transform3d` and keeps `MinimapPlacement`,
+    /// so a departed victim would otherwise pair a live yaw with an origin
+    /// position, which a section lookup cannot tell apart from a ship sitting
+    /// at map centre.
+    #[test]
+    fn a_departed_victim_has_no_pose() {
+        let id = EntityId::from(5u32);
+        let mut world = world_with_victim(id);
+
+        handle_entity_leave(id, GameClock(20.0), &mut world);
+
+        assert!(victim_pose(&mut world, id).is_none());
+    }
+
+    /// An id that never resolved to an entity has nothing to report either.
+    #[test]
+    fn an_unknown_victim_has_no_pose() {
+        let mut world = world_with_victim(EntityId::from(5u32));
+        assert!(victim_pose(&mut world, EntityId::from(404u32)).is_none());
     }
 }

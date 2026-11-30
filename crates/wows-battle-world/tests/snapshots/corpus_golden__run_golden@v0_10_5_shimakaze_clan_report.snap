@@ -3,7 +3,7 @@ source: crates/wows-battle-world/tests/corpus_golden.rs
 expression: report_snapshot(filename)
 ---
 arena_id: ArenaId(3016614854264728)
-version: "Version { major: 0, minor: 10, patch: 5, build: 4046169 }"
+version: "Version { major: 0, minor: 10, patch: 5, build: Some(4046169) }"
 map_name: spaces/18_NE_ice_islands
 game_mode: CvC_Domination
 game_type: Known(Clan)
@@ -19,114 +19,128 @@ players:
     name: Gobstoper
     entity_id: 795222
     team_id: 1
-    meta_ship_id: 269131667
+    player_id: 269131667
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4282267344)
+    division: A
   - account_id: 1002114231
     name: DamienLarkspur
     entity_id: 795218
     team_id: 1
-    meta_ship_id: 403409538
+    player_id: 403409538
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4282267344)
+    division: A
   - account_id: 1005391474
     name: Dadecoy11
     entity_id: 795220
     team_id: 1
-    meta_ship_id: 403322223
+    player_id: 403322223
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4074649392)
+    division: A
   - account_id: 1011962247
     name: TheJohnny_Tank
     entity_id: 795204
     team_id: 1
-    meta_ship_id: 269036288
+    player_id: 269036288
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(3338548944)
+    division: A
   - account_id: 1012033981
     name: BigDaddy061
     entity_id: 795210
     team_id: 0
-    meta_ship_id: 403455491
+    player_id: 403455491
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4282267344)
+    division: A
   - account_id: 1013032818
     name: infmaze
     entity_id: 795216
     team_id: 0
-    meta_ship_id: 269112811
+    player_id: 269112811
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3338548944)
+    division: A
   - account_id: 1015481238
     name: Crummy_One
     entity_id: 795224
     team_id: 0
-    meta_ship_id: 403328278
+    player_id: 403328278
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4282267344)
+    division: A
   - account_id: 1019244409
     name: Nimzaj
     entity_id: 795212
     team_id: 1
-    meta_ship_id: 403389799
+    player_id: 403389799
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4282267344)
+    division: A
   - account_id: 1030144936
     name: CPT_Benson
     entity_id: 795230
     team_id: 0
-    meta_ship_id: 403392991
+    player_id: 403392991
     relation: Relation(0)
     is_bot: false
     vehicle_id: GameParamId(3338548944)
+    division: A
   - account_id: 1032071847
     name: Papercannon
     entity_id: 795208
     team_id: 0
-    meta_ship_id: 403376738
+    player_id: 403376738
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4282267344)
+    division: A
   - account_id: 1034854963
     name: Knightow
     entity_id: 795206
     team_id: 0
-    meta_ship_id: 403416865
+    player_id: 403416865
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3338548944)
+    division: A
   - account_id: 1036245237
     name: k35_
     entity_id: 795226
     team_id: 1
-    meta_ship_id: 269070487
+    player_id: 269070487
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4282267344)
+    division: A
   - account_id: 1038206403
     name: _Miscreant_
     entity_id: 795228
     team_id: 1
-    meta_ship_id: 403512988
+    player_id: 403512988
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4282267344)
+    division: A
   - account_id: 1039874276
     name: hupking
     entity_id: 795214
     team_id: 0
-    meta_ship_id: 269062440
+    player_id: 269062440
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3338548944)
+    division: A
 frags:
   - killer_account_id: 1002114231
     killer_name: DamienLarkspur
@@ -364,3 +378,6 @@ self_damage_stats:
     total: 71301
 active_consumable_avatars: 14
 active_consumable_total: 36
+burn_state_changes: 26
+presence_vehicles: 14
+presence_windows: 29

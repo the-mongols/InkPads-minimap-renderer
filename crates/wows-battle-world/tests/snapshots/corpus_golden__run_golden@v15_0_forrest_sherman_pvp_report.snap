@@ -3,7 +3,7 @@ source: crates/wows-battle-world/tests/corpus_golden.rs
 expression: report_snapshot(filename)
 ---
 arena_id: ArenaId(1917429789318745)
-version: "Version { major: 15, minor: 0, patch: 0, build: 11791718 }"
+version: "Version { major: 15, minor: 0, patch: 0, build: Some(11791718) }"
 map_name: spaces/56_AngelWings
 game_mode: domination_3point_revised
 game_type: Known(Random)
@@ -19,194 +19,218 @@ players:
     name: FACTORCERO
     entity_id: 446473
     team_id: 0
-    meta_ship_id: 403071713
+    player_id: 403071713
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(3759585072)
+    division: ~
   - account_id: 1003924023
     name: mark_in_missouri
     entity_id: 446447
     team_id: 1
-    meta_ship_id: 402992433
+    player_id: 402992433
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4276041424)
+    division: ~
   - account_id: 1006155663
     name: Andor_exSigfrid
     entity_id: 446453
     team_id: 0
-    meta_ship_id: 402982456
+    player_id: 402982456
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4179572176)
+    division: ~
   - account_id: 1008099068
     name: JAFFA_KREE
     entity_id: 446483
     team_id: 1
-    meta_ship_id: 268668280
+    player_id: 268668280
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3759585072)
+    division: ~
   - account_id: 1009860148
     name: FirstSeaLord_F_Lebron
     entity_id: 446461
     team_id: 0
-    meta_ship_id: 403011649
+    player_id: 403011649
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(3760076496)
+    division: ~
   - account_id: 1012461954
     name: TrinityKing
     entity_id: 446465
     team_id: 0
-    meta_ship_id: 403018446
+    player_id: 403018446
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4276041424)
+    division: A
   - account_id: 1012767503
     name: HyperMapes
     entity_id: 446475
     team_id: 1
-    meta_ship_id: 402991330
+    player_id: 402991330
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4276041424)
+    division: ~
   - account_id: 1015459832
     name: HammerJE
     entity_id: 446443
     team_id: 0
-    meta_ship_id: 268649104
+    player_id: 268649104
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4273911792)
+    division: A
   - account_id: 1015621968
     name: QUIDPROQUOWINKWINK
     entity_id: 446451
     team_id: 1
-    meta_ship_id: 403114035
+    player_id: 403114035
     relation: Relation(0)
     is_bot: false
     vehicle_id: GameParamId(3655219184)
+    division: ~
   - account_id: 1019364925
     name: JckSparrow
     entity_id: 446441
     team_id: 1
-    meta_ship_id: 268529933
+    player_id: 268529933
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4179539728)
+    division: ~
   - account_id: 1023251540
     name: CarlosOrtiz_1994
     entity_id: 446479
     team_id: 0
-    meta_ship_id: 402682093
+    player_id: 402682093
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4179572688)
+    division: ~
   - account_id: 1023582759
     name: BubbaJoe1973
     entity_id: 446445
     team_id: 0
-    meta_ship_id: 403103261
+    player_id: 403103261
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4074714928)
+    division: ~
   - account_id: 1028409446
     name: Lostwages2
     entity_id: 446481
     team_id: 0
-    meta_ship_id: 402773486
+    player_id: 402773486
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4179506928)
+    division: ~
   - account_id: 1028425637
     name: Madlbad
     entity_id: 446463
     team_id: 0
-    meta_ship_id: 403006561
+    player_id: 403006561
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(3760109008)
+    division: ~
   - account_id: 1028644634
     name: Pancit808
     entity_id: 446457
     team_id: 0
-    meta_ship_id: 268612286
+    player_id: 268612286
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4276041424)
+    division: A
   - account_id: 1032293806
     name: devnull99
     entity_id: 446459
     team_id: 0
-    meta_ship_id: 268627008
+    player_id: 268627008
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(3539908400)
+    division: ~
   - account_id: 1033242394
     name: Golagor
     entity_id: 446439
     team_id: 0
-    meta_ship_id: 403012235
+    player_id: 403012235
     relation: Relation(2)
     is_bot: false
     vehicle_id: GameParamId(4273911792)
+    division: ~
   - account_id: 1035532182
     name: Ecanmap
     entity_id: 446469
     team_id: 1
-    meta_ship_id: 268591439
+    player_id: 268591439
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3539908592)
+    division: ~
   - account_id: 1037535347
     name: VISH4P
     entity_id: 446455
     team_id: 1
-    meta_ship_id: 268668347
+    player_id: 268668347
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4074649296)
+    division: ~
   - account_id: 1037836122
     name: SuperSoldier1913
     entity_id: 446449
     team_id: 1
-    meta_ship_id: 268626993
+    player_id: 268626993
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3539908400)
+    division: ~
   - account_id: 1037857905
     name: Grand_admiral0723
     entity_id: 446485
     team_id: 1
-    meta_ship_id: 403055358
+    player_id: 403055358
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3760141776)
+    division: ~
   - account_id: 1054460968
     name: Matagrengos
     entity_id: 446467
     team_id: 1
-    meta_ship_id: 403066831
+    player_id: 403066831
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4179572176)
+    division: ~
   - account_id: 1059372756
     name: Nevergetgood325
     entity_id: 446471
     team_id: 1
-    meta_ship_id: 402978511
+    player_id: 402978511
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(3330193392)
+    division: ~
   - account_id: 1064917245
     name: 700YellowRaptor
     entity_id: 446477
     team_id: 1
-    meta_ship_id: 402708073
+    player_id: 402708073
     relation: Relation(1)
     is_bot: false
     vehicle_id: GameParamId(4074715120)
+    division: ~
 frags:
   - killer_account_id: 1006155663
     killer_name: Andor_exSigfrid
@@ -434,3 +458,6 @@ self_damage_stats:
     total: 118835
 active_consumable_avatars: 23
 active_consumable_total: 98
+burn_state_changes: 83
+presence_vehicles: 24
+presence_windows: 107
