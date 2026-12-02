@@ -236,6 +236,36 @@ class TestRandomsAndClanTagIsolation(unittest.TestCase):
         self.assertIn("**Tournament Domination:** Northern Lights", t_res["info_line"])
         self.assertIn("**Victory:** [RAIN]", t_res["info_line"])
 
+    def test_classify_renderer_error_categorizes_version_and_vfs_markers(self):
+        title, color, msg = bot.classify_renderer_error(
+            "Error: EXTRACTED_VFS_MISSING: VFS directory / CAS dump not found: /data/15.11.0", 1
+        )
+        self.assertEqual(title, "Game Data Error")
+        self.assertEqual(color, 0xE74C3C)
+        self.assertIn("EXTRACTED_VFS_MISSING", msg)
+        self.assertIn("CAS dump not found", msg)
+
+        title, color, msg = bot.classify_renderer_error(
+            "Error: GAME_PARAMS_FAILED: Failed to parse content/GameParams.data", 1
+        )
+        self.assertEqual(title, "Game Data Error")
+        self.assertIn("GAME_PARAMS_FAILED", msg)
+
+        title, color, msg = bot.classify_renderer_error(
+            "Error: REPLAY_VERSION_NEWER: Replay build 13699633 is newer.", 1
+        )
+        self.assertEqual(title, "Unsupported Version")
+        self.assertEqual(color, 0xE67E22)
+        self.assertEqual(msg, "Replay build 13699633 is newer.")
+
+        title, _, msg = bot.classify_renderer_error("ArenaIdMismatch", 1)
+        self.assertEqual(title, "Render Failed")
+        self.assertIn("Arena ID mismatch", msg)
+
+        title, _, msg = bot.classify_renderer_error("unknown error", 2)
+        self.assertEqual(title, "Render Failed")
+        self.assertIn("exited with code 2", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

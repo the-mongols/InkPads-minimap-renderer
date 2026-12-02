@@ -783,14 +783,7 @@ async def process_tournament_render(message: discord.Message, callback_url: str,
             if returncode != 0:
                 err_text = stderr.decode('utf-8', errors='ignore')
                 logger.error(f"[{session_id}] Tournament render failed with code {returncode}: {err_text}")
-                if "ArenaIdMismatch" in err_text or "arena ID mismatch" in err_text:
-                    fail_msg = "Replays are not from the same match (Arena ID mismatch)."
-                elif "REPLAY_VERSION_NEWER" in err_text:
-                    fail_msg = "Replay version is newer than supported by the renderer."
-                elif "REPLAY_VERSION_OLDER" in err_text:
-                    fail_msg = "Replay version is older than supported by the renderer."
-                else:
-                    fail_msg = f"Renderer exited with code {returncode}."
+                _title, _color, fail_msg = classify_renderer_error(err_text, returncode)
                 await _notify_failure(fail_msg)
                 return
 
@@ -1657,6 +1650,68 @@ def resolve_render_embed_data(
         "e_clan": e_clan,
     }
 
+def _extract_tagged_error(err_text: str, marker: str) -> str:
+    """Extract the message following a structured marker tag from renderer stderr."""
+    if not err_text:
+        return ""
+    for line in err_text.splitlines():
+        if marker in line:
+            _, _, tail = line.partition(f"{marker}:")
+            msg = tail.strip()
+            if msg:
+                return msg
+    return ""
+
+
+def classify_renderer_error(err_text: str, returncode: int) -> tuple[str, int, str]:
+    """Map renderer stderr markers to (embed_title, embed_color, user_message)."""
+    err_text = err_text or ""
+    if "ArenaIdMismatch" in err_text or "arena ID mismatch" in err_text:
+        return (
+            "Render Failed",
+            0xE74C3C,
+            "Replays are not from the same match (Arena ID mismatch).",
+        )
+    for marker, default_msg in (
+        (
+            "REPLAY_VERSION_NEWER",
+            "This replay is from a newer version of World of Warships than what the renderer currently supports. The renderer is being updated to support this new build; please check back in a few days!",
+        ),
+        (
+            "REPLAY_VERSION_OLDER",
+            "This replay is from an older version of World of Warships which is no longer supported by the renderer.",
+        ),
+        (
+            "REPLAY_VERSION_UNSUPPORTED",
+            "This replay version is not supported by the renderer.",
+        ),
+    ):
+        if marker in err_text:
+            msg = _extract_tagged_error(err_text, marker)
+            return ("Unsupported Version", 0xE67E22, msg or default_msg)
+    for marker in (
+        "EXTRACTED_DIR_MISSING",
+        "EXTRACTED_DATA_NOT_FOUND",
+        "EXTRACTED_VFS_MISSING",
+        "ENTITY_SPECS_FAILED",
+        "GAME_PARAMS_MISSING",
+        "GAME_PARAMS_FAILED",
+        "GAME_DATA_LOAD_FAILED",
+    ):
+        if marker in err_text:
+            msg = _extract_tagged_error(err_text, marker)
+            return (
+                "Game Data Error",
+                0xE74C3C,
+                f"Game data / VFS load failed ({marker}): {msg}" if msg else f"Game data / VFS load failed ({marker}).",
+            )
+    return (
+        "Render Failed",
+        0xE74C3C,
+        f"Renderer exited with code {returncode}. Please verify the replay file.",
+    )
+
+
 def get_game_mode_display_name(match_group, game_type, scenario="", logic=""):
     group = str(match_group).strip().lower() if match_group else ""
     gtype = str(game_type).strip().lower() if game_type else ""
@@ -2265,38 +2320,12 @@ async def _render_impl(
             err_text = stderr.decode('utf-8', errors='ignore')
             logger.error(f"STDERR:\n{err_text}")
             
-            # Check for version mismatch markers in stderr
-            if "REPLAY_VERSION_NEWER" in err_text:
-                embed.title = "Unsupported Version"
-                embed.color = 0xE67E22 # Orange
-                # Extract the formatted message from the stderr report
-                lines = [l.strip() for l in err_text.splitlines() if "REPLAY_VERSION_NEWER" in l]
-                # Strip rootcause/anyhow error wrappers if present (e.g. "Error: REPLAY_VERSION_NEWER: ...")
-                clean_msg = lines[0] if lines else ""
-                if "REPLAY_VERSION_NEWER:" in clean_msg:
-                    clean_msg = clean_msg.split("REPLAY_VERSION_NEWER:", 1)[1].strip()
-                embed.description = clean_msg or "This replay is from a newer version of World of Warships than what the renderer currently supports. The renderer is being updated to support this new build; please check back in a few days!"
-            elif "REPLAY_VERSION_OLDER" in err_text:
-                embed.title = "Unsupported Version"
-                embed.color = 0xE67E22 # Orange
-                lines = [l.strip() for l in err_text.splitlines() if "REPLAY_VERSION_OLDER" in l]
-                clean_msg = lines[0] if lines else ""
-                if "REPLAY_VERSION_OLDER:" in clean_msg:
-                    clean_msg = clean_msg.split("REPLAY_VERSION_OLDER:", 1)[1].strip()
-                embed.description = clean_msg or "This replay is from an older version of World of Warships which is no longer supported by the renderer."
-            elif "REPLAY_VERSION_UNSUPPORTED" in err_text:
-                embed.title = "Unsupported Version"
-                embed.color = 0xE67E22 # Orange
-                lines = [l.strip() for l in err_text.splitlines() if "REPLAY_VERSION_UNSUPPORTED" in l]
-                clean_msg = lines[0] if lines else ""
-                if "REPLAY_VERSION_UNSUPPORTED:" in clean_msg:
-                    clean_msg = clean_msg.split("REPLAY_VERSION_UNSUPPORTED:", 1)[1].strip()
-                embed.description = clean_msg or "This replay version is not supported by the renderer."
-            else:
-                embed.title = "Render Failed"
-                embed.color = 0xE74C3C # Red
-                embed.description = "The render process encountered an error. Please verify the replay file."
-                
+            # Categorize renderer failure markers in stderr
+            embed_title, embed_color, embed_desc = classify_renderer_error(err_text, process.returncode)
+            embed.title = embed_title
+            embed.color = embed_color
+            embed.description = embed_desc
+
             await interaction.edit_original_response(embed=embed)
 
     except Exception as e:

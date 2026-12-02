@@ -162,6 +162,17 @@ When deploying pre-extracted game asset directories (`WOWS_EXTRACTED_DIR`) on Li
 - Ensure that extracted asset directory trees maintain standard Wargaming internal casing (e.g., `gui/dogTags/` or `gui/dogtags/`).
 - Player dog tag and emblem assets (`DT_Default.png`) are automatically looked up across standard path variants (`gui/dogTags/`, `gui/dog_tags/`, `gui/dogtags/`). If player emblems or dog tags fail to resolve on a Linux host, verify that the extraction tool did not alter folder or filename casing during extraction.
 
+### 8. Validating Extracted Data & `game_params.rkyv` Compatibility
+When using a custom export script (instead of `wows-data-mgr dump-renderer-data`) to populate `WOWS_EXTRACTED_DIR`:
+- Both CAS-format dumps (`metadata.toml` + shared `common/` store) and legacy `vfs/` dumps are supported.
+- Every build directory must include `scripts/entities.xml`, `scripts/entity_defs/`, and `content/GameParams.data` (in CAS or `vfs/`), along with `constants.json` and `translations/en/LC_MESSAGES/global.mo` if available.
+- If `game_params.rkyv` is missing or was written with an older cache format version after a renderer upgrade, `minimap_renderer` automatically falls back to parsing `content/GameParams.data` from the VFS (caching the rebuilt `.rkyv` in a writable temp override directory if the mount is read-only).
+- Run a preflight check across all builds before deploying or swapping extracted data:
+  ```bash
+  ./target/release/minimap_renderer --verify-extracted --extracted-dir ./game_data/extracted
+  ```
+  Pass `--recreate-game-params` alongside `--verify-extracted` to also rebuild any missing or stale `game_params.rkyv` caches in place.
+
 ## How to use in Discord
 Once the bot is running and invited to your server:
 1. Type `/render`.

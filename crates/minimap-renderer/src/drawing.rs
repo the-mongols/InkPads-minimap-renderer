@@ -2369,7 +2369,7 @@ impl RenderTarget for ImageTarget {
             DrawCommand::Plane { pos, icon_key, player_name, ship_name, .. } => {
                 let x = pos.x + x_off;
                 let y = pos.y + y_off;
-                let Some(icon) = self.plane_icons.get(icon_key) else {
+                let Some(icon) = resolve_plane_icon(&self.plane_icons, icon_key) else {
                     tracing::warn!(icon_key, "Missing plane icon, skipping");
                     return;
                 };
@@ -4618,6 +4618,46 @@ fn draw_kots_player_row(
     draw_line(pm, x as f32, (ry + row_h) as f32, (x + width) as f32, (ry + row_h) as f32, [45, 52, 65], 0.4, 1.0);
 }
 
+/// Look up a plane icon by key, falling back across generic consumable/species keys
+/// when an ammo-specific icon variant (e.g. `consumables/bomber_plane_drop_ally`)
+/// does not ship in the game assets.
+fn resolve_plane_icon<'a>(plane_icons: &'a HashMap<String, RgbaImage>, icon_key: &str) -> Option<&'a RgbaImage> {
+    if let Some(icon) = plane_icons.get(icon_key) {
+        return Some(icon);
+    }
+    let (dir, name) = icon_key.split_once('/')?;
+    let suffix = ["ally", "enemy", "own", "division", "teamkiller"]
+        .into_iter()
+        .find(|s| name.ends_with(&format!("_{s}")))?;
+
+    let candidates: &[&str] = if name.starts_with("bomber_") {
+        &["bomber", "bomber_he"]
+    } else if name.starts_with("fighter_") {
+        &["fighter", "fighter_he"]
+    } else if name.starts_with("skip_") {
+        &["skip_he", "bomber"]
+    } else if name.starts_with("torpedo_") {
+        &["torpedo_regular"]
+    } else {
+        &[]
+    };
+
+    for base in candidates {
+        if let Some(icon) = plane_icons.get(&format!("{dir}/{base}_{suffix}")) {
+            return Some(icon);
+        }
+    }
+    if dir != "consumables" {
+        return None;
+    }
+    for base in candidates {
+        if let Some(icon) = plane_icons.get(&format!("airsupport/{base}_{suffix}")) {
+            return Some(icon);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod cjk_tests {
     use super::*;
@@ -4686,5 +4726,29 @@ mod cjk_tests {
         // 3. Verify mixed CJK + Korean + Japanese string falls back per-character
         let (mixed_w, _) = text_size_fonts(&fonts, 18.0, "[中文] 가나다 あいう TOTAL");
         assert!(mixed_w > cjk_w);
+    }
+}
+
+#[cfg(test)]
+mod plane_icon_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_plane_icon_falls_back_for_consumable_bomber_variants() {
+        let mut icons = HashMap::new();
+        let bomber = RgbaImage::new(4, 4);
+        let fighter = RgbaImage::new(8, 8);
+        icons.insert("consumables/bomber_ally".to_string(), bomber);
+        icons.insert("consumables/fighter_enemy".to_string(), fighter);
+
+        assert_eq!(
+            resolve_plane_icon(&icons, "consumables/bomber_plane_drop_ally").map(|i| i.dimensions()),
+            Some((4, 4))
+        );
+        assert_eq!(
+            resolve_plane_icon(&icons, "consumables/fighter_enemy").map(|i| i.dimensions()),
+            Some((8, 8))
+        );
+        assert!(resolve_plane_icon(&icons, "consumables/bomber_plane_drop_enemy").is_none());
     }
 }
