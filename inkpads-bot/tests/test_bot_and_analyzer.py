@@ -96,6 +96,66 @@ class TestAnalyzerTimeouts(unittest.TestCase):
         fake_proc.kill.assert_called_once()
         fake_proc.wait.assert_called_once()
 
+    def test_resolve_ship_names_preserves_canonical_ship_id_and_consumables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            replay_path = Path(tmp) / "s36_test.wowsreplay"
+            header = {
+                "playerName": "CaptainTest",
+                "mapDisplayName": "North",
+                "dateTime": "08.12.2026 20:15:00",
+                "gameType": "ClanBattle",
+                "matchGroup": "clan",
+                "scenario": "Domination_Clan",
+                "vehicles": [
+                    {"id": 1001234567, "name": "CaptainTest", "relation": 0, "shipId": 4282267632}
+                ],
+            }
+            payload = json.dumps(header).encode("utf-8")
+            replay_path.write_bytes(b"\x12\x32\x34\x11" + struct.pack("<II", 1, len(payload)) + payload)
+
+            ra = analyzer.ReplayAnalyzer(str(replay_path))
+            ra.consumables_dict["4282267632"] = {"name": "PASC020_Des_Moines", "has_radar": True, "has_hydro": True}
+            ra.ships[500] = {
+                "name": "CaptainTest",
+                "team": 0,
+                "clan": "KITED",
+                "ship_id": 268855681,  # non-canonical session entity id
+                "spa_id": 1001234567,
+                "ship_name": "Unknown",
+                "ship_index": "",
+                "ship_class": "CA",
+                "has_radar": True,
+                "has_hydro": True,
+            }
+            ra._acct_to_eid[1001234567] = 500
+
+            fake_proc = mock.MagicMock()
+            fake_proc.communicate.return_value = (
+                json.dumps({
+                    "account_id": 1001234567,
+                    "ship_id": 4282267632,
+                    "ship_name": "Des Moines",
+                    "ship_index": "PASC020",
+                }) + "\n",
+                "",
+            )
+            with mock.patch("analyzer.subprocess.Popen", return_value=fake_proc):
+                ra._resolve_ship_names()
+
+            self.assertEqual(ra.ships[500]["ship_id"], 4282267632)
+            self.assertEqual(ra.ships[500]["ship_name"], "Des Moines")
+            self.assertTrue(ra.ships[500]["has_radar"])
+            self.assertTrue(ra.ships[500]["has_hydro"])
+
+            meta = ra.get_metadata()
+            self.assertEqual(meta["map"], "North")
+            self.assertEqual(meta["date_time"], "08.12.2026 20:15:00")
+            self.assertEqual(meta["game_type"], "ClanBattle")
+            self.assertEqual(meta["match_group"], "clan")
+            self.assertEqual(meta["player_stats"][0]["ship_id"], 4282267632)
+            self.assertTrue(meta["player_stats"][0]["has_radar"])
+            self.assertTrue(meta["player_stats"][0]["has_hydro"])
+
 
 class TestRandomsAndClanTagIsolation(unittest.TestCase):
     def test_get_team_clans_ignores_underscore_usernames_and_small_divs_by_default(self):

@@ -66,6 +66,10 @@ class ReplayAnalyzer:
         self.arena_id = None
         self.match_date = None
         self.player_name = None
+        self.map_name = None
+        self.game_type = None
+        self.match_group = None
+        self.scenario = None
         self.game_duration = 1200.0
 
         # Advantage Tracking
@@ -135,6 +139,10 @@ class ReplayAnalyzer:
                     meta = json.loads(meta_bytes.decode("utf-8", errors="ignore"))
                     
                     self.player_name = meta.get("playerName")
+                    self.map_name = meta.get("mapDisplayName") or meta.get("mapName")
+                    self.game_type = meta.get("gameType")
+                    self.match_group = meta.get("matchGroup")
+                    self.scenario = meta.get("scenario")
                     if "dateTime" in meta:
                         self.match_date = meta["dateTime"]
                     if "duration" in meta:
@@ -400,17 +408,34 @@ class ReplayAnalyzer:
                     ship_name = p.get("ship_name", "Unknown")
                     ship_index = p.get("ship_index", "")
                     ship_class = INDEX_CLASS_MAP.get(ship_index[3], "CA") if len(ship_index) > 3 else "CA"
-                    has_radar = p.get("has_radar", False)
-                    has_hydro = p.get("has_hydro", False)
+                    raw_ship_id = p.get("ship_id")
 
                     # Find the matching entity by account_id (spa_id)
                     eid = self._acct_to_eid.get(acct_id)
                     if eid is not None and eid in self.ships:
-                        self.ships[eid]["ship_name"] = ship_name
-                        self.ships[eid]["ship_index"] = ship_index
-                        self.ships[eid]["ship_class"] = ship_class
-                        self.ships[eid]["has_radar"] = has_radar
-                        self.ships[eid]["has_hydro"] = has_hydro
+                        ship_rec = self.ships[eid]
+                        if ship_name and ship_name != "Unknown":
+                            ship_rec["ship_name"] = ship_name
+                        if ship_index:
+                            ship_rec["ship_index"] = ship_index
+                        if ship_class:
+                            ship_rec["ship_class"] = ship_class
+
+                        # Capture canonical WG GameParamId (>= 3,000,000,000) and hydrate consumables
+                        if isinstance(raw_ship_id, int) and raw_ship_id >= 3_000_000_000:
+                            ship_rec["ship_id"] = raw_ship_id
+                            c_info = self.consumables_dict.get(str(raw_ship_id))
+                            if isinstance(c_info, dict):
+                                if c_info.get("has_radar"):
+                                    ship_rec["has_radar"] = True
+                                if c_info.get("has_hydro"):
+                                    ship_rec["has_hydro"] = True
+
+                        # Preserve already-hydrated radar/hydro flags unless explicitly reported true
+                        if "has_radar" in p and p.get("has_radar"):
+                            ship_rec["has_radar"] = True
+                        if "has_hydro" in p and p.get("has_hydro"):
+                            ship_rec["has_hydro"] = True
                 except Exception:
                     pass
         except subprocess.TimeoutExpired:
@@ -975,17 +1000,23 @@ class ReplayAnalyzer:
             extra_uwpa = self.player_uwpa_extra.get(eid, 0.0)
             total_uwpa = round(accrued_wpa + wpa_efficiency + spotting_wpa + potential_wpa + extra_uwpa, 2)
 
+            # Enforce canonical WG GameParamId (>= 3,000,000,000) for ship_id output
+            raw_sid = s.get("ship_id")
+            if not (isinstance(raw_sid, int) and raw_sid >= 3_000_000_000):
+                hdr_sid = self.header_vehicles_by_id.get(s.get("spa_id")) or self.header_vehicles_by_name.get(s.get("name"))
+                raw_sid = hdr_sid if (isinstance(hdr_sid, int) and hdr_sid >= 3_000_000_000) else None
+
             stats_summary.append({
                 "account_id": s.get("spa_id"),
                 "name": s["name"],
                 "clan": s["clan"],
                 "team": s["team"],
-                "ship_id": s.get("ship_id"),
+                "ship_id": raw_sid,
                 "ship_name": s.get("ship_name") or "Unknown",
                 "ship_index": s.get("ship_index") or "",
                 "ship_class": s_class,
-                "has_radar": s.get("has_radar", False),
-                "has_hydro": s.get("has_hydro", False),
+                "has_radar": bool(s.get("has_radar", False)),
+                "has_hydro": bool(s.get("has_hydro", False)),
                 "damage": dmg,
                 "received": rcv,
                 "spotting": st.get("spotting", 0),
@@ -999,7 +1030,12 @@ class ReplayAnalyzer:
             "friendly_clan": f_clan or "Unknown",
             "enemy_clan": e_clan or "Unknown",
             "match_title": f"[{f_clan or 'Unknown'}] vs [{e_clan or 'Unknown'}]",
+            "map": self.map_name,
             "match_date": self.match_date,
+            "date_time": self.match_date,
+            "game_type": self.game_type,
+            "match_group": self.match_group,
+            "scenario": self.scenario,
             "result": self.match_result,
             "arena_id": str(self.arena_id) if self.arena_id is not None else None,
             "league": l_info.get("league"),
