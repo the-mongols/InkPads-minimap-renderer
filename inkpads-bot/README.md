@@ -3,18 +3,28 @@
 A Discord bot to receive `.wowsreplay` files from users, and return high-quality single or dual-render video outputs utilizing the renderer and analysis engine.
 
 ## Features
-- **`/render`**: Upload a replay to generate a tactical MP4 video.
-- **`/invite`**: Get an ephemeral invite link to add the bot to another Discord server.
-- **Dual-Replay Sync**: Upload an opposing team replay from the same match to eliminate fog of war and generate a synchronized omniscient view.
+- **`/render`**: Upload a `.wowsreplay` file to generate a tactical MP4 minimap video.
+- **`/ping`**: Check bot responsiveness and gateway latency.
+- **`/invite`**: Get an ephemeral invite link to add the bot to another Discord server (optional).
+- **Dual-Replay Sync**: Upload an opposing team replay from the same match to eliminate fog of war and generate a synchronized view.
 - **Customizable**: Toggle ship movement trails and detection/weapon ranges.
-- **CPU/GPU Modes**: High-speed GPU encoding by default, with a CPU fallback for VPS environments.
+- **CPU/GPU Modes**: Hardware encoding by default, with software CPU encoding (`FORCE_CPU=true`) for VPS hosts without a GPU.
+- **Clan Battles Bridge (Optional)**: Non-blocking background forwarding of official Clan Battle replays from `/render` to InkPads.
+
+## Bot Module Layout
+- `bot.py`: Discord bot entrypoint, `/render`, `/ping`, `/invite`, and render queue semaphore.
+- `replay_meta.py`: Replay header parsing, WoWS build/version validation, formatting, and match classification.
+- `media_utils.py`: Subprocess timeout enforcement, FFmpeg size fallback, and stale temp cleanup.
+- `cb_bridge.py`: Optional non-blocking Clan Battles preflight + upload bridge.
+- `legacy_kots.py`: Isolated `LegacyKotsCog` for `wows-tournaments.com` render payloads (disabled by default).
+- `analyzer.py`: Replay telemetry/clan-tag extraction via `replayshark`.
 
 ## Setup Instructions
 
 ### 1. Requirements
-- **Python 3.8+**
+- **Python 3.9+**
 - **FFmpeg** (Must be in your system PATH/installed via package manager on VPS)
-- **World of Warships** installation (for game assets)
+- **World of Warships** installation or pre-extracted game data (`WOWS_EXTRACTED_DIR`)
 
 ### 2. Configuration
 1. Copy `.env.example` to `.env`.
@@ -22,17 +32,35 @@ A Discord bot to receive `.wowsreplay` files from users, and return high-quality
    - **`DISCORD_TOKEN`**: Your Discord bot token.
    - **`WOWS_PATH`**: Path to the World of Warships directory (for local rendering using the game assets).
    - **`WOWS_EXTRACTED_DIR`**: Optional. Path to the pre-extracted game asset directory. Useful for VPS environments with storage constraints to avoid mounting the full game directory.
+   - **`RENDERER_PATH`**: Optional. Explicit path to the `minimap_renderer` binary if not placed in the default locations.
    - **`RENDERER_FONT_PATH`**: Optional. Path to a custom `.ttf` font file to override the primary font face (e.g. `WarHeliosCondCBold.ttf`).
    - **`FORCE_CPU`**: Optional. Set to `true` to force software CPU encoding instead of GPU encoding. Essential for VPS hosts that lack a dedicated GPU. Note: Enabling this will automatically hide/disable the `cpu_mode` option in the `/render` slash command, as CPU encoding is forced globally.
    - **`RENDERER_CODEC`**: Optional. Override the video encoder codec (options: `h264`, `h265`, `av1`). Defaults to `h264` when `FORCE_CPU` is enabled, and `h265` otherwise.
+   - **`MAX_CONCURRENT_RENDERS`**: Optional. Maximum parallel render jobs (defaults to `1`).
+   - **`RENDERER_TIMEOUT_SEC`** / **`FFMPEG_TIMEOUT_SEC`**: Optional. Subprocess timeouts in seconds (defaults: `600` and `180`).
    - **`ENABLE_INKPADS_LAYOUT`**: Optional. Set to `true` to enable extended layout preset options (e.g. `C: InkPads`) in `/render` command choices. Defaults to `false`.
    - **`ENABLE_INVITE_COMMAND`**: Optional. Set to `false` to disable the `/invite` slash command. Defaults to `true`.
    - **`BOT_INVITE_URL`**: Optional. Override the auto-generated OAuth2 invite URL returned by `/invite`.
-   - **`TOURNAMENT_LISTEN_CHANNEL_ID`**: Optional. Discord Channel ID of the restricted hidden channel where `wows-tournaments.com` posts match render request payloads.
+   - **`DEV_GUILD_IDS`**: Optional. Comma-separated guild IDs for immediate guild-scoped command sync during development (skips global sync).
+   - **`ENABLE_CB_BRIDGE`**: Optional. Set to `true` to enable the non-blocking Clan Battles `/render` bridge to InkPads. Defaults to `false`.
+   - **`INKPADS_BRIDGE_URL`**: Base URL of the InkPads backend (e.g. `https://inkpads.pages.dev`). Required when `ENABLE_CB_BRIDGE=true`.
+   - **`INKPADS_BRIDGE_SECRET`**: Shared secret sent as `X-Bridge-Secret`. Required when `ENABLE_CB_BRIDGE=true`.
+   - **`CB_BRIDGE_TIMEOUT_SEC`**: Optional. Request timeout in seconds for the CB bridge (defaults to `10.0`).
+   - **`TOURNAMENT_LISTEN_CHANNEL_ID`**: Optional. Discord Channel ID(s) (comma-separated) where `wows-tournaments.com` posts match render request payloads. Leaving this unset keeps the legacy tournament listener and privileged `message_content` intent disabled.
+   - **`TOURNAMENT_ALLOWED_HOSTS`**: Optional. Comma-separated domain allowlist for tournament replay and callback URLs (SSRF protection).
 
-## WoWs-Tournaments Integration Workflow
+## Clan Battles Bridge (Optional)
 
-The bot features automated integration with `wows-tournaments.com` for processing automated match replay render requests.
+When `ENABLE_CB_BRIDGE=true` (with `INKPADS_BRIDGE_URL` and `INKPADS_BRIDGE_SECRET` configured), `/render` performs a background, best-effort handoff for official Clan Battles only:
+
+1. **Runs after Discord upload**: The `/render` video and embed are posted to Discord first; the bridge runs asynchronously in a background task so it never blocks the user or render queue.
+2. **Local filtering**: Non-Clan Battles (Randoms, Ranked, Co-op, Brawl, Operations, Training Rooms, intra-clan scrims, and tournaments) are dropped locally with zero network requests.
+3. **Header preflight**: Sends lightweight header metadata to `POST /api/worker/batch-preflight`. Duplicates, unresolved draws/incomplete matches, and prior-season replays are skipped without uploading the `.wowsreplay`.
+4. **Graceful failure**: Timeouts or InkPads HTTP errors are logged and ignored cleanly—Discord `/render` behavior is unaffected.
+
+## WoWs-Tournaments Integration Workflow (Dormant Unless Configured)
+
+The bot includes an isolated cog (`LegacyKotsCog` in `legacy_kots.py`) for `wows-tournaments.com` automated match replay render requests. It is **not loaded** and does **not** request the `message_content` intent unless `TOURNAMENT_LISTEN_CHANNEL_ID` (or `ALLOW_UNRESTRICTED_TOURNAMENT_LISTENER=true`) is set.
 
 ### Architecture Overview
 
@@ -70,7 +98,7 @@ The website posts a JSON payload (either formatted raw, enclosed in backticks, o
 ```
 
 ### 2. Processing Pipeline
-1. **Listener & Ingestion**: The `on_message` handler in `bot.py` filters messages targeting `TOURNAMENT_LISTEN_CHANNEL_ID`, cleans formatting wrappers, and extracts the payload.
+1. **Listener & Ingestion**: `LegacyKotsCog` in `legacy_kots.py` filters messages targeting `TOURNAMENT_LISTEN_CHANNEL_ID`, cleans formatting wrappers, and extracts the payload.
 2. **Replay Acquisition**: Downloads primary (`TA` / Green) and secondary (`TB` / Red) team replays asynchronously to temporary workspace storage.
 3. **Rendering**: Invokes the `minimap_renderer` CLI binary with dual-replay flags (`--red-replay`) to produce a unified match MP4 video.
 4. **Discord Publication**: Uploads the resulting MP4 video along with match metadata (map, game mode, date/time, opponent clan) to `targetChannelId`.
