@@ -327,5 +327,207 @@ class TestRandomsAndClanTagIsolation(unittest.TestCase):
         self.assertIn("exited with code 2", msg)
 
 
+class TestCbBridgeAndLegacyKotsIsolation(unittest.TestCase):
+    def test_is_eligible_clan_battle_filters_non_cb_scrims_and_kots(self):
+        import cb_bridge
+
+        self.assertTrue(
+            cb_bridge.is_eligible_clan_battle(
+                {"matchGroup": "clan", "gameType": "ClanBattle"},
+                friendly_clan="SQUAN",
+                enemy_clan="RAIN",
+            )
+        )
+        self.assertFalse(
+            cb_bridge.is_eligible_clan_battle(
+                {"matchGroup": "clan", "gameType": "ClanBattle"},
+                friendly_clan="SQUAN",
+                enemy_clan="SQUAN",
+            )
+        )
+        self.assertFalse(
+            cb_bridge.is_eligible_clan_battle(
+                {"matchGroup": "pvp", "gameType": "RandomBattle"},
+                friendly_clan="SQUAN",
+                enemy_clan="RAIN",
+            )
+        )
+        self.assertFalse(
+            cb_bridge.is_eligible_clan_battle(
+                {"matchGroup": "training", "gameType": "TrainingBattle", "scenario": "Tournament_Domination"},
+                friendly_clan="SQUAN",
+                enemy_clan="RAIN",
+            )
+        )
+
+    def test_direct_cb_bridge_skips_upload_on_duplicate_and_uploads_on_win_buffer(self):
+        import cb_bridge
+
+        header = {
+            "matchGroup": "clan",
+            "gameType": "ClanBattle",
+            "dateTime": "09.12.2026 20:15:00",
+            "mapDisplayName": "North",
+            "playerName": "CaptainTest",
+            "arenaUniqueID": "900100555",
+            "vehicles": [],
+        }
+
+        class _MockResp:
+            def __init__(self, status, payload):
+                self.status = status
+                self._payload = payload
+
+            async def json(self):
+                return self._payload
+
+            async def text(self):
+                return json.dumps(self._payload)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class _MockSession:
+            def __init__(self, responses):
+                self.calls = []
+                self._responses = list(responses)
+                self.closed = False
+
+            def post(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                return self._responses.pop(0)
+
+            async def close(self):
+                self.closed = True
+
+        # 1. Duplicate skip -> only preflight POST, 0 ingest POSTs
+        dup_session = _MockSession([
+            _MockResp(200, {"results": [{"client_id": "bot_s1", "action": "DUPLICATE_SKIP", "reason": "dup"}]})
+        ])
+        with mock.patch("cb_bridge._get_http_session", return_value=(dup_session, False)):
+            res_dup = asyncio.run(
+                cb_bridge.dispatch_direct_cb_bridge(
+                    client=None,
+                    bridge_url="https://inkpads.pages.dev",
+                    bridge_secret="sec",
+                    replay_bytes=b"dummy_bytes",
+                    replay_filename="match.wowsreplay",
+                    header=header,
+                    analyzer_inst=None,
+                    outcome="Victory",
+                    winner_name="[SQUAN]",
+                    friendly_clan="SQUAN",
+                    enemy_clan="RAIN",
+                    map_name="North",
+                    session_id="s1",
+                )
+            )
+        self.assertEqual(len(dup_session.calls), 1)
+        self.assertIn("/api/worker/batch-preflight", dup_session.calls[0][0])
+        self.assertFalse(res_dup["uploaded"])
+
+        # 2. WIN_TEMP_BUFFER -> preflight POST + ingest POST with X-Bridge-Secret
+        win_session = _MockSession([
+            _MockResp(200, {"results": [{"client_id": "bot_s2", "action": "WIN_TEMP_BUFFER", "upload_url": "/api/worker/batch-ingest", "arena_id": "900100555"}]}),
+            _MockResp(200, {"success": True, "type": "WIN_STATS_RECORDED_ZERO_GPU"}),
+        ])
+        with mock.patch("cb_bridge._get_http_session", return_value=(win_session, False)):
+            res_win = asyncio.run(
+                cb_bridge.dispatch_direct_cb_bridge(
+                    client=None,
+                    bridge_url="https://inkpads.pages.dev",
+                    bridge_secret="sec",
+                    replay_bytes=b"dummy_bytes",
+                    replay_filename="match.wowsreplay",
+                    header=header,
+                    analyzer_inst=None,
+                    outcome="Victory",
+                    winner_name="[SQUAN]",
+                    friendly_clan="SQUAN",
+                    enemy_clan="RAIN",
+                    map_name="North",
+                    session_id="s2",
+                )
+            )
+        self.assertEqual(len(win_session.calls), 2)
+        self.assertIn("/api/worker/batch-ingest", win_session.calls[1][0])
+        self.assertEqual(win_session.calls[1][1]["headers"]["X-Bridge-Secret"], "sec")
+        self.assertTrue(res_win["uploaded"])
+
+    def test_legacy_kots_disabled_by_default_on_bot_intents(self):
+        import legacy_kots
+
+        self.assertTrue(hasattr(legacy_kots, "LegacyKotsCog"))
+        if not bot.TOURNAMENT_LISTEN_CHANNEL_ID and not bot.ALLOW_UNRESTRICTED_TOURNAMENT_LISTENER:
+            self.assertFalse(bot.bot.intents.message_content)
+
+    def test_direct_cb_bridge_gracefully_drops_errors_and_handles_draw_probes(self):
+        import cb_bridge
+
+        header = {
+            "matchGroup": "clan",
+            "gameType": "ClanBattle",
+            "dateTime": "09.12.2026 20:15:00",
+            "mapDisplayName": "North",
+            "playerName": "CaptainTest",
+            "arenaUniqueID": "900100556",
+            "vehicles": [],
+        }
+
+        draw_probe = cb_bridge.build_preflight_probe(
+            header=header,
+            replay_filename="draw.wowsreplay",
+            friendly_clan="SQUAN",
+            enemy_clan="RAIN",
+            map_name="North",
+            outcome="Draw",
+            telemetry_dict=None,
+            session_id="s_draw",
+        )
+        self.assertEqual(draw_probe.get("result"), "DRAW")
+
+        unknown_probe = cb_bridge.build_preflight_probe(
+            header=header,
+            replay_filename="quit.wowsreplay",
+            friendly_clan="SQUAN",
+            enemy_clan="RAIN",
+            map_name="North",
+            outcome="",
+            telemetry_dict=None,
+            session_id="s_unk",
+        )
+        self.assertNotIn("result", unknown_probe)
+
+        class _FailingSession:
+            def post(self, url, **kwargs):
+                raise RuntimeError("InkPads offline")
+
+            async def close(self):
+                pass
+
+        with mock.patch("cb_bridge._get_http_session", return_value=(_FailingSession(), False)):
+            res_err = asyncio.run(
+                cb_bridge.dispatch_direct_cb_bridge(
+                    client=None,
+                    bridge_url="https://inkpads.pages.dev",
+                    bridge_secret="sec",
+                    replay_bytes=b"dummy_bytes",
+                    replay_filename="match.wowsreplay",
+                    header=header,
+                    analyzer_inst=None,
+                    outcome="Victory",
+                    winner_name="[SQUAN]",
+                    friendly_clan="SQUAN",
+                    enemy_clan="RAIN",
+                    map_name="North",
+                    session_id="s_err",
+                )
+            )
+        self.assertIsNone(res_err)
+
+
 if __name__ == "__main__":
     unittest.main()
