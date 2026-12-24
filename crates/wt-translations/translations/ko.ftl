@@ -353,6 +353,15 @@ ui-replay-consumable_charges_unlimited = { $used }회 사용 (무제한)
 ui-replay-consumable_header_remaining = 남음
 ui-replay-consumable_header_total = 합계
 ui-replay-consumable_charges_infinite = ∞
+ui-replay-consumable_sent_to = { $count ->
+    [1] 전달 대상: { $ship } ({ $player })
+   *[other] 전달 대상: { $ship } ({ $player }) x{ $count }
+}
+ui-replay-consumable_received_from = { $count ->
+    [1] { $consumable } - 보낸 함선: { $ship } ({ $player })
+   *[other] { $consumable } - 보낸 함선: { $ship } ({ $player }) x{ $count }
+}
+ui-replay-sections-supports_received = 받은 지원 소모품 ({ $total }):
 ui-replay-autoload_latest = 최신 리플레이 자동 로드
 ui-replay-autoload_latest_tooltip = 게임이 기록을 마치는 즉시 전투 열기
 ui-replay-anonymize_names = 플레이어 이름 익명화
@@ -426,6 +435,7 @@ ui-replay-timeline_kind_cap_contested = 점령 지역 교전
 ui-replay-timeline_kind_cap_flipped = 점령 지역 점령
 ui-replay-timeline_kind_cap_being_captured = 점령 지역 점령 중
 ui-replay-timeline_kind_radar = 레이더 사용
+ui-replay-timeline_kind_support_consumable = 지원 소모품
 ui-replay-timeline_kind_advantage = 우위 변화
 ui-replay-timeline_kind_disconnected = 접속 끊김
 
@@ -905,6 +915,30 @@ ui-renderer-advantage-strategic_threat = 전략적 위협
 ui-renderer-advantage-total = 합계
 ui-renderer-advantage-hp_incomplete = HP/함선 데이터 불완전. 점수 요인만 표시됨
 
+## ui.renderer.player_card
+ui-renderer-player_card-close = 닫기
+ui-renderer-pin-pin = 포커스 고정
+ui-renderer-pin-unpin = 포커스 고정 해제
+ui-renderer-player_card-empty = 이 플레이어에 대한 기록이 없습니다.
+ui-renderer-aim-target = { $ship } ({ $player }) 조준 중
+ui-renderer-aim-no_target = 조준점 근처에 함선이 없습니다
+ui-renderer-aim-locked = 고정됨
+ui-renderer-aim-estimated = 조준점으로 추정
+ui-renderer-aim-distance = 조준점까지 { $km } km
+ui-renderer-player_event-consumable = { $consumable } 사용
+ui-renderer-player_event-support_sent = { $ship } ({ $player })에게 { $consumable } 전송
+ui-renderer-player_event-support_received = { $ship } ({ $player })에게서 { $consumable } 수신
+ui-renderer-support-from = { $ship } ({ $player })에게서
+ui-renderer-support-remaining = { $seconds }초 남음
+ui-renderer-support-no_limit = 시간 제한 없음
+ui-renderer-player_event-kill = { $ship } ({ $player }) 격침
+ui-renderer-player_event-death = { $ship } ({ $player })에게 격침됨
+ui-renderer-player_event-death_unattributed = 격침됨
+ui-renderer-player_event-heavy_damage = HP { $hp } 손실 ({ $percent }%)
+ui-renderer-player_event-health_left = 남은 HP { $left } / { $max }
+ui-renderer-player_event-cap_entered = { $cap } 진입
+ui-renderer-player_event-cap_captured = { $cap } 점령
+
 ## ui.renderer.context
 ui-renderer-context-show_trail = 경로 표시
 ui-renderer-context-disable_other_trails = 다른 모든 경로 비활성화
@@ -920,6 +954,7 @@ ui-renderer-context-disable_all = 모두 비활성화
 ui-renderer-context-disable_other_ranges = 다른 모든 사거리 비활성화
 ui-renderer-context-enable_all_ranges = 모든 함선 사거리 활성화
 ui-renderer-context-realtime_armor = 실시간 장갑 표시
+ui-renderer-context-show_events = 이벤트 표시
 
 ## ui.renderer.controls
 ui-renderer-controls-jump_to_start = 처음으로 이동
@@ -956,6 +991,7 @@ ui-renderer-settings-chat_label = 채팅
 ui-renderer-settings-kill_feed = 격침 피드
 ui-renderer-settings-score_label = 점수
 ui-renderer-settings-score_timers = 점수 타이머
+ui-renderer-settings-animations = 애니메이션
 ui-renderer-settings-team_advantage = 팀 우위
 ui-renderer-settings-team_rosters = 팀 명단
 ui-renderer-settings-stats_panel = 통계 패널
@@ -1103,8 +1139,6 @@ ui-armor-angle_bad = 45도 초과
 ui-armor-trajectory_ship = 함선:
 ui-armor-trajectory_select_ship = 함선 선택
 ui-armor-trajectory_ship_tooltip = 탄도 포탄을 제공할 함선 선택
-ui-armor-trajectory_add_ship = 발사 함선 추가
-ui-armor-trajectory_add_ship_tooltip = 관통 확인을 열어 함선 검색 및 추가
 ui-armor-trajectory_shell = 포탄:
 ui-armor-trajectory_select_shell = 포탄 선택
 ui-armor-trajectory_shell_tooltip = 탄도 계산에 사용할 포탄 선택
@@ -1256,6 +1290,10 @@ advantage-absolute = 절대적
 advantage-strong = 강력
 advantage-moderate = 보통
 advantage-weak = 약함
+renderer-roster-allies = 아군
+renderer-roster-enemies = 적군
+renderer-roster-alive = 생존 { $alive } / { $total }
+renderer-roster-ping = 핑 { $hits }
 
 ## ui.search
 ui-search-edit_value = 값 편집
@@ -1586,6 +1624,8 @@ ui-replay-renderer-pause = 일시 정지
 
 ## ui.renderer.annotations
 ui-renderer-annotations-title = 그리기 도구
+ui-renderer-annotations-pin = 그리기 도구 고정
+ui-renderer-annotations-unpin = 그리기 도구 고정 해제
 ui-renderer-annotations-undo = 실행 취소
 ui-renderer-annotations-redo = 다시 실행
 ui-renderer-annotations-ship_hint = 함선 찾기

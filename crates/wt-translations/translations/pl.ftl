@@ -382,6 +382,15 @@ ui-replay-consumable_charges_unlimited = użyto { $used } (nieograniczona liczba
 ui-replay-consumable_header_remaining = Pozostało
 ui-replay-consumable_header_total = Łącznie
 ui-replay-consumable_charges_infinite = ∞
+ui-replay-consumable_sent_to = { $count ->
+    [1] Wysłano do { $ship } ({ $player })
+   *[other] Wysłano do { $ship } ({ $player }) x{ $count }
+}
+ui-replay-consumable_received_from = { $count ->
+    [1] { $consumable } od { $ship } ({ $player })
+   *[other] { $consumable } od { $ship } ({ $player }) x{ $count }
+}
+ui-replay-sections-supports_received = Otrzymany sprzęt wsparcia ({ $total }):
 ui-replay-autoload_latest = Automatycznie wczytuj najnowszą powtórkę
 ui-replay-autoload_latest_tooltip = Otwórz mecz, gdy tylko gra skończy go zapisywać
 ui-replay-anonymize_names = Anonimizuj nazwy graczy
@@ -460,6 +469,7 @@ ui-replay-timeline_kind_cap_contested = Punkt sporny
 ui-replay-timeline_kind_cap_flipped = Punkt zdobyty
 ui-replay-timeline_kind_cap_being_captured = Punkt zdobywany
 ui-replay-timeline_kind_radar = Użycie radaru
+ui-replay-timeline_kind_support_consumable = Wyposażenie wsparcia
 ui-replay-timeline_kind_advantage = Zmiana przewagi
 ui-replay-timeline_kind_disconnected = Rozłączenie
 
@@ -1085,6 +1095,30 @@ ui-renderer-advantage-strategic_threat = Zagrożenie strategiczne
 ui-renderer-advantage-total = Łącznie
 ui-renderer-advantage-hp_incomplete = Dane HP/okrętów niekompletne. Pokazano tylko czynniki punktowe
 
+## ui.renderer.player_card
+ui-renderer-player_card-close = Zamknij
+ui-renderer-pin-pin = Przypnij fokus
+ui-renderer-pin-unpin = Odepnij fokus
+ui-renderer-player_card-empty = Brak zapisanych zdarzeń dla tego gracza.
+ui-renderer-aim-target = Celuje w { $ship } ({ $player })
+ui-renderer-aim-no_target = Brak okrętu w pobliżu punktu celowania
+ui-renderer-aim-locked = Namierzony
+ui-renderer-aim-estimated = Oszacowano z punktu celowania
+ui-renderer-aim-distance = Punkt celowania { $km } km dalej
+ui-renderer-player_event-consumable = Użyto: { $consumable }
+ui-renderer-player_event-support_sent = Wysłano { $consumable } do { $ship } ({ $player })
+ui-renderer-player_event-support_received = Otrzymano { $consumable } od { $ship } ({ $player })
+ui-renderer-support-from = od { $ship } ({ $player })
+ui-renderer-support-remaining = pozostało { $seconds } s
+ui-renderer-support-no_limit = Bez limitu czasu
+ui-renderer-player_event-kill = Zniszczono { $ship } ({ $player })
+ui-renderer-player_event-death = Zniszczony przez { $ship } ({ $player })
+ui-renderer-player_event-death_unattributed = Zniszczony
+ui-renderer-player_event-heavy_damage = Utracono { $hp } PW ({ $percent }%)
+ui-renderer-player_event-health_left = Pozostało { $left } / { $max } PW
+ui-renderer-player_event-cap_entered = Wpłynął do { $cap }
+ui-renderer-player_event-cap_captured = Zdobył { $cap }
+
 ## ui.renderer.context
 ui-renderer-context-show_trail = Pokaż ślad
 ui-renderer-context-disable_other_trails = Wyłącz wszystkie inne ślady
@@ -1100,6 +1134,7 @@ ui-renderer-context-disable_all = Wyłącz wszystkie
 ui-renderer-context-disable_other_ranges = Wyłącz wszystkie inne zasięgi
 ui-renderer-context-enable_all_ranges = Włącz zasięgi wszystkich okrętów
 ui-renderer-context-realtime_armor = Pokaż pancerz w czasie rzeczywistym
+ui-renderer-context-show_events = Pokaż zdarzenia
 
 ## ui.renderer.controls
 ui-renderer-controls-jump_to_start = Skocz na początek
@@ -1136,6 +1171,7 @@ ui-renderer-settings-chat_label = Czat
 ui-renderer-settings-kill_feed = Lista zabójstw
 ui-renderer-settings-score_label = Wynik
 ui-renderer-settings-score_timers = Liczniki punktów
+ui-renderer-settings-animations = Animacje
 ui-renderer-settings-team_advantage = Przewaga drużyny
 ui-renderer-settings-team_rosters = Składy drużyn
 ui-renderer-settings-stats_panel = Panel statystyk
@@ -1302,8 +1338,6 @@ ui-armor-angle_bad = powyżej 45 deg
 ui-armor-trajectory_ship = Okręt:
 ui-armor-trajectory_select_ship = Wybierz okręt
 ui-armor-trajectory_ship_tooltip = Wybierz okręt, którego pocisk zostanie użyty do trajektorii
-ui-armor-trajectory_add_ship = Dodaj strzelający okręt
-ui-armor-trajectory_add_ship_tooltip = Otwórz Sprawdzenie penetracji, aby wyszukać i dodać okręt
 ui-armor-trajectory_shell = Pocisk:
 ui-armor-trajectory_select_shell = Wybierz pocisk
 ui-armor-trajectory_shell_tooltip = Wybierz pocisk używany do symulacji trajektorii
@@ -1473,6 +1507,10 @@ advantage-absolute = Absolutna
 advantage-strong = Silna
 advantage-moderate = Umiarkowana
 advantage-weak = Słaba
+renderer-roster-allies = Sojusznicy
+renderer-roster-enemies = Wrogowie
+renderer-roster-alive = { $alive } / { $total } żywych
+renderer-roster-ping = PING { $hits }
 
 ## ui.search
 ui-search-edit_value = Edytuj wartość
@@ -1888,6 +1926,8 @@ ui-replay-renderer-pause = Pauza
 
 ## ui.renderer.annotations
 ui-renderer-annotations-title = Narzędzia rysowania
+ui-renderer-annotations-pin = Przypnij narzędzia rysowania
+ui-renderer-annotations-unpin = Odepnij narzędzia rysowania
 ui-renderer-annotations-undo = Cofnij
 ui-renderer-annotations-redo = Ponów
 ui-renderer-annotations-ship_hint = Znajdź okręt

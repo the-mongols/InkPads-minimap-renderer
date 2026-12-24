@@ -24,12 +24,16 @@ use wows_replays::types::TeamId;
 use wows_replays::types::WorldPos;
 use wowsunpack::game_params::types::BigWorldDistance;
 use wowsunpack::game_params::types::Param;
+use wowsunpack::game_params::types::Seconds;
 use wowsunpack::game_types::Direction;
 use wowsunpack::game_types::PlaneId;
 use wowsunpack::game_types::WeaponType;
 use wowsunpack::game_types::WorldPos2D;
 use wowsunpack::recognized::Recognized;
 
+use crate::aim::RelativeAim;
+use crate::aim::WeaponLockFlags;
+use crate::ids::Perspective;
 use crate::units::Degrees;
 use crate::units::Radians;
 use wowsunpack::game_types::VisibilityFlags;
@@ -128,15 +132,107 @@ pub struct MinimapPlacement {
 #[derive(Component, Debug, Clone)]
 pub struct VehicleState(pub VehicleProps);
 
-/// Main battery turret orientation and ammo selection.
-#[derive(Component, Debug, Clone)]
+/// A buff entry's `startTime`: server time, not the replay clock. Only
+/// compared, to tell one application of a buff from another; the server
+/// writes 0 for a buff without a time limit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuffStartTime(pub f32);
+
+/// A buff on a ship, one entry of the vehicle's `state.buffs.buffItems`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShipBuff {
+    pub params_id: GameParamId,
+    /// `None` when the entry carries no `startTime`.
+    pub start_time: Option<BuffStartTime>,
+    /// Clock of the packet that put the buff in the list.
+    pub applied_at: GameClock,
+    /// `None` for a buff without a time limit.
+    pub duration: Option<Seconds>,
+}
+
+impl ShipBuff {
+    /// When the buff runs out, if it has a time limit.
+    pub fn ends_at(&self) -> Option<GameClock> {
+        self.duration.map(|duration| self.applied_at + duration.value())
+    }
+}
+
+/// A buff a vehicle has had, and when it left the vehicle's list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuffRecord {
+    pub buff: ShipBuff,
+    /// `None` while the buff is still in the list.
+    pub removed_at: Option<GameClock>,
+}
+
+/// Buffs a vehicle has had since it was first seen.
+#[derive(Component, Debug, Clone, Default)]
+pub struct ShipBuffs {
+    /// The recording whose copy of the list this mirrors. Each recording that
+    /// sees the vehicle receives the same positional updates, and applying
+    /// them twice would corrupt the list, so only one is followed; `None`
+    /// until one sends the list.
+    pub(crate) owner: Option<Perspective>,
+    /// The server's list, which positional list updates index into, as indices
+    /// into `history`. An entry that could not be read keeps its place as
+    /// `None` so later updates still line up.
+    pub(crate) live: Vec<Option<usize>>,
+    /// Every buff seen, in the order it appeared.
+    pub(crate) history: Vec<BuffRecord>,
+}
+
+impl ShipBuffs {
+    /// The buffs in the server's list, in list order.
+    pub fn buffs(&self) -> impl Iterator<Item = &ShipBuff> {
+        self.live.iter().flatten().map(|index| &self.history[*index].buff)
+    }
+
+    /// Every buff the vehicle has had, in the order each appeared.
+    pub fn history(&self) -> &[BuffRecord] {
+        &self.history
+    }
+}
+
+/// Turret orientation, aim points, weapon locks and ammo selection.
+#[derive(Component, Debug, Clone, Default)]
 pub struct Aim {
     /// Per-turret yaws (group 0 only, relative to ship heading).
     pub turret_yaws: Vec<Radians>,
-    /// World-space gun aim yaw, from `targetLocalPos`.
-    pub target_yaw: Option<Radians>,
+    /// Main battery aim point, from `targetLocalPos`.
+    pub artillery: Option<RelativeAim>,
+    /// Torpedo aim point, from `torpedoLocalPos`.
+    pub torpedo: Option<RelativeAim>,
+    /// Which weapons are locked on, from `weaponLockFlags`.
+    pub lock_flags: WeaponLockFlags,
+    /// The entity each weapon is locked on to. Only the recording player's
+    /// locks are sent (`onSetWeaponLock`), so this is empty for everyone else.
+    pub lock_targets: Vec<(WeaponType, EntityId)>,
+    /// The recording player's world-space gun aim point, from the GunMarker
+    /// packet. Clients since about 13.x leave it zeroed, which reads as `None`.
+    pub gun_marker: Option<WorldPos>,
     /// Selected ammo per weapon type (artillery, torpedo, air support per SELECTABLE_AMMO_WEAPONS).
     pub selected_ammo: std::collections::HashMap<Recognized<WeaponType, u32>, GameParamId>,
+}
+
+impl Aim {
+    /// The shared aim point for `weapon`; only the main battery and torpedoes share one.
+    pub fn aim_for(&self, weapon: WeaponType) -> Option<RelativeAim> {
+        match weapon {
+            WeaponType::Artillery => self.artillery,
+            WeaponType::Torpedoes => self.torpedo,
+            WeaponType::Secondaries | WeaponType::Planes | WeaponType::Pinger => None,
+        }
+    }
+
+    /// The entity `weapon` is known to be locked on to (recording player only).
+    pub fn lock_target(&self, weapon: WeaponType) -> Option<EntityId> {
+        self.lock_targets.iter().find(|(locked, _)| *locked == weapon).map(|(_, target)| *target)
+    }
+
+    /// Whether `weapon` is locked, by its lock flag or a known lock target.
+    pub fn is_locked(&self, weapon: WeaponType) -> bool {
+        self.lock_flags.is_locked(weapon) || self.lock_target(weapon).is_some()
+    }
 }
 
 /// Consumable activation log and slot inventory for one vehicle.

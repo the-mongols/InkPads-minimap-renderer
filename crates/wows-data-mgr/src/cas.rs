@@ -60,59 +60,16 @@ pub fn hash_file(path: &Path) -> std::io::Result<String> {
     Ok(full_hex[..HASH_LEN].to_string())
 }
 
-/// Validate that `hash` is a valid hex CAS key (at least 3 ASCII hex digits).
-pub fn is_valid_hash(hash: &str) -> bool {
-    hash.len() >= 3 && hash.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Safely join a relative sub-path from a manifest onto `base`, rejecting
-/// empty paths, `..`, root prefixes, or absolute components.
-pub fn safe_join_rel(base: &Path, rel: &str) -> Result<PathBuf, rootcause::Report> {
-    if rel.is_empty() {
-        bail!("manifest path cannot be empty");
-    }
-    let rel_path = Path::new(rel);
-    if rel_path.is_absolute() {
-        bail!("manifest path '{rel}' must be relative");
-    }
-    let mut out = base.to_path_buf();
-    let mut has_normal = false;
-    for comp in rel_path.components() {
-        match comp {
-            std::path::Component::Normal(part) => {
-                out.push(part);
-                has_normal = true;
-            }
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-                bail!("manifest path '{rel}' contains disallowed component");
-            }
-        }
-    }
-    if !has_normal {
-        bail!("manifest path '{rel}' has no path components");
-    }
-    Ok(out)
-}
-
-/// Fallible version of [`cas_path`] that returns `None` if `hash` is malformed.
-pub fn try_cas_path(cas_root: &Path, hash: &str) -> Option<PathBuf> {
-    if !is_valid_hash(hash) {
-        return None;
-    }
-    Some(cas_root.join(&hash[..2]).join(&hash[2..]))
-}
-
 /// Returns the path within the CAS root for a given hash.
 /// Uses the first 2 hex characters as a fanout directory.
 /// e.g. `cas_root/ab/cdef1234567890ab1234`
 pub fn cas_path(cas_root: &Path, hash: &str) -> PathBuf {
-    try_cas_path(cas_root, hash).unwrap_or_else(|| cas_root.join("_invalid").join(hash))
+    cas_root.join(&hash[..2]).join(&hash[2..])
 }
 
 /// Whether a content object with the given hash is already stored.
 pub fn object_exists(cas_root: &Path, hash: &str) -> bool {
-    try_cas_path(cas_root, hash).is_some_and(|p| p.exists())
+    cas_path(cas_root, hash).exists()
 }
 
 /// Store data into the CAS. Returns the hash.
@@ -168,7 +125,7 @@ fn temp_name(hash: &str) -> String {
 /// when created from WSL but consumed on Windows (or vice versa).
 /// Returns an error if the symlink cannot be created.
 pub fn link_file(cas_root: &Path, hash: &str, link_path: &Path) -> Result<(), rootcause::Report> {
-    let target = try_cas_path(cas_root, hash).ok_or_else(|| report!("invalid CAS hash '{hash}'"))?;
+    let target = cas_path(cas_root, hash);
     if let Some(parent) = link_path.parent() {
         std::fs::create_dir_all(parent)
             .attach_with(|| format!("Failed to create parent directory {}", parent.display()))?;
@@ -186,21 +143,8 @@ pub fn link_file(cas_root: &Path, hash: &str, link_path: &Path) -> Result<(), ro
         let _ = std::fs::remove_file(link_path);
     }
 
-    if let Err(e) = try_symlink(&rel_target, link_path) {
-        // On Windows without Developer Mode or SeCreateSymbolicLinkPrivilege (os error 1314),
-        // fall back to a hard link or file copy so offline extraction still succeeds.
-        if e.raw_os_error() == Some(1314) || target.exists() {
-            if std::fs::hard_link(&target, link_path).is_ok() {
-                return Ok(());
-            }
-            if std::fs::copy(&target, link_path).is_ok() {
-                return Ok(());
-            }
-        }
-        Err::<(), _>(e).attach_with(|| {
-            format!("Failed to create symlink {} -> {}", link_path.display(), rel_target.display())
-        })?;
-    }
+    try_symlink(&rel_target, link_path)
+        .attach_with(|| format!("Failed to create symlink {} -> {}", link_path.display(), rel_target.display()))?;
     Ok(())
 }
 
@@ -455,23 +399,5 @@ mod tests {
 
         assert!(cas_path(&cas_root, &hash_a).exists());
         assert!(!cas_path(&cas_root, &hash_b).exists());
-    }
-
-    #[test]
-    fn hash_validation_and_safe_join_reject_malformed_inputs() {
-        assert!(!is_valid_hash(""));
-        assert!(!is_valid_hash("ab"));
-        assert!(!is_valid_hash("zz1234"));
-        assert!(is_valid_hash("abcdef123456"));
-
-        let root = Path::new("/tmp/cas");
-        assert!(try_cas_path(root, "a").is_none());
-        assert!(!object_exists(root, "bad"));
-
-        assert!(safe_join_rel(root, "../escape").is_err());
-        assert!(safe_join_rel(root, "foo/../bar").is_err());
-        assert!(safe_join_rel(root, "").is_err());
-        assert!(safe_join_rel(root, "/abs/path").is_err());
-        assert_eq!(safe_join_rel(root, "15.10.0_12345").unwrap(), root.join("15.10.0_12345"));
     }
 }

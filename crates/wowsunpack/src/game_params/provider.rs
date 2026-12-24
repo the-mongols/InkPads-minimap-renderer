@@ -224,11 +224,7 @@ fn build_skill_modifiers(modifiers: &pickled::Dict) -> Vec<CrewSkillModifier> {
     modifiers
         .iter()
         .filter_map(|(modifier_name, modifier_data)| {
-            let Some(modifier_name) = modifier_name.string_ref() else {
-                tracing::warn!(?modifier_name, "skipping non-string skill modifier key");
-                return None;
-            };
-            let modifier_name = modifier_name.to_owned();
+            let modifier_name = modifier_name.string_ref().expect("modifier name is not a string").to_owned();
             let modifier_name = modifier_name.inner();
 
             // Sibling control key, consumed above and not a modifier itself.
@@ -789,7 +785,11 @@ fn build_modifier_param(param_data: &pickled::Dict, defaults: Option<&pickled::D
         .filter_map(|name| Species::from_name(name).known().copied())
         .collect();
 
-    ModifierParam::builder().classes(classes).levels(levels).build()
+    // GameParams writes `hidden` on every modifier; the client reads a missing
+    // one as shown.
+    let hidden = param_data.get(&pk("hidden")).and_then(|v| v.bool_ref().copied()).unwrap_or(false);
+
+    ModifierParam::builder().classes(classes).levels(levels).hidden(hidden).build()
 }
 
 /// `None` when the category lacks `consumableType` or `reloadTime`, carries a
@@ -2856,6 +2856,7 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
         .unwrap_or_default();
 
     let camera_trajectories = read_camera_trajectories(ship_data);
+    let pingers = read_pingers(ship_data, &upgrade_data.inner());
 
     Vehicle::builder()
         .level(level)
@@ -2873,7 +2874,75 @@ fn build_ship(ship_data: &pickled::Dict) -> Vehicle {
         .research(research)
         .maybe_origin_ship(origin_ship)
         .maybe_peculiarity(peculiarity)
+        .pingers(pingers)
         .build()
+}
+
+/// Pinger components keyed by the upgrade that mounts them. An upgrade listing
+/// more than one pinger (a hull offering both sonar modules) does not say
+/// which one is fitted, so it is left out; the `_Sonar` module that picks one
+/// is the key a fitted ship resolves through.
+fn read_pingers(ship_data: &pickled::Dict, upgrade_data: &pickled::Dict) -> HashMap<String, PingerParams> {
+    const COMP_PINGER: &str = "pinger";
+    const SECTOR_PARAMS: &str = "sectorParams";
+    const LIFETIME: &str = "lifetime";
+    const IS_RESETTABLE: &str = "isResettable";
+
+    let mut pingers = HashMap::new();
+    for (upgrade_name_val, upgrade_value) in upgrade_data.iter() {
+        let Some(upgrade_name) = upgrade_name_val.string_ref().map(|s| s.inner().clone()) else {
+            continue;
+        };
+        let Some(upgrade_dict) = upgrade_value.dict_or_object_dict() else {
+            continue;
+        };
+        let Some(components) = upgrade_dict.inner().get(&pk(keys::COMPONENTS)).and_then(|v| v.dict_or_object_dict())
+        else {
+            continue;
+        };
+        let names = components.inner().get(&pk(COMP_PINGER)).map(read_string_sequence).unwrap_or_default();
+        let [component_name] = names.as_slice() else {
+            continue;
+        };
+        let Some(component) = ship_data.get(&pk(component_name)).and_then(|v| v.dict_or_object_dict()) else {
+            continue;
+        };
+        let Some(sector_values) = component.inner().get(&pk(SECTOR_PARAMS)).map(|v| {
+            if let Some(list) = v.list_ref() {
+                list.inner().to_vec()
+            } else if let Some(tuple) = v.tuple_ref() {
+                tuple.inner().to_vec()
+            } else {
+                Vec::new()
+            }
+        }) else {
+            continue;
+        };
+
+        // A sector without a lifetime would shift every later hit onto the
+        // wrong sector, so such a component is dropped whole.
+        let sectors: Option<Vec<PingerSector>> = sector_values
+            .iter()
+            .map(|sector| {
+                let sector = sector.dict_or_object_dict()?;
+                let lifetime = read_float(&sector.inner(), LIFETIME)?;
+                Some(PingerSector::new(super::types::Seconds::new(lifetime)))
+            })
+            .collect();
+        let Some(sectors) = sectors.filter(|sectors| !sectors.is_empty()) else {
+            continue;
+        };
+
+        // A component without the flag is read as one Damage Control cannot clear.
+        let resettable = component
+            .inner()
+            .get(&pk(IS_RESETTABLE))
+            .and_then(|v| v.bool_ref().copied().or_else(|| v.i64_ref().map(|raw| *raw != 0)))
+            .unwrap_or(false);
+        pingers.insert(upgrade_name, PingerParams::new(sectors, resettable));
+    }
+
+    pingers
 }
 
 impl GameMetadataProvider {
@@ -2912,7 +2981,7 @@ impl GameMetadataProvider {
         let params_dict = base_params_dict(&pickled_params)?;
         let modifier_defaults = modifier_defaults(&params_dict.inner());
 
-        let new_params = params_dict
+        let mut new_params = params_dict
             .inner()
             .values()
             .filter_map(|param| {
@@ -2925,6 +2994,9 @@ impl GameMetadataProvider {
                 .unwrap_or_default()
             })
             .collect::<Vec<Param>>();
+
+        // Shared before a caller stores them, so a cache written from these holds each list once.
+        share_crew_skills(&mut new_params);
 
         Ok(new_params)
     }
@@ -3712,6 +3784,31 @@ mod camera_tests {
         let param = GameMetadataProvider::parse_single_param(&exterior, &params_dict, None).expect("param parsed");
 
         assert!(param.exterior().expect("exterior data").peculiarity_models().is_empty());
+    }
+
+    /// A support consumable's buff is shown on the ship it lands on; the
+    /// effects a consumable has on its own ship are mostly hidden.
+    #[test]
+    fn parse_single_param_reads_whether_a_modifier_is_hidden() {
+        let modifier = |name: &str, hidden: Option<bool>| {
+            let mut entries = vec![
+                (pk("id"), iv(4300)),
+                (pk("index"), sv("PCOM915")),
+                (pk("name"), sv(name)),
+                (pk("typeinfo"), typeinfo("Common", "Modifier", "Other")),
+            ];
+            entries.extend(hidden.map(|hidden| (pk("hidden"), Value::Bool(hidden))));
+            dict(entries)
+        };
+        let params_dict: Shared<pickled::Dict> = Shared::new(pickled::Dict::new());
+        let hidden_of = |param: &Value| {
+            let param = GameMetadataProvider::parse_single_param(param, &params_dict, None).expect("param parsed");
+            param.modifier_param().expect("modifier data").hidden()
+        };
+
+        assert!(hidden_of(&modifier("PCOM915_AuxiliaryTorpedoArmamentBooster", Some(true))));
+        assert!(!hidden_of(&modifier("PCOM910_SupportMGBuff", Some(false))));
+        assert!(!hidden_of(&modifier("PCOM910_SupportMGBuff", None)), "a missing flag reads as shown");
     }
 
     #[test]

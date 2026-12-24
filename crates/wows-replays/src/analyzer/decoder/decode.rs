@@ -33,6 +33,9 @@ use wowsunpack::game_constants::DEFAULT_COMMON_CONSTANTS;
 use wowsunpack::game_constants::DEFAULT_SHIPS_CONSTANTS;
 use wowsunpack::game_params::convert::pickle_to_json;
 use wowsunpack::game_params::types::BigWorldDistance;
+use wowsunpack::game_params::types::Radians;
+use wowsunpack::game_params::types::Seconds;
+use wowsunpack::game_params::types::WorldDistance;
 use wowsunpack::game_types::DamageStatCategory;
 use wowsunpack::game_types::DamageStatWeapon;
 use wowsunpack::game_types::WeaponType;
@@ -1122,6 +1125,92 @@ pub struct ShotHit {
     pub terminal_ballistics: Option<TerminalBallisticsInfo>,
 }
 
+/// How far a pinger wave travels per second for each unit of its `speed`,
+/// in world units (`gPingerGlobalSpeed` in the client's `CommonPingerWave`).
+pub const PINGER_GLOBAL_SPEED: f32 = 2.75;
+
+/// A submarine sonar wave (from `receivePingerShots`).
+///
+/// The wave leaves `position` along `yaw`/`pitch` at
+/// `speed * PINGER_GLOBAL_SPEED` world units per second and stops once it has
+/// covered `distance` across the water plane, or at its matching
+/// [`PingerShotKill`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PingerShot {
+    /// The submarine that sent the wave.
+    pub owner_id: EntityId,
+    pub shot_id: ShotId,
+    /// Where the wave starts, in world coordinates; below zero underwater.
+    pub position: WorldPos,
+    /// Heading of travel: 0 is +Z, increasing toward +X.
+    pub yaw: Radians,
+    pub pitch: Radians,
+    pub speed: f32,
+    /// Distance the wave covers across the water plane before it ends.
+    pub distance: WorldDistance,
+    pub width: WorldDistance,
+    pub end_width: WorldDistance,
+}
+
+impl PingerShot {
+    /// World units per second the wave front moves.
+    pub fn real_speed(&self) -> f32 {
+        self.speed * PINGER_GLOBAL_SPEED
+    }
+}
+
+/// The client's `PingerHitType`: what a pinger wave ended on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum PingerHitType {
+    /// Terrain, an obstacle, or a ship that cannot be marked.
+    Miss,
+    /// An enemy ship, which the wave marks.
+    Enemy,
+    /// An enemy ship the wave reached without marking it.
+    EnemyImmune,
+}
+
+impl PingerHitType {
+    pub fn from_raw(raw: u8) -> Recognized<Self, u8> {
+        match raw {
+            0 => Recognized::Known(Self::Miss),
+            1 => Recognized::Known(Self::Enemy),
+            2 => Recognized::Known(Self::EnemyImmune),
+            other => Recognized::Unknown(other),
+        }
+    }
+}
+
+/// Where a pinger wave ended (from `receivePingerShotKills`). Names no
+/// victim: only the wave and where it stopped.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PingerShotKill {
+    pub owner_id: EntityId,
+    pub shot_id: ShotId,
+    pub position: WorldPos,
+    pub hit_type: Recognized<PingerHitType, u8>,
+}
+
+/// A wave-weapon hit on the recording player's own ship, as the server tells
+/// that ship (Vehicle `receiveWaveFromEnemy`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WaveHitFromEnemy {
+    /// The ship hit, which is the recording player's.
+    pub target: EntityId,
+    pub shooter: EntityId,
+    /// How long the mark lasts from now.
+    pub lifetime: Seconds,
+    /// Hits that built the mark, counting this one.
+    pub count: u8,
+    /// Heading the wave travelled when it hit: 0 is +Z, increasing toward +X.
+    pub wave_yaw: Radians,
+    /// `None` for `NONE`.
+    pub weapon_type: Option<Recognized<WeaponType, u32>>,
+    /// Whether the ship's Damage Control clears the mark. `None` on builds
+    /// whose method carries no such argument.
+    pub resettable: Option<bool>,
+}
+
 /// Enumerates the "cruise states". See <https://github.com/lkolbly/wows-replays/issues/14#issuecomment-976784004>
 /// for more information.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -1333,14 +1422,16 @@ pub enum DecodedPacketPayload<'replay, 'argtype, 'rawpacket> {
         /// How the battle ended (from `FINISH_TYPE` in battle.xml)
         finish_type: Option<Recognized<FinishType>>,
     },
-    /// Sent when a consumable is activated
+    /// Sent when a consumable is activated, by a ship or by one of its squadrons
     Consumable {
-        /// The ship ID of the ship using the consumable
+        /// The ship ID of the ship using the consumable. For a squadron's
+        /// consumable, the ship that owns the squadron.
         entity: EntityId,
         /// The consumable
         consumable: Recognized<Consumable>,
-        /// How long the consumable will be active for
-        duration: f32,
+        /// How long the consumable will be active for. `None` when the packet
+        /// carries no duration (`squadronConsumableUsed`).
+        duration: Option<Seconds>,
         /// Usage parameters (15.2+): how the consumable was targeted.
         /// `None` for pre-15.2 replays.
         usage_params: Option<ConsumableUsageParams>,
@@ -1425,6 +1516,23 @@ pub enum DecodedPacketPayload<'replay, 'argtype, 'rawpacket> {
     ShotKills {
         avatar_id: AvatarId,
         hits: Vec<ShotHit>,
+    },
+    /// Submarine sonar waves sent.
+    PingerShots {
+        avatar_id: AvatarId,
+        shots: Vec<PingerShot>,
+    },
+    /// Submarine sonar waves that ended.
+    PingerShotKills {
+        avatar_id: AvatarId,
+        kills: Vec<PingerShotKill>,
+    },
+    /// The recording player's ship was hit by an enemy wave weapon.
+    WaveHitFromEnemy(WaveHitFromEnemy),
+    /// The recording player's ship cleared every resettable wave mark on it
+    /// (Damage Control), from Vehicle `resetResettableWaveEnemyHits`.
+    ResettableWaveHitsReset {
+        entity: EntityId,
     },
     /// Turret rotation sync for a ship
     GunSync {
@@ -1595,6 +1703,34 @@ fn parse_receive_common_cmd_blob(blob: &[u8]) -> (VoiceLine, bool) {
     // is decoded on the version-gated arg path in the caller.)
     let is_global = std::str::from_utf8(blob).is_ok_and(|c| c.contains("common") || c.contains("all"));
     (VoiceLine::Unknown(0), is_global)
+}
+
+/// Reads a 15.2+ `CONSUMABLE_USAGE_PARAMS` blob, packed by the client's
+/// `UsageConverter` as `struct.pack` with a format chosen by its first byte,
+/// the `ConsumableUsageType`. Returns the raw consumable id (0 for `NONE`,
+/// which carries none) and the usage parameters, or `None` for an unknown type
+/// or a truncated blob.
+fn parse_consumable_usage_blob(blob: &[u8]) -> Option<(i32, ConsumableUsageParams)> {
+    match *blob {
+        [0, ..] => Some((0, ConsumableUsageParams::None)),
+        // DEFAULT: <BB>
+        [1, consumable_id, ..] => Some((i32::from(consumable_id), ConsumableUsageParams::Default)),
+        // POSITION: <BBff>
+        [2, consumable_id, x0, x1, x2, x3, z0, z1, z2, z3, ..] => {
+            let x = f32::from_le_bytes([x0, x1, x2, x3]);
+            let z = f32::from_le_bytes([z0, z1, z2, z3]);
+            Some((i32::from(consumable_id), ConsumableUsageParams::Position(WorldPos2D { x, z })))
+        }
+        // ENTITY: <BBbQ>
+        [3, consumable_id, target_type, ref target @ ..] if target.len() >= 8 => {
+            let target_id = u64::from_le_bytes(target[..8].try_into().ok()?);
+            Some((
+                i32::from(consumable_id),
+                ConsumableUsageParams::Entity { target_type: target_type as i8, target_id },
+            ))
+        }
+        _ => None,
+    }
 }
 
 impl<'replay, 'argtype, 'rawpacket> DecodedPacketPayload<'replay, 'argtype, 'rawpacket>
@@ -2238,48 +2374,17 @@ where
             "consumableUsed" | "onConsumableUsed" => {
                 // In 15.2+ the first arg changed from CONSUMABLE_ID (a plain integer) to
                 // CONSUMABLE_USAGE_PARAMS (a packed struct serialized as a Blob).
-                // b[0] = ConsumableUsageType: 0=None, 1=Default (<BB>), 2=Position (<BBff>), 3=Entity (<BBbQ>).
-                // b[1] = consumable type ID in all variants (except None).
                 let is_new_format = version.is_at_least(&Version::base(15, 2, 0));
                 let (raw_consumable, usage_params): (i32, Option<ConsumableUsageParams>) = if is_new_format {
-                    match &args[0] {
-                        ArgValue::Blob(b) => {
-                            // The blob is serialized by UsageConverter via struct.pack with the
-                            // format determined by ConsumableUsageType. Length checks guard against
-                            // truncated replay data (the game always writes the full struct).
-                            match b.first().copied() {
-                                Some(0) => {
-                                    // NONE — no consumable ID or extra data
-                                    (0, Some(ConsumableUsageParams::None))
-                                }
-                                Some(1) if b.len() >= 2 => {
-                                    // DEFAULT: struct.pack('<BB', usage_type, consumable_id) = 2 bytes
-                                    (b[1] as i32, Some(ConsumableUsageParams::Default))
-                                }
-                                Some(2) if b.len() >= 10 => {
-                                    // POSITION: struct.pack('<BBff', usage_type, consumable_id, x, z) = 10 bytes
-                                    let x = f32::from_le_bytes([b[2], b[3], b[4], b[5]]);
-                                    let z = f32::from_le_bytes([b[6], b[7], b[8], b[9]]);
-                                    (b[1] as i32, Some(ConsumableUsageParams::Position(WorldPos2D { x, z })))
-                                }
-                                Some(3) if b.len() >= 11 => {
-                                    // ENTITY: struct.pack('<BBbQ', usage_type, consumable_id, target_type, target_id) = 11 bytes
-                                    let target_type = b[2] as i8;
-                                    let target_id =
-                                        u64::from_le_bytes([b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10]]);
-                                    (b[1] as i32, Some(ConsumableUsageParams::Entity { target_type, target_id }))
-                                }
-                                other => {
-                                    error!("onConsumableUsed (15.2+): unexpected blob: {:?}", other);
-                                    return DecodedPacketPayload::EntityMethod(packet);
-                                }
-                            }
-                        }
-                        other => {
-                            error!("onConsumableUsed (15.2+): expected Blob arg, got: {:?}", other);
-                            return DecodedPacketPayload::EntityMethod(packet);
-                        }
-                    }
+                    let Some(ArgValue::Blob(blob)) = args.first() else {
+                        error!("onConsumableUsed (15.2+): expected Blob arg, got: {:?}", args.first());
+                        return DecodedPacketPayload::EntityMethod(packet);
+                    };
+                    let Some((raw_consumable, usage_params)) = parse_consumable_usage_blob(blob) else {
+                        error!("onConsumableUsed (15.2+): unexpected blob: {:?}", blob);
+                        return DecodedPacketPayload::EntityMethod(packet);
+                    };
+                    (raw_consumable, Some(usage_params))
                 } else {
                     let id = match &args[0] {
                         ArgValue::Int8(v) => *v as i32,
@@ -2314,7 +2419,46 @@ where
                     Recognized::Unknown(format!("{}", raw_consumable))
                 };
 
-                DecodedPacketPayload::Consumable { entity: *entity_id, consumable, duration, usage_params }
+                DecodedPacketPayload::Consumable {
+                    entity: *entity_id,
+                    consumable,
+                    duration: Some(Seconds::new(duration)),
+                    usage_params,
+                }
+            }
+            // A squadron's consumable, sent to the Avatar. The usage blob has the
+            // `onConsumableUsed` (15.2+) layout; the caster is the squadron's owner.
+            "squadronConsumableUsed" if version.is_at_least(&Version::base(15, 2, 0)) => {
+                let plane_id = match args.first() {
+                    Some(ArgValue::Int64(v)) => PlaneId::from(*v),
+                    Some(ArgValue::Uint64(v)) => PlaneId::from(*v),
+                    other => {
+                        error!("squadronConsumableUsed: unexpected plane id arg: {:?}", other);
+                        return DecodedPacketPayload::EntityMethod(packet);
+                    }
+                };
+                let Some(ArgValue::Blob(blob)) = args.get(1) else {
+                    error!("squadronConsumableUsed: expected Blob arg, got: {:?}", args.get(1));
+                    return DecodedPacketPayload::EntityMethod(packet);
+                };
+                let Some((raw_consumable, usage_params)) = parse_consumable_usage_blob(blob) else {
+                    error!("squadronConsumableUsed: unexpected blob: {:?}", blob);
+                    return DecodedPacketPayload::EntityMethod(packet);
+                };
+                let consumable = if let Some(c) = Consumable::from_id(raw_consumable, common_constants, *version) {
+                    c
+                } else if audit {
+                    return DecodedPacketPayload::Audit(format!("squadronConsumableUsed({plane_id},{raw_consumable})"));
+                } else {
+                    Recognized::Unknown(format!("{raw_consumable}"))
+                };
+
+                DecodedPacketPayload::Consumable {
+                    entity: plane_id.owner_id(),
+                    consumable,
+                    duration: None,
+                    usage_params: Some(usage_params),
+                }
             }
             "updateDetectionBySurfaceHydrophone" => {
                 let detected = match args.first() {
@@ -2616,6 +2760,107 @@ where
                 }
                 DecodedPacketPayload::ShotKills { avatar_id: AvatarId::from(*entity_id), hits }
             }
+            "receivePingerShots" => {
+                let Some(ArgValue::Array(entries)) = args.first() else {
+                    return DecodedPacketPayload::EntityMethod(packet);
+                };
+                let mut shots = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let ArgValue::FixedDict(dict) = entry else {
+                        continue;
+                    };
+                    let (
+                        Some(owner_id),
+                        Some(shot_id),
+                        Some(ArgValue::Vector3((x, y, z))),
+                        Some(yaw),
+                        Some(pitch),
+                        Some(speed),
+                        Some(distance),
+                        Some(width),
+                        Some(end_width),
+                    ) = (
+                        dict.get("ownerID").and_then(ArgValue::as_i32),
+                        dict.get("shotID").and_then(ArgValue::as_u32),
+                        dict.get("pos"),
+                        dict.get("yaw").and_then(ArgValue::as_f32),
+                        dict.get("pitch").and_then(ArgValue::as_f32),
+                        dict.get("speed").and_then(ArgValue::as_f32),
+                        dict.get("distance").and_then(ArgValue::as_f32),
+                        dict.get("width").and_then(ArgValue::as_f32),
+                        dict.get("endWidth").and_then(ArgValue::as_f32),
+                    )
+                    else {
+                        continue;
+                    };
+                    shots.push(PingerShot {
+                        owner_id: EntityId::from(owner_id),
+                        shot_id: ShotId::from(shot_id),
+                        position: WorldPos::new(*x, *y, *z),
+                        yaw: Radians::from(yaw),
+                        pitch: Radians::from(pitch),
+                        speed,
+                        distance: WorldDistance::new(distance),
+                        width: WorldDistance::new(width),
+                        end_width: WorldDistance::new(end_width),
+                    });
+                }
+                DecodedPacketPayload::PingerShots { avatar_id: AvatarId::from(*entity_id), shots }
+            }
+            "receivePingerShotKills" => {
+                let Some(ArgValue::Array(entries)) = args.first() else {
+                    return DecodedPacketPayload::EntityMethod(packet);
+                };
+                let mut kills = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let ArgValue::FixedDict(dict) = entry else {
+                        continue;
+                    };
+                    let (Some(owner_id), Some(shot_id), Some(ArgValue::Vector3((x, y, z))), Some(hit_type)) = (
+                        dict.get("ownerID").and_then(ArgValue::as_i32),
+                        dict.get("shotID").and_then(ArgValue::as_u32),
+                        dict.get("pos"),
+                        dict.get("hitType").and_then(ArgValue::as_u32),
+                    ) else {
+                        continue;
+                    };
+                    let hit_type = match u8::try_from(hit_type) {
+                        Ok(raw) => PingerHitType::from_raw(raw),
+                        Err(_) => continue,
+                    };
+                    kills.push(PingerShotKill {
+                        owner_id: EntityId::from(owner_id),
+                        shot_id: ShotId::from(shot_id),
+                        position: WorldPos::new(*x, *y, *z),
+                        hit_type,
+                    });
+                }
+                DecodedPacketPayload::PingerShotKills { avatar_id: AvatarId::from(*entity_id), kills }
+            }
+            "receiveWaveFromEnemy" => {
+                // args: [shooterID PLAYER_ID, localPoint VECTOR3, side INT8, lifetime FLOAT,
+                //        currentWidth FLOAT, count UINT8, waveYaw FLOAT, ownerWeaponType WEAPON_TYPE,
+                //        isResettable BOOL]
+                let (Some(shooter), Some(lifetime), Some(count), Some(wave_yaw), Some(weapon_type)) = (
+                    args.first().and_then(ArgValue::as_i32),
+                    args.get(3).and_then(ArgValue::as_f32),
+                    args.get(5).and_then(ArgValue::as_u32).and_then(|count| u8::try_from(count).ok()),
+                    args.get(6).and_then(ArgValue::as_f32),
+                    args.get(7).and_then(ArgValue::as_u32),
+                ) else {
+                    return DecodedPacketPayload::EntityMethod(packet);
+                };
+                DecodedPacketPayload::WaveHitFromEnemy(WaveHitFromEnemy {
+                    target: *entity_id,
+                    shooter: EntityId::from(shooter),
+                    lifetime: Seconds::new(lifetime),
+                    count,
+                    wave_yaw: Radians::from(wave_yaw),
+                    weapon_type: WeaponType::from_raw(weapon_type),
+                    resettable: args.get(8).and_then(ArgValue::as_u32).map(|flag| flag != 0),
+                })
+            }
+            "resetResettableWaveEnemyHits" => DecodedPacketPayload::ResettableWaveHitsReset { entity: *entity_id },
             "receiveTorpedoDirection" => {
                 // args: [ownerId PLAYER_ID, torpedoId SHOT_ID(UINT16), serverPos VECTOR3,
                 //        targetYaw FLOAT, targetDepth FLOAT, speedCoef FLOAT, curYawSpeed FLOAT,
@@ -3319,5 +3564,144 @@ mod convert_flat_dict_to_real_dict_tests {
 
         assert_eq!(result.len(), 1);
         assert_eq!(result.get(&3), Some(&Value::I64(42)));
+    }
+}
+
+#[cfg(test)]
+mod pinger_decode_tests {
+    use super::*;
+
+    fn assert_decoded(snapshot: &str, method: &'static str, entries: Vec<ArgValue<'static>>) {
+        assert_decoded_args(snapshot, method, vec![ArgValue::Array(entries)]);
+    }
+
+    fn assert_decoded_args(snapshot: &str, method: &'static str, args: Vec<ArgValue<'static>>) {
+        let decoder = PacketDecoder::builder().version(Version::base(15, 11, 0)).build();
+        let packet = EntityMethodPacket { entity_id: EntityId::from(512264u32), method, args };
+        let payload = DecodedPacketPayload::from_entity_method(&decoder, &packet);
+
+        insta::assert_yaml_snapshot!(snapshot, payload);
+    }
+
+    /// Values from a 15.11 replay: an enemy submarine's first pinger hit
+    /// (weapon type 6) on the recording player's ship, resettable, 25 s.
+    #[test]
+    fn wave_hit_on_own_ship_and_its_reset_decode() {
+        assert_decoded_args(
+            "wave_hit_from_enemy",
+            "receiveWaveFromEnemy",
+            vec![
+                ArgValue::Int32(522991),
+                ArgValue::Vector3((0.0, 0.005952835, 0.09715271)),
+                ArgValue::Int8(-1),
+                ArgValue::Float32(25.0),
+                ArgValue::Float32(40.0),
+                ArgValue::Uint8(1),
+                ArgValue::Float32(-1.5623399),
+                ArgValue::Uint8(6),
+                ArgValue::Uint8(1),
+            ],
+        );
+        assert_decoded_args("resettable_wave_hits_reset", "resetResettableWaveEnemyHits", Vec::new());
+    }
+
+    /// Values from a 15.11 replay: U-4501 pings at t=210.8 and the wave ends
+    /// on an enemy hull at t=212.3. An entry missing a field the wave needs is
+    /// dropped rather than read as zero.
+    #[test]
+    fn pinger_shots_and_kills_decode_by_field_name() {
+        let shot = ArgValue::FixedDict(HashMap::from([
+            ("distance", ArgValue::Float32(100.78362)),
+            ("endWidth", ArgValue::Float32(0.40601373)),
+            ("maxHeight", ArgValue::Float32(0.5)),
+            ("ownerID", ArgValue::Int32(512289)),
+            ("pitch", ArgValue::Float32(0.030937113)),
+            ("pos", ArgValue::Vector3((689.11084, -2.618949, -26.51292))),
+            ("shotID", ArgValue::Uint16(11)),
+            ("speed", ArgValue::Float32(22.0)),
+            ("width", ArgValue::Float32(0.8483443)),
+            ("yaw", ArgValue::Float32(0.1453797)),
+        ]));
+        let shot_without_speed = ArgValue::FixedDict(HashMap::from([
+            ("distance", ArgValue::Float32(10.0)),
+            ("endWidth", ArgValue::Float32(1.0)),
+            ("ownerID", ArgValue::Int32(512289)),
+            ("pitch", ArgValue::Float32(0.0)),
+            ("pos", ArgValue::Vector3((0.0, 0.0, 0.0))),
+            ("shotID", ArgValue::Uint16(12)),
+            ("width", ArgValue::Float32(1.0)),
+            ("yaw", ArgValue::Float32(0.0)),
+        ]));
+        let kill = |hit_type: u8, shot_id: u16| {
+            ArgValue::FixedDict(HashMap::from([
+                ("hitNormal", ArgValue::Vector3((-0.9773068, -0.193_092, -0.087_103_59))),
+                ("hitType", ArgValue::Uint8(hit_type)),
+                ("ownerID", ArgValue::Int32(512289)),
+                ("pos", ArgValue::Vector3((700.98944, -0.03181716, 56.238))),
+                ("shotID", ArgValue::Uint16(shot_id)),
+            ]))
+        };
+
+        assert_decoded("pinger_shots", "receivePingerShots", vec![shot, shot_without_speed]);
+        assert_decoded(
+            "pinger_shot_kills",
+            "receivePingerShotKills",
+            vec![kill(1, 11), kill(0, 12), kill(2, 13), kill(9, 14)],
+        );
+    }
+}
+
+#[cfg(test)]
+mod consumable_decode_tests {
+    use super::*;
+
+    fn assert_decoded(snapshot: &str, method: &'static str, entity_id: u32, args: Vec<ArgValue<'_>>) {
+        let decoder = PacketDecoder::builder().version(Version::base(15, 11, 0)).build();
+        let packet = EntityMethodPacket { entity_id: EntityId::from(entity_id), method, args };
+        let payload = DecodedPacketPayload::from_entity_method(&decoder, &packet);
+
+        insta::assert_yaml_snapshot!(snapshot, payload);
+    }
+
+    /// From a 15.11 replay: New Jersey 512253 drops a gun boost (61) on Des
+    /// Moines 512243. A ship's consumable carries a duration, 0 for supports.
+    #[test]
+    fn ship_support_consumable_decodes_its_target() {
+        let mut blob = vec![3u8, 61, 0];
+        blob.extend_from_slice(&512243u64.to_le_bytes());
+
+        assert_decoded("ship_support", "onConsumableUsed", 512253, vec![ArgValue::Blob(&blob), ArgValue::Float32(0.0)]);
+    }
+
+    /// The plane id from a 15.10 replay, sent to the Avatar 838976: the caster
+    /// is the plane's owner, vehicle 838953, and the packet has no duration.
+    /// The second blob is a targeted squadron support (64, tacticalBuffHeal).
+    #[test]
+    fn squadron_consumable_resolves_the_plane_owner() {
+        let mut targeted = vec![3u8, 64, 0];
+        targeted.extend_from_slice(&838941u64.to_le_bytes());
+
+        assert_decoded(
+            "squadron_default",
+            "squadronConsumableUsed",
+            838976,
+            vec![ArgValue::Int64(12885740841), ArgValue::Blob(&[1, 43])],
+        );
+        assert_decoded(
+            "squadron_targeted",
+            "squadronConsumableUsed",
+            838976,
+            vec![ArgValue::Int64(12885740841), ArgValue::Blob(&targeted)],
+        );
+    }
+
+    /// A blob cut short of its type's layout is refused rather than read with
+    /// missing bytes.
+    #[test]
+    fn truncated_usage_blob_is_refused() {
+        assert_eq!(parse_consumable_usage_blob(&[3, 61, 0, 1, 2, 3]), None);
+        assert_eq!(parse_consumable_usage_blob(&[2, 10, 0, 0]), None);
+        assert_eq!(parse_consumable_usage_blob(&[1]), None);
+        assert_eq!(parse_consumable_usage_blob(&[9, 1]), None);
     }
 }

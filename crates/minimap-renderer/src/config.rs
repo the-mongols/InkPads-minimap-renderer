@@ -38,6 +38,7 @@ pub struct RenderOptions {
     pub aspect_ratio_16_9: bool,
     pub discord_layout: bool,
     pub inkpads_layout: bool,
+    pub inkpads_dual_layout: bool,
     pub kots_layout: bool,
     pub ship_scale: f32,
     pub team0_name: Option<String>,
@@ -83,6 +84,7 @@ impl Default for RenderOptions {
             aspect_ratio_16_9: false,
             discord_layout: false,
             inkpads_layout: false,
+            inkpads_dual_layout: false,
             kots_layout: false,
             ship_scale: 1.0,
             team0_name: None,
@@ -150,6 +152,7 @@ pub struct CliOverrides {
     pub aspect_ratio_16_9: bool,
     pub discord_layout: bool,
     pub inkpads_layout: bool,
+    pub inkpads_dual_layout: bool,
     pub kots_layout: bool,
     pub ship_scale: Option<f32>,
     pub team0_name: Option<String>,
@@ -194,6 +197,7 @@ pub struct RendererConfig {
     pub aspect_ratio_16_9: bool,
     pub discord_layout: bool,
     pub inkpads_layout: bool,
+    pub inkpads_dual_layout: bool,
     pub kots_layout: bool,
     pub ship_scale: Option<f32>,
     pub team0_name: Option<String>,
@@ -238,6 +242,7 @@ impl Default for RendererConfig {
             aspect_ratio_16_9: false,
             discord_layout: false,
             inkpads_layout: false,
+            inkpads_dual_layout: false,
             kots_layout: false,
             ship_scale: None,
             team0_name: None,
@@ -296,8 +301,9 @@ impl RendererConfig {
             aspect_ratio_16_9: self.aspect_ratio_16_9,
             discord_layout: self.discord_layout,
             inkpads_layout: self.inkpads_layout,
+            inkpads_dual_layout: self.inkpads_dual_layout,
             kots_layout: self.kots_layout,
-            ship_scale: self.ship_scale.unwrap_or(if self.kots_layout { 1.35 } else { 1.0 }),
+            ship_scale: self.ship_scale.unwrap_or(if self.kots_layout || self.inkpads_dual_layout { 1.35 } else { 1.0 }),
             team0_name: self.team0_name,
             team1_name: self.team1_name,
             stats_panel_width: self.stats_panel_width,
@@ -443,6 +449,11 @@ include_pre_battle = false
         if overrides.inkpads_layout {
             self.inkpads_layout = true;
             self.large_elements = true;
+            self.aspect_ratio_16_9 = true;
+        }
+        if overrides.inkpads_dual_layout {
+            self.inkpads_dual_layout = true;
+            self.show_stats_panel = true;
             self.aspect_ratio_16_9 = true;
         }
         if overrides.kots_layout {

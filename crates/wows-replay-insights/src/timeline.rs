@@ -13,6 +13,7 @@ use wows_battle_world::scan::scan_replay_world;
 use wows_battle_world::view::BattleView;
 use wows_core::pseudonym;
 use wows_replays::ReplayFile;
+use wows_replays::analyzer::battle_controller::state::ActiveConsumable;
 use wows_replays::analyzer::decoder::Consumable;
 use wows_replays::game_constants::GameConstants;
 use wows_replays::packet2::Packet;
@@ -23,13 +24,23 @@ use wows_replays::types::GameParamId;
 use wowsunpack::data::ResourceLoader;
 use wowsunpack::data::Version;
 use wowsunpack::game_params::provider::GameMetadataProvider;
+use wowsunpack::game_params::types::GameParamProvider;
+use wowsunpack::game_types::ConsumableUsageParams;
 use wowsunpack::game_types::TeamId;
 use wowsunpack::recognized::Recognized;
 
+use crate::consumable_label::consumable_display_name;
+use crate::player_events::OtherShip;
+use crate::player_events::PlayerEventKind;
+use crate::player_events::PlayerEvents;
+use crate::player_events::PlayerEventsBuilder;
+use crate::player_events::UsedConsumable;
+
+use wows_replays::analyzer::battle_controller::state::CapturePointState;
 use wows_replays::analyzer::battle_controller::state::ControlPointType;
 use wows_replays::analyzer::battle_controller::state::ResolvedShotHit;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum TimelineEventKind {
     HealthLost {
         ship_name: String,
@@ -67,6 +78,15 @@ pub enum TimelineEventKind {
         player_name: String,
         team: TeamId,
     },
+    /// A ship sent a support consumable to another ship.
+    SupportConsumableUsed {
+        ship_name: String,
+        player_name: String,
+        team: TeamId,
+        consumable_name: String,
+        target_ship_name: String,
+        target_player_name: String,
+    },
     AdvantageChanged {
         label: String,
         is_friendly: bool,
@@ -85,6 +105,10 @@ impl TimelineEventKind {
             Self::HealthLost { player_name, .. }
             | Self::RadarUsed { player_name, .. }
             | Self::Disconnected { player_name, .. } => anonymize_name(player_name),
+            Self::SupportConsumableUsed { player_name, target_player_name, .. } => {
+                anonymize_name(player_name);
+                anonymize_name(target_player_name);
+            }
             Self::Death { player_name, killer, .. } => {
                 anonymize_name(player_name);
                 if let Some(killer) = killer {
@@ -101,13 +125,13 @@ impl TimelineEventKind {
 }
 
 /// The player whose ship destroyed another.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DeathKiller {
     pub ship_name: String,
     pub player_name: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TimelineEvent {
     pub clock: ElapsedClock,
     pub kind: TimelineEventKind,
@@ -141,6 +165,17 @@ pub struct ShipShotTimeline {
 /// Capture points use a negative team id to mean "no team holds this".
 fn cap_team(raw: i64) -> Option<TeamId> {
     (raw >= 0).then(|| TeamId::new(raw))
+}
+
+/// A zone's letter, or a flag for a team's base.
+fn cap_label(cap: &CapturePointState) -> String {
+    let is_base = cap
+        .control_point_type
+        .as_ref()
+        .and_then(|r| r.known().copied())
+        .map(|t| matches!(t, ControlPointType::Base | ControlPointType::BaseWithPoints | ControlPointType::MegaBase))
+        .unwrap_or(false);
+    if is_base { "\u{2691}".to_string() } else { ((b'A' + cap.index as u8) as char).to_string() }
 }
 
 /// An unknown player's empty name stays empty.
@@ -179,6 +214,16 @@ pub fn format_timeline_event(event: &TimelineEvent) -> String {
         TimelineEventKind::RadarUsed { ship_name, player_name, .. } => {
             format!("{} ({}) used radar", ship_name, player_name)
         }
+        TimelineEventKind::SupportConsumableUsed {
+            ship_name,
+            player_name,
+            consumable_name,
+            target_ship_name,
+            target_player_name,
+            ..
+        } => {
+            format!("{ship_name} ({player_name}) sent {consumable_name} to {target_ship_name} ({target_player_name})")
+        }
         TimelineEventKind::AdvantageChanged { label, .. } => label.clone(),
         TimelineEventKind::Disconnected { ship_name, player_name, .. } => {
             format!("{} ({}) disconnected", ship_name, player_name)
@@ -190,7 +235,7 @@ pub fn format_timeline_event(event: &TimelineEvent) -> String {
 /// Parse the entire replay and extract significant game events for the timeline.
 /// Returns `(events, battle_start)` where `battle_start` is the absolute game clock
 /// Result from the combined timeline + shot extraction pass.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TimelineExtractionResult {
     pub events: Vec<TimelineEvent>,
     pub battle_start: GameClock,
@@ -242,6 +287,9 @@ struct TimelineEventsCollector<'a> {
     cap_prev_team: HashMap<usize, Option<TeamId>>,
     cap_prev_invader_team: HashMap<usize, Option<TeamId>>,
     radar_counts: HashMap<EntityId, usize>,
+    /// How many activations of each ship have been looked at for support uses.
+    consumables_seen: HashMap<EntityId, usize>,
+    players: PlayerEventsBuilder,
     prev_advantage: wows_core::advantage::TeamAdvantage,
     advantage_check_clock: GameClock,
     battle_start: GameClock,
@@ -266,11 +314,99 @@ impl<'a> TimelineEventsCollector<'a> {
             cap_prev_team: HashMap::new(),
             cap_prev_invader_team: HashMap::new(),
             radar_counts: HashMap::new(),
+            consumables_seen: HashMap::new(),
+            players: PlayerEventsBuilder::default(),
             prev_advantage: wows_core::advantage::TeamAdvantage::Even,
             advantage_check_clock: GameClock(0.0),
             battle_start: GameClock(0.0),
             battle_end: None,
         }
+    }
+
+    /// Records `activation` by `caster`: on the timeline when it was aimed at another player's
+    /// ship, and among the caster's own events, and the target's, either way.
+    fn record_activation(&mut self, caster: EntityId, activation: &ActiveConsumable, view: &BattleView<'_>) {
+        let consumable = self.consumable_ability(caster, &activation.consumable, view);
+        let target = match activation.usage_params {
+            Some(ConsumableUsageParams::Entity { target_id, .. }) => u32::try_from(target_id).ok().map(EntityId::from),
+            _ => None,
+        };
+        let clock = activation.activated_at;
+        let Some(target) = target else {
+            self.players.push(caster, clock, PlayerEventKind::ConsumableUsed { consumable });
+            return;
+        };
+
+        if let (Some(team), Some(ship_name), Some(player_name), Some(target_ship_name), Some(target_player_name)) = (
+            self.teams.get(&caster).copied(),
+            self.ship_names.get(&caster),
+            self.player_names.get(&caster),
+            self.ship_names.get(&target),
+            self.player_names.get(&target),
+        ) {
+            let kind = TimelineEventKind::SupportConsumableUsed {
+                ship_name: ship_name.clone(),
+                player_name: player_name.clone(),
+                team,
+                consumable_name: consumable.name.clone(),
+                target_ship_name: target_ship_name.clone(),
+                target_player_name: target_player_name.clone(),
+            };
+            self.events.push(TimelineEvent { clock: ElapsedClock(clock.seconds()), kind });
+        }
+
+        match (target != caster).then(|| self.other_ship(target).zip(self.other_ship(caster))).flatten() {
+            Some((to, from)) => {
+                let received = PlayerEventKind::SupportReceived { consumable: consumable.clone(), from };
+                self.players.push(target, clock, received);
+                self.players.push(caster, clock, PlayerEventKind::SupportSent { consumable, to });
+            }
+            None => self.players.push(caster, clock, PlayerEventKind::ConsumableUsed { consumable }),
+        }
+    }
+
+    /// `entity_id`'s ship and player, when it is a player's ship.
+    fn other_ship(&self, entity_id: EntityId) -> Option<OtherShip> {
+        Some(OtherShip {
+            entity_id,
+            ship_name: self.ship_names.get(&entity_id)?.clone(),
+            player_name: self.player_names.get(&entity_id)?.clone(),
+        })
+    }
+
+    /// The name `caster`'s fitted ability of this consumable type is shown under, and the
+    /// ability its icon is found by; else the raw consumable type and no icon.
+    fn consumable_ability(
+        &self,
+        caster: EntityId,
+        consumable: &Recognized<Consumable>,
+        view: &BattleView<'_>,
+    ) -> UsedConsumable {
+        let raw = match consumable {
+            Recognized::Known(consumable) => consumable.name(),
+            Recognized::Unknown(raw) => raw.as_str(),
+        };
+        let unnamed = || UsedConsumable { name: raw.to_owned(), icon_key: None };
+        let Some(props) = view.vehicle_props(caster) else {
+            return unnamed();
+        };
+
+        for ability_id in props.ship_config().abilities().iter().flatten() {
+            let Some(param) = GameParamProvider::game_param_by_id(self.game_metadata, *ability_id) else {
+                continue;
+            };
+            let Some(ability) = param.ability() else {
+                continue;
+            };
+            if ability.categories().values().any(|category| category.consumable_type_raw() == raw) {
+                return UsedConsumable {
+                    name: consumable_display_name(param.name(), raw, self.game_metadata),
+                    icon_key: Some(param.name().to_owned()),
+                };
+            }
+        }
+
+        unnamed()
     }
 }
 
@@ -328,6 +464,17 @@ impl WorldScanCollector for TimelineEventsCollector<'_> {
                                     max_hp: max_health,
                                 },
                             });
+                            let lost = *health_at_start - current_health;
+                            self.players.push(
+                                entity_id,
+                                clock,
+                                PlayerEventKind::HeavyDamage {
+                                    lost,
+                                    percent_lost: loss,
+                                    health_left: current_health,
+                                    max_health,
+                                },
+                            );
                         }
                         *window_start = clock;
                         *health_at_start = current_health;
@@ -360,40 +507,28 @@ impl WorldScanCollector for TimelineEventsCollector<'_> {
                             killer,
                         },
                     });
+                    let killer = kill.killer.and_then(|killer| self.other_ship(killer));
+                    if let Some(killer) = &killer
+                        && let Some(victim) = self.other_ship(kill.victim)
+                    {
+                        self.players.push(killer.entity_id, kill.clock, PlayerEventKind::Kill { victim });
+                    }
+                    self.players.push(kill.victim, kill.clock, PlayerEventKind::Death { killer });
                 }
                 self.last_kill_count = kills.len();
             }
 
-            for cap in view.capture_points() {
+            let caps = view.capture_points();
+            for cap in &caps {
                 let cap_idx = cap.index;
-
-                let is_base = cap
-                    .control_point_type
-                    .as_ref()
-                    .and_then(|r| r.known().copied())
-                    .map(|t| {
-                        matches!(
-                            t,
-                            ControlPointType::Base | ControlPointType::BaseWithPoints | ControlPointType::MegaBase
-                        )
-                    })
-                    .unwrap_or(false);
-                let make_cap_label = || {
-                    if is_base {
-                        "\u{2691}".to_string()
-                    } else if cap_idx < 26 {
-                        ((b'A' + cap_idx as u8) as char).to_string()
-                    } else {
-                        format!("Cap {}", cap_idx + 1)
-                    }
-                };
+                let cap_label = cap_label(cap);
 
                 let prev_contested = self.cap_prev_contested.get(&cap_idx).copied().unwrap_or(false);
                 if cap.both_inside && !prev_contested {
                     self.events.push(TimelineEvent {
                         clock: ElapsedClock(clock.seconds()),
                         kind: TimelineEventKind::CapContested {
-                            cap_label: make_cap_label(),
+                            cap_label: cap_label.clone(),
                             cap_index: cap_idx,
                             owner_team: cap_team(cap.team_id),
                         },
@@ -409,7 +544,7 @@ impl WorldScanCollector for TimelineEventsCollector<'_> {
                     self.events.push(TimelineEvent {
                         clock: ElapsedClock(clock.seconds()),
                         kind: TimelineEventKind::CapBeingCaptured {
-                            cap_label: make_cap_label(),
+                            cap_label: cap_label.clone(),
                             cap_index: cap_idx,
                             capturer_team,
                         },
@@ -424,15 +559,24 @@ impl WorldScanCollector for TimelineEventsCollector<'_> {
                 {
                     self.events.push(TimelineEvent {
                         clock: ElapsedClock(clock.seconds()),
-                        kind: TimelineEventKind::CapFlipped {
-                            cap_label: make_cap_label(),
-                            cap_index: cap_idx,
-                            capturer_team,
-                        },
+                        kind: TimelineEventKind::CapFlipped { cap_label, cap_index: cap_idx, capturer_team },
                     });
                 }
                 self.cap_prev_team.insert(cap_idx, current_team);
             }
+
+            let positions = view.positions();
+            let ships: Vec<(EntityId, TeamId, f32, f32)> = view
+                .vehicle_props_all()
+                .into_iter()
+                .filter(|(_, props)| props.is_alive())
+                .filter_map(|(entity_id, _)| {
+                    let team = self.teams.get(&entity_id).copied()?;
+                    let at = positions.get(&entity_id)?.pos;
+                    Some((entity_id, team, at.x, at.z))
+                })
+                .collect();
+            self.players.observe_caps(clock, &caps, &ships, cap_label);
 
             for (entity_id, consumables) in view.active_consumables() {
                 let radar_count =
@@ -449,6 +593,12 @@ impl WorldScanCollector for TimelineEventsCollector<'_> {
                     });
                 }
                 self.radar_counts.insert(entity_id, radar_count);
+
+                // Activations are only ever appended, so the ones past the last count are new.
+                let seen = self.consumables_seen.insert(entity_id, consumables.len()).unwrap_or(0);
+                for activation in consumables.iter().skip(seen) {
+                    self.record_activation(entity_id, activation, view);
+                }
             }
 
             if clock - self.advantage_check_clock >= 3.0 && self.players_populated {
@@ -694,11 +844,20 @@ impl WorldScanCollector for ShotTimelineCollector {
     }
 }
 
+/// What the renderer's walk of a replay reads: the timeline, the hits each ship took, and each
+/// player's own events.
+#[derive(Clone, Debug)]
+pub struct BattleScan {
+    pub timeline: TimelineExtractionResult,
+    pub shots: HashMap<EntityId, ShipShotTimeline>,
+    pub players: PlayerEvents,
+}
+
 pub fn extract_timeline_and_shots(
     replay_file: &ReplayFile,
     game_metadata: &GameMetadataProvider,
     game_constants: Option<&GameConstants>,
-) -> (TimelineExtractionResult, HashMap<EntityId, ShipShotTimeline>) {
+) -> BattleScan {
     let replay_version = Version::from_client_exe(&replay_file.meta.clientVersionFromExe);
     let mut timeline_col = TimelineEventsCollector::new(game_metadata);
     let mut shot_col = ShotTimelineCollector::new();
@@ -716,18 +875,18 @@ pub fn extract_timeline_and_shots(
     }
 
     let health_histories = std::mem::take(&mut timeline_col.health_histories);
-    let timeline_result = finish_timeline_collector(timeline_col);
+    let (timeline, players) = finish_timeline_collector(timeline_col);
 
-    for (eid, hh) in health_histories {
-        match shot_col.timelines.entry(eid) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(ShipShotTimeline { hits: Vec::new(), health_history: hh, hull: None });
-            }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                if o.get().health_history.is_empty() {
-                    o.get_mut().health_history = hh;
-                }
-            }
+    for (eid, hh) in &health_histories {
+        shot_col.timelines.entry(*eid).or_insert_with(|| ShipShotTimeline {
+            hits: Vec::new(),
+            health_history: hh.clone(),
+            hull: None,
+        });
+        if let Some(tl) = shot_col.timelines.get_mut(eid)
+            && tl.health_history.is_empty()
+        {
+            tl.health_history = hh.clone();
         }
     }
     for (eid, timeline) in &mut shot_col.timelines {
@@ -740,22 +899,23 @@ pub fn extract_timeline_and_shots(
         shot_col.timelines.values().map(|t| t.hits.len()).sum::<usize>(),
     );
 
-    (timeline_result, shot_col.timelines)
+    BattleScan { timeline, shots: shot_col.timelines, players }
 }
 
-fn finish_timeline_collector(mut col: TimelineEventsCollector<'_>) -> TimelineExtractionResult {
+fn finish_timeline_collector(mut col: TimelineEventsCollector<'_>) -> (TimelineExtractionResult, PlayerEvents) {
     let battle_start = col.battle_start;
     for event in &mut col.events {
         let abs = GameClock(event.clock.seconds());
         event.clock = abs.to_elapsed(battle_start);
     }
     col.events.sort_by_key(|a| a.clock);
-    TimelineExtractionResult {
+    let timeline = TimelineExtractionResult {
         events: col.events,
         battle_start,
         battle_end: col.battle_end,
         viewer_team: col.viewer_team,
-    }
+    };
+    (timeline, col.players.finish(battle_start))
 }
 
 /// Scan `replay_file` for timeline events only, skipping the per-ship shot
@@ -780,7 +940,7 @@ pub fn extract_timeline_events(
         );
     }
 
-    finish_timeline_collector(timeline_col)
+    finish_timeline_collector(timeline_col).0
 }
 
 /// Identity used to recognise the same real-world event seen by two clients.
@@ -802,6 +962,9 @@ fn dedup_key(event: &TimelineEvent) -> (u8, String, i64) {
         TimelineEventKind::AdvantageChanged { label, .. } => (6, label.clone(), bucket),
         TimelineEventKind::Disconnected { ship_name, player_name, .. } => {
             (7, format!("{ship_name}/{player_name}"), bucket)
+        }
+        TimelineEventKind::SupportConsumableUsed { ship_name, player_name, target_ship_name, .. } => {
+            (8, format!("{ship_name}/{player_name}->{target_ship_name}"), bucket)
         }
     }
 }
@@ -837,7 +1000,7 @@ pub fn merge_timelines(
     TimelineExtractionResult { events, battle_start, battle_end, viewer_team }
 }
 /// How many kinds of event there are, which is what a filter has a switch per.
-pub const KIND_COUNT: usize = 8;
+pub const KIND_COUNT: usize = 9;
 
 /// A stable index per kind, which is what keys a filter's switches.
 pub fn kind_index(kind: &TimelineEventKind) -> usize {
@@ -850,6 +1013,7 @@ pub fn kind_index(kind: &TimelineEventKind) -> usize {
         TimelineEventKind::RadarUsed { .. } => 5,
         TimelineEventKind::AdvantageChanged { .. } => 6,
         TimelineEventKind::Disconnected { .. } => 7,
+        TimelineEventKind::SupportConsumableUsed { .. } => 8,
     }
 }
 
@@ -863,21 +1027,30 @@ pub fn kind_label_key(index: usize) -> &'static str {
         4 => "ui-replay-timeline_kind_cap_being_captured",
         5 => "ui-replay-timeline_kind_radar",
         6 => "ui-replay-timeline_kind_advantage",
-        _ => "ui-replay-timeline_kind_disconnected",
+        7 => "ui-replay-timeline_kind_disconnected",
+        _ => "ui-replay-timeline_kind_support_consumable",
     }
 }
 
-/// The two pieces of text a search looks through.
-pub fn searchable_text(kind: &TimelineEventKind) -> (&str, &str) {
+/// The pieces of text a search looks through. Kinds with fewer leave the rest empty.
+pub fn searchable_text(kind: &TimelineEventKind) -> [&str; 5] {
     match kind {
         TimelineEventKind::HealthLost { ship_name, player_name, .. }
         | TimelineEventKind::Death { ship_name, player_name, .. }
         | TimelineEventKind::RadarUsed { ship_name, player_name, .. }
-        | TimelineEventKind::Disconnected { ship_name, player_name, .. } => (ship_name, player_name),
+        | TimelineEventKind::Disconnected { ship_name, player_name, .. } => [ship_name, player_name, "", "", ""],
+        TimelineEventKind::SupportConsumableUsed {
+            ship_name,
+            player_name,
+            consumable_name,
+            target_ship_name,
+            target_player_name,
+            ..
+        } => [ship_name, player_name, consumable_name, target_ship_name, target_player_name],
         TimelineEventKind::CapContested { cap_label, .. }
         | TimelineEventKind::CapFlipped { cap_label, .. }
-        | TimelineEventKind::CapBeingCaptured { cap_label, .. } => (cap_label, ""),
-        TimelineEventKind::AdvantageChanged { label, .. } => (label, ""),
+        | TimelineEventKind::CapBeingCaptured { cap_label, .. } => [cap_label, "", "", "", ""],
+        TimelineEventKind::AdvantageChanged { label, .. } => [label, "", "", "", ""],
     }
 }
 
@@ -903,8 +1076,7 @@ impl TimelineFilter {
             return true;
         }
         let needle = self.search.to_lowercase();
-        let (a, b) = searchable_text(&event.kind);
-        a.to_lowercase().contains(&needle) || b.to_lowercase().contains(&needle)
+        searchable_text(&event.kind).iter().any(|text| text.to_lowercase().contains(&needle))
     }
 }
 
@@ -930,6 +1102,7 @@ pub fn row_tone(kind: &TimelineEventKind, viewer_team: Option<TeamId>) -> EventT
         TimelineEventKind::HealthLost { team, .. }
         | TimelineEventKind::Death { team, .. }
         | TimelineEventKind::RadarUsed { team, .. }
+        | TimelineEventKind::SupportConsumableUsed { team, .. }
         | TimelineEventKind::Disconnected { team, .. } => side(*team),
         TimelineEventKind::CapFlipped { capturer_team, .. }
         | TimelineEventKind::CapBeingCaptured { capturer_team, .. } => side(*capturer_team),
@@ -974,6 +1147,17 @@ pub fn row_text(kind: &TimelineEventKind) -> (String, String) {
         TimelineEventKind::Disconnected { ship_name, player_name, .. } => {
             (format!("{} disconnected", ship_name), format!("{} ({})", ship_name, player_name))
         }
+        TimelineEventKind::SupportConsumableUsed {
+            ship_name,
+            player_name,
+            consumable_name,
+            target_ship_name,
+            target_player_name,
+            ..
+        } => (
+            format!("{ship_name} sent {consumable_name} to {target_ship_name}"),
+            format!("{ship_name} ({player_name})\n{target_ship_name} ({target_player_name})"),
+        ),
     }
 }
 

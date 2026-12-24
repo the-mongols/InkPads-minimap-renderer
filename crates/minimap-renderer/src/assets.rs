@@ -862,10 +862,6 @@ pub struct GameFonts {
     pub primary_scale_factor: f32,
     /// Per-fallback scale correction factors (same order as `fallbacks`).
     pub fallback_scale_factors: Vec<f32>,
-    /// Raw TTF bytes of the primary font (for external consumers like egui).
-    pub primary_bytes: Vec<u8>,
-    /// Raw TTF bytes of the fallback fonts (same order as `fallbacks`).
-    pub fallback_bytes: Vec<Vec<u8>>,
     /// CondBold font (WarHeliosCondCBold)
     pub cond_bold: FontArc,
     /// Scale correction factor for the cond_bold font.
@@ -1004,7 +1000,7 @@ fn compute_scale_factor(font: &FontArc) -> f32 {
 
 /// Load a Latin sans-serif font from a well-known OS location, used when the game
 /// VFS carries no usable TrueType face (older clients ship bitmap fonts only).
-fn load_system_fallback_font() -> Option<(FontArc, Vec<u8>)> {
+fn load_system_fallback_font() -> Option<FontArc> {
     const CANDIDATES: &[&str] = &[
         // Windows
         r"C:\Windows\Fonts\segoeui.ttf",
@@ -1019,10 +1015,10 @@ fn load_system_fallback_font() -> Option<(FontArc, Vec<u8>)> {
     ];
     for path in CANDIDATES {
         if let Ok(bytes) = std::fs::read(path)
-            && let Ok(font) = FontArc::try_from_vec(bytes.clone())
+            && let Ok(font) = FontArc::try_from_vec(bytes)
         {
             debug!(path, "Loaded system fallback font");
-            return Some((font, bytes));
+            return Some(font);
         }
     }
     None
@@ -1032,13 +1028,12 @@ fn load_system_fallback_font() -> Option<(FontArc, Vec<u8>)> {
 /// a single VFS. Returns None when the VFS carries no usable Warhelios TTF
 /// (older clients shipped bitmap fonts only).
 fn game_fonts_from_vfs(vfs: &VfsPath) -> Option<GameFonts> {
-    let load_font = |path: &str| -> Option<(FontArc, Vec<u8>)> {
+    let load_font = |path: &str| -> Option<FontArc> {
         let buf = read_vfs_file(vfs, path)?;
-        let raw_bytes = buf.clone();
         match FontArc::try_from_vec(buf) {
             Ok(font) => {
                 debug!(path, "Loaded game font");
-                Some((font, raw_bytes))
+                Some(font)
             }
             Err(_) => {
                 warn!(path, "Failed to parse game font");
@@ -1047,7 +1042,7 @@ fn game_fonts_from_vfs(vfs: &VfsPath) -> Option<GameFonts> {
         }
     };
 
-    let (primary, primary_bytes) = load_font("gui/fonts/Warhelios.ttf")
+    let primary = load_font("gui/fonts/Warhelios.ttf")
         .or_else(|| load_font("gui/fonts/Warhelios_Regular.ttf"))
         .or_else(|| load_font("gui/fonts/Warhelios_Bold.ttf"))?;
 
@@ -1056,10 +1051,7 @@ fn game_fonts_from_vfs(vfs: &VfsPath) -> Option<GameFonts> {
         "gui/fonts/Source_Han_Sans_JP_Bold_WH.ttf",
         "gui/fonts/Source_Han_Sans_CN_Bold_WH.ttf",
     ];
-    let fallbacks_with_bytes: Vec<(FontArc, Vec<u8>)> =
-        fallback_paths.iter().filter_map(|path| load_font(path)).collect();
-    let fallback_bytes: Vec<Vec<u8>> = fallbacks_with_bytes.iter().map(|(_, b)| b.clone()).collect();
-    let fallbacks: Vec<FontArc> = fallbacks_with_bytes.into_iter().map(|(f, _)| f).collect();
+    let fallbacks: Vec<FontArc> = fallback_paths.iter().filter_map(|path| load_font(path)).collect();
 
     let primary_scale_factor = compute_scale_factor(&primary);
     let fallback_scale_factors: Vec<f32> = fallbacks.iter().map(compute_scale_factor).collect();
@@ -1070,7 +1062,7 @@ fn game_fonts_from_vfs(vfs: &VfsPath) -> Option<GameFonts> {
 
     debug!(fallback_count = fallbacks.len(), primary_scale_factor, "Loaded game fonts");
 
-    Some(GameFonts { primary, fallbacks, primary_scale_factor, fallback_scale_factors, primary_bytes, fallback_bytes, cond_bold, cond_bold_scale_factor })
+    Some(GameFonts { primary, fallbacks, primary_scale_factor, fallback_scale_factors, cond_bold, cond_bold_scale_factor })
 }
 
 /// Build a `GameFonts` from a system sans-serif face, used when no game TTF is
@@ -1078,16 +1070,16 @@ fn game_fonts_from_vfs(vfs: &VfsPath) -> Option<GameFonts> {
 fn system_game_fonts() -> GameFonts {
     warn!("no Warhelios TTF in game files (older client?); falling back to a system font");
     let cond_bold_bytes = include_bytes!("WarHeliosCondCBold.ttf").to_vec();
-    let cond_bold = FontArc::try_from_vec(cond_bold_bytes.clone()).expect("failed to load embedded WarHeliosCondCBold.ttf");
+    let cond_bold = FontArc::try_from_vec(cond_bold_bytes).expect("failed to load embedded WarHeliosCondCBold.ttf");
     let cond_bold_scale_factor = compute_scale_factor(&cond_bold);
-    let (primary, primary_bytes, primary_scale_factor) = match load_system_fallback_font() {
-        Some((font, bytes)) => {
+    let (primary, primary_scale_factor) = match load_system_fallback_font() {
+        Some(font) => {
             let sf = compute_scale_factor(&font);
-            (font, bytes, sf)
+            (font, sf)
         }
         None => {
             warn!("no system fallback font found; using embedded WarHeliosCondCBold as primary font");
-            (cond_bold.clone(), cond_bold_bytes.clone(), cond_bold_scale_factor)
+            (cond_bold.clone(), cond_bold_scale_factor)
         }
     };
     GameFonts {
@@ -1095,8 +1087,6 @@ fn system_game_fonts() -> GameFonts {
         fallbacks: Vec::new(),
         primary_scale_factor,
         fallback_scale_factors: Vec::new(),
-        primary_bytes,
-        fallback_bytes: Vec::new(),
         cond_bold,
         cond_bold_scale_factor,
     }
@@ -1136,10 +1126,9 @@ pub fn load_game_fonts_with_fallbacks_and_override(
         if let Ok(mut file) = std::fs::File::open(font_path) {
             let mut bytes = Vec::new();
             if file.read_to_end(&mut bytes).is_ok() {
-                if let Ok(primary) = FontArc::try_from_vec(bytes.clone()) {
+                if let Ok(primary) = FontArc::try_from_vec(bytes) {
                     let primary_scale_factor = compute_scale_factor(&primary);
                     base_fonts.primary = primary;
-                    base_fonts.primary_bytes = bytes;
                     base_fonts.primary_scale_factor = primary_scale_factor;
                     debug!(path = ?font_path, "Overrode primary font with custom TTF");
                 } else {

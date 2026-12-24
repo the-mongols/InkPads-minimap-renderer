@@ -139,7 +139,7 @@ pub fn survey_totals(totals: &SurveyTotals) {
         }
     }
 
-    let percent = |part: usize, whole: usize| if whole == 0 { 0.0 } else { 100. * part as f64 / whole as f64 };
+    let percent = |part: usize, whole: usize| 100. * part as f64 / whole as f64;
     println!();
     println!("Found {} replay files", totals.total);
     println!("- {} ({:.0}%) were parsed", totals.successes, percent(totals.successes, totals.total));

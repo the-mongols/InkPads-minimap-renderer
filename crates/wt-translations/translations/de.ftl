@@ -392,6 +392,15 @@ ui-replay-consumable_charges_unlimited = { $used } verwendet (unbegrenzte Ladung
 ui-replay-consumable_header_remaining = Übrig
 ui-replay-consumable_header_total = Gesamt
 ui-replay-consumable_charges_infinite = ∞
+ui-replay-consumable_sent_to = { $count ->
+    [1] Gesendet an { $ship } ({ $player })
+   *[other] Gesendet an { $ship } ({ $player }) x{ $count }
+}
+ui-replay-consumable_received_from = { $count ->
+    [1] { $consumable } von { $ship } ({ $player })
+   *[other] { $consumable } von { $ship } ({ $player }) x{ $count }
+}
+ui-replay-sections-supports_received = Erhaltene Unterstützungs-Verbrauchsgüter ({ $total }):
 ui-replay-autoload_latest = Neuestes Replay automatisch laden
 ui-replay-autoload_latest_tooltip = Ein Gefecht öffnen, sobald das Spiel es fertig geschrieben hat
 ui-replay-anonymize_names = Spielernamen anonymisieren
@@ -468,6 +477,7 @@ ui-replay-timeline_kind_cap_contested = Punkt umkämpft
 ui-replay-timeline_kind_cap_flipped = Punkt erobert
 ui-replay-timeline_kind_cap_being_captured = Punkt wird erobert
 ui-replay-timeline_kind_radar = Radar eingesetzt
+ui-replay-timeline_kind_support_consumable = Unterstützungsverbrauchsgut
 ui-replay-timeline_kind_advantage = Vorteilsänderung
 ui-replay-timeline_kind_disconnected = Verbindung getrennt
 
@@ -1043,6 +1053,30 @@ ui-renderer-advantage-strategic_threat = Strategische Bedrohung
 ui-renderer-advantage-total = Gesamt
 ui-renderer-advantage-hp_incomplete = HP/Schiffsdaten unvollständig. Nur Punktefaktoren werden angezeigt
 
+## ui.renderer.player_card
+ui-renderer-player_card-close = Schließen
+ui-renderer-pin-pin = Fokus anheften
+ui-renderer-pin-unpin = Fokus lösen
+ui-renderer-player_card-empty = Für diesen Spieler wurde nichts aufgezeichnet.
+ui-renderer-aim-target = Zielt auf { $ship } ({ $player })
+ui-renderer-aim-no_target = Kein Schiff nahe dem Zielpunkt
+ui-renderer-aim-locked = Erfasst
+ui-renderer-aim-estimated = Aus dem Zielpunkt geschätzt
+ui-renderer-aim-distance = Zielpunkt { $km } km entfernt
+ui-renderer-player_event-consumable = { $consumable } eingesetzt
+ui-renderer-player_event-support_sent = { $consumable } an { $ship } ({ $player }) gesendet
+ui-renderer-player_event-support_received = { $consumable } von { $ship } ({ $player }) erhalten
+ui-renderer-support-from = von { $ship } ({ $player })
+ui-renderer-support-remaining = noch { $seconds } s
+ui-renderer-support-no_limit = Ohne Zeitlimit
+ui-renderer-player_event-kill = { $ship } ({ $player }) zerstört
+ui-renderer-player_event-death = Zerstört von { $ship } ({ $player })
+ui-renderer-player_event-death_unattributed = Zerstört
+ui-renderer-player_event-heavy_damage = { $hp } HP verloren ({ $percent } %)
+ui-renderer-player_event-health_left = { $left } / { $max } HP übrig
+ui-renderer-player_event-cap_entered = { $cap } betreten
+ui-renderer-player_event-cap_captured = { $cap } erobert
+
 ## ui.renderer.context
 ui-renderer-context-show_trail = Spur anzeigen
 ui-renderer-context-disable_other_trails = Alle anderen Spuren deaktivieren
@@ -1058,6 +1092,7 @@ ui-renderer-context-disable_all = Alle deaktivieren
 ui-renderer-context-disable_other_ranges = Alle anderen Reichweiten deaktivieren
 ui-renderer-context-enable_all_ranges = Reichweiten aller Schiffe aktivieren
 ui-renderer-context-realtime_armor = Echtzeit-Panzerung anzeigen
+ui-renderer-context-show_events = Ereignisse anzeigen
 
 ## ui.renderer.controls
 ui-renderer-controls-jump_to_start = Zum Anfang springen
@@ -1094,6 +1129,7 @@ ui-renderer-settings-chat_label = Chat
 ui-renderer-settings-kill_feed = Abschussliste
 ui-renderer-settings-score_label = Punktestand
 ui-renderer-settings-score_timers = Punkte-Timer
+ui-renderer-settings-animations = Animationen
 ui-renderer-settings-team_advantage = Teamvorteil
 ui-renderer-settings-team_rosters = Teamaufstellungen
 ui-renderer-settings-stats_panel = Statistikpanel
@@ -1254,8 +1290,6 @@ ui-armor-angle_bad = über 45 Grad
 ui-armor-trajectory_ship = Schiff:
 ui-armor-trajectory_select_ship = Schiff auswählen
 ui-armor-trajectory_ship_tooltip = Das Schiff wählen, das die Granate für die Flugbahn liefert
-ui-armor-trajectory_add_ship = Feuerndes Schiff hinzufügen
-ui-armor-trajectory_add_ship_tooltip = Durchschlagsprüfung öffnen, um ein Schiff zu suchen und hinzuzufügen
 ui-armor-trajectory_shell = Granate:
 ui-armor-trajectory_select_shell = Granate auswählen
 ui-armor-trajectory_shell_tooltip = Die Granate für Flugbahnberechnungen wählen
@@ -1419,6 +1453,10 @@ advantage-absolute = Absolut
 advantage-strong = Stark
 advantage-moderate = Mäßig
 advantage-weak = Schwach
+renderer-roster-allies = Verbündete
+renderer-roster-enemies = Gegner
+renderer-roster-alive = { $alive } / { $total } am Leben
+renderer-roster-ping = PING { $hits }
 
 ## ui.search
 ui-search-edit_value = Wert bearbeiten
@@ -1800,6 +1838,8 @@ ui-replay-renderer-pause = Pause
 
 ## ui.renderer.annotations
 ui-renderer-annotations-title = Zeichenwerkzeuge
+ui-renderer-annotations-pin = Zeichenwerkzeuge anheften
+ui-renderer-annotations-unpin = Zeichenwerkzeuge lösen
 ui-renderer-annotations-undo = Rückgängig
 ui-renderer-annotations-redo = Wiederholen
 ui-renderer-annotations-ship_hint = Schiff suchen

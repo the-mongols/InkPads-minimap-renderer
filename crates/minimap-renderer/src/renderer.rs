@@ -294,7 +294,7 @@ fn heal_bright_amount(
         .into_iter()
         .flatten()
         .filter(|a| is_heal_consumable(&a.consumable))
-        .map(|a| a.activated_at.seconds() + a.duration - clock.seconds())
+        .map(|a| a.activated_at.seconds() + a.duration.map(|d| d.value()).unwrap_or(0.0) - clock.seconds())
         .rfind(|t| *t > 0.0);
     Some((rate * work_left.unwrap_or(slot.work_time)).max(0.0))
 }
@@ -325,7 +325,7 @@ fn consumable_availability(
     });
     let (active_now, reloading) = match last {
         Some(a) => {
-            let work_end = a.activated_at.seconds() + a.duration;
+            let work_end = a.activated_at.seconds() + a.duration.map(|d| d.value()).unwrap_or(0.0);
             let now = clock.seconds();
             (now < work_end, now >= work_end && now < work_end + reload_time)
         }
@@ -1526,7 +1526,7 @@ impl<'a> MinimapRenderer<'a> {
         let max_score = controller.scoring_rules().map(|r| r.team_win_score as i32).unwrap_or(1000);
         if self.options.show_score {
             let scores = controller.team_scores();
-            if scores.len() >= 2 || self.options.kots_layout {
+            if scores.len() >= 2 || self.options.kots_layout || self.options.inkpads_dual_layout {
                 // For KOTS, we determine North vs South spawn.
                 // If team 0 spawned South, we swap so that team 0 in the UI is ALWAYS North spawn!
                 let (friendly_idx, enemy_idx) = if swap { (1, 0) } else { (0, 1) };
@@ -2140,6 +2140,11 @@ impl<'a> MinimapRenderer<'a> {
                 } else {
                     continue;
                 };
+                let undetected_name_color = if ship_name.is_some() {
+                    Some(name_color.map(|c| [(c[0] as f32 * 0.72) as u8, (c[1] as f32 * 0.72) as u8, (c[2] as f32 * 0.72) as u8]).unwrap_or([180, 190, 205]))
+                } else {
+                    None
+                };
                 commands.push(DrawCommand::Ship {
                     entity_id: *entity_id,
                     pos: px,
@@ -2150,10 +2155,10 @@ impl<'a> MinimapRenderer<'a> {
                     opacity: UNDETECTED_OPACITY,
                     is_self: if self.options.kots_layout { false } else { relation.is_self() },
                     player_name: None,
-                    ship_name: None,
+                    ship_name: ship_name.clone(),
                     is_detected_teammate: false,
                     is_disconnected,
-                    name_color: None,
+                    name_color: undetected_name_color,
                 });
             }
         }
@@ -2332,7 +2337,7 @@ impl<'a> MinimapRenderer<'a> {
 
                 let mut icon_keys = Vec::new();
                 for active in consumables {
-                    let still_active = clock.seconds() < active.activated_at.seconds() + active.duration;
+                    let still_active = clock.seconds() < active.activated_at.seconds() + active.duration.map(|d| d.value()).unwrap_or(0.0);
                     let past_start = clock.seconds() >= active.activated_at.seconds();
                     if still_active && past_start {
                         // Collect icon key (avoid duplicate icons in merged replays)
@@ -2768,12 +2773,16 @@ impl<'a> MinimapRenderer<'a> {
         if self.options.show_stats_panel {
             let panel_x = (self.options.map_x_offset() + MINIMAP_SIZE) as i32;
             let panel_w = {
-                let base_w = if self.options.aspect_ratio_16_9 || self.options.kots_layout {
+                let base_w = if self.options.aspect_ratio_16_9 || self.options.kots_layout || self.options.inkpads_dual_layout {
                     self.options.stats_panel_width.unwrap_or(STATS_PANEL_WIDTH_16_9)
                 } else {
                     self.options.stats_panel_width.unwrap_or(STATS_PANEL_WIDTH)
                 };
-                if self.options.stats_panel_width.is_none() && self.options.large_elements && !self.options.kots_layout {
+                if self.options.stats_panel_width.is_none()
+                    && self.options.large_elements
+                    && !self.options.kots_layout
+                    && !self.options.inkpads_dual_layout
+                {
                     (base_w as f32 * 1.8f32).round() as i32
                 } else {
                     base_w as i32
@@ -2785,18 +2794,11 @@ impl<'a> MinimapRenderer<'a> {
                 let raw_leverage = 1.0 + (team_advantage_result.breakdown.total.0 - team_advantage_result.breakdown.total.1).abs() / 100.0;
                 let leverage_index = raw_leverage.clamp(1.0, 2.5);
 
-                let friendly_game_team = if swap { 1 } else { 0 };
-                let enemy_game_team = if swap { 0 } else { 1 };
-
                 let mut team0_rows: Vec<crate::draw_command::TeammateTableRow> = Vec::new();
                 let mut team1_rows: Vec<crate::draw_command::TeammateTableRow> = Vec::new();
-                let dead = controller.dead_ships();
 
                 for player in controller.player_entities().values() {
-                    let is_spec = player.relation().value() == 3
-                        || player.vehicle().id().raw() == 0
-                        || (player.initial_state().team_id() != 0 && player.initial_state().team_id() != 1);
-                    if is_spec {
+                    if is_spectator_player(player) {
                         continue;
                     }
                     let p_team = player.initial_state().team_id();
@@ -2806,120 +2808,7 @@ impl<'a> MinimapRenderer<'a> {
                         continue;
                     }
 
-                    let entity_id = player.initial_state().entity_id();
-                    let vehicle_props = controller.vehicle_props(entity_id);
-                    let hp_max = vehicle_props.as_ref().and_then(|p| p.max_health()).unwrap_or(0.0);
-                    let hp_cur = vehicle_props.as_ref().map(|p| p.health()).unwrap_or(0.0);
-                    let is_dead = dead.contains_key(&entity_id) || (hp_max > 0.0 && hp_cur <= 0.0);
-
-                    let kills =
-                        controller.kills().iter().filter(|k| k.killer == Some(entity_id) && k.clock <= clock).count()
-                            as u32;
-
-                    let damage_dealt = self
-                        .damage_events
-                        .get(&entity_id)
-                        .map(|events| events.iter().take_while(|e| e.clock <= clock).map(|e| e.amount).sum::<f32>())
-                        .unwrap_or(0.0) as u32;
-
-                    let damage_received = (hp_max - hp_cur).max(0.0) as u32;
-
-                    let player_name = self.player_names.get(&entity_id).cloned().unwrap_or_else(|| player.initial_state().username().to_string());
-                    let clan_tag = self.player_clan_tags.get(&entity_id).cloned().or_else(|| {
-                        let c = player.initial_state().clan();
-                        if !c.is_empty() { Some(c.to_string()) } else { None }
-                    });
-                    let ship_name = self.game_params.localized_name_from_param(player.vehicle()).unwrap_or_default();
-                    let ship_species = player.vehicle().species().and_then(species_key);
-
-                    let death_clock = controller.kills().iter().find(|k| k.victim == entity_id).map(|k| k.clock);
-                    let is_t_dead = death_clock.is_some_and(|d| clock >= d);
-
-                    let wpa_score = if is_t_dead {
-                        if let Some(&locked) = self.locked_teammates_wpa.get(&entity_id) {
-                            locked
-                        } else {
-                            let eval_clock = death_clock.unwrap_or(clock);
-                            let score = calculate_player_wpa(
-                                entity_id,
-                                eval_clock,
-                                1.0,
-                                &self.damage_events,
-                                controller,
-                                hp_cur,
-                                hp_max,
-                                damage_dealt,
-                                damage_received,
-                                kills,
-                            ) as f32;
-                            self.locked_teammates_wpa.insert(entity_id, score);
-                            score
-                        }
-                    } else {
-                        calculate_player_wpa(
-                            entity_id,
-                            clock,
-                            leverage_index,
-                            &self.damage_events,
-                            controller,
-                            hp_cur,
-                            hp_max,
-                            damage_dealt,
-                            damage_received,
-                            kills,
-                        ) as f32
-                    };
-
-                    let (cits, torps) = self.combat_hits.get(&entity_id).map(|hits| {
-                        let mut c = 0u32;
-                        let mut t = 0u32;
-                        for h in hits.iter().take_while(|h| h.clock <= clock) {
-                            if h.is_citadel { c += 1; }
-                            if h.is_torpedo { t += 1; }
-                        }
-                        (c, t)
-                    }).unwrap_or((0, 0));
-
-                    let f_key_status = if let Some(props) = vehicle_props.as_ref() {
-                        if props.is_in_rage_mode() {
-                            Some("ACTIVE".to_string())
-                        } else if props.selected_weapon()
-                            == Some(&wows_replays::analyzer::decoder::Recognized::Known(
-                                wowsunpack::game_types::WeaponType::Secondaries,
-                            ))
-                        {
-                            Some("SEC".to_string())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    let f_activations = self
-                        .combat_instructions
-                        .get(&entity_id)
-                        .map(|clks| clks.iter().filter(|c| c.0 <= clock.0).count() as u32)
-                        .unwrap_or(0);
-
-                    let row = crate::draw_command::TeammateTableRow {
-                        player_name,
-                        clan_tag,
-                        ship_name,
-                        ship_species,
-                        wpa: wpa_score,
-                        damage: damage_dealt,
-                        hp_cur: hp_cur.max(0.0) as u32,
-                        hp_max: hp_max.max(0.0) as u32,
-                        received: damage_received,
-                        kills,
-                        is_dead,
-                        citadels: cits,
-                        torp_hits: torps,
-                        f_key_status,
-                        f_key_activations: f_activations,
-                    };
-
+                    let row = self.build_table_row(controller, player, clock, leverage_index);
                     if is_team0 {
                         team0_rows.push(row);
                     } else {
@@ -2927,17 +2816,8 @@ impl<'a> MinimapRenderer<'a> {
                     }
                 }
 
-                team0_rows.sort_by(|a, b| {
-                    let order_a = species_hierarchy(a.ship_species.as_deref());
-                    let order_b = species_hierarchy(b.ship_species.as_deref());
-                    order_a.cmp(&order_b).then_with(|| a.player_name.cmp(&b.player_name))
-                });
-
-                team1_rows.sort_by(|a, b| {
-                    let order_a = species_hierarchy(a.ship_species.as_deref());
-                    let order_b = species_hierarchy(b.ship_species.as_deref());
-                    order_a.cmp(&order_b).then_with(|| a.player_name.cmp(&b.player_name))
-                });
+                sort_table_rows(&mut team0_rows);
+                sort_table_rows(&mut team1_rows);
 
                 commands.push(DrawCommand::KotsDualTables {
                     x: panel_x,
@@ -2949,6 +2829,40 @@ impl<'a> MinimapRenderer<'a> {
                     team0_is_north: true,
                     team0_rows,
                     team1_rows,
+                });
+            } else if self.options.inkpads_dual_layout {
+                let team_advantage_result = self.calculate_team_advantage(controller, swap);
+                let raw_leverage = 1.0 + (team_advantage_result.breakdown.total.0 - team_advantage_result.breakdown.total.1).abs() / 100.0;
+                let leverage_index = raw_leverage.clamp(1.0, 2.5);
+
+                let mut friendly_rows: Vec<crate::draw_command::TeammateTableRow> = Vec::new();
+                let mut enemy_rows: Vec<crate::draw_command::TeammateTableRow> = Vec::new();
+
+                for player in controller.player_entities().values() {
+                    if is_spectator_player(player) {
+                        continue;
+                    }
+                    let relation = player.relation();
+                    let row = self.build_table_row(controller, player, clock, leverage_index);
+                    if relation.is_self() || relation.is_ally() {
+                        friendly_rows.push(row);
+                    } else if relation.is_enemy() {
+                        enemy_rows.push(row);
+                    }
+                }
+
+                sort_table_rows(&mut friendly_rows);
+                sort_table_rows(&mut enemy_rows);
+
+                commands.push(DrawCommand::InkpadsDualTables {
+                    x: panel_x,
+                    y: 0,
+                    width: panel_w,
+                    height: 1280,
+                    friendly_name: team0_name,
+                    enemy_name: team1_name,
+                    friendly_rows,
+                    enemy_rows,
                 });
             } else {
                 // The score bar spans only the minimap width, not this side strip, so
@@ -3163,7 +3077,7 @@ impl<'a> MinimapRenderer<'a> {
                                     .rfind(|a| a.consumable == inv.consumable)
                                     .map(|a| {
                                         let now = clock.seconds();
-                                        let work_end = a.activated_at.seconds() + a.duration;
+                                        let work_end = a.activated_at.seconds() + a.duration.map(|d| d.value()).unwrap_or(0.0);
                                         now < work_end
                                     })
                                     .unwrap_or(false)
@@ -3366,215 +3280,104 @@ impl<'a> MinimapRenderer<'a> {
             activity_entries.sort_by(|a, b| a.clock.cmp(&b.clock));
 
             if self.options.inkpads_layout {
-                use crate::draw_command::TeammateTableRow;
-
-                struct RawTeammateData {
-                    entity_id: EntityId,
-                    player_name: String,
-                    clan_tag: Option<String>,
-                    ship_name: String,
-                    ship_species: Option<String>,
-                    hp_cur: f32,
-                    hp_max: f32,
-                    damage_dealt: u32,
-                    kills: u32,
-                    damage_received: u32,
-                    is_dead: bool,
-                }
-
-                let mut raw_teammates: Vec<RawTeammateData> = Vec::new();
-                let dead = controller.dead_ships();
-
-                for player in controller.player_entities().values() {
-                    let entity_id = player.initial_state().entity_id();
-                    let relation = player.relation();
-                    if relation.is_self() || !relation.is_ally() {
-                        continue;
-                    }
-
-                    let vehicle_props = controller.vehicle_props(entity_id);
-                    let hp_max = vehicle_props.as_ref().and_then(|p| p.max_health()).unwrap_or(0.0);
-                    let hp_cur = vehicle_props.as_ref().map(|p| p.health()).unwrap_or(0.0);
-                    let is_dead = dead.contains_key(&entity_id) || (hp_max > 0.0 && hp_cur <= 0.0);
-
-                    let kills =
-                        controller.kills().iter().filter(|k| k.killer == Some(entity_id) && k.clock <= clock).count()
-                            as u32;
-
-                    let damage_dealt = self
-                        .damage_events
-                        .get(&entity_id)
-                        .map(|events| events.iter().take_while(|e| e.clock <= clock).map(|e| e.amount).sum::<f32>())
-                        .unwrap_or(0.0) as u32;
-
-                    let damage_received = (hp_max - hp_cur).max(0.0) as u32;
-
-                    let player_name = self.player_names.get(&entity_id).cloned().unwrap_or_else(|| player.initial_state().username().to_string());
-                    let clan_tag = self.player_clan_tags.get(&entity_id).cloned().or_else(|| {
-                        let c = player.initial_state().clan();
-                        if !c.is_empty() { Some(c.to_string()) } else { None }
-                    });
-                    let ship_name = self.game_params.localized_name_from_param(player.vehicle()).unwrap_or_default();
-                    let ship_species = player.vehicle().species().and_then(species_key);
-
-                    raw_teammates.push(RawTeammateData {
-                        entity_id,
-                        player_name,
-                        clan_tag,
-                        ship_name,
-                        ship_species,
-                        hp_cur,
-                        hp_max,
-                        damage_dealt,
-                        kills,
-                        damage_received,
-                        is_dead,
-                    });
-                }
-
                 // Sabermetric Win Probability Added (WPA) calculation:
                 // Leverage index Lt based on current advantage gap
                 let team_advantage_result = self.calculate_team_advantage(controller, swap);
                 let raw_leverage = 1.0 + (team_advantage_result.breakdown.total.0 - team_advantage_result.breakdown.total.1).abs() / 100.0;
                 let leverage_index = raw_leverage.clamp(1.0, 2.5);
 
-                let mut table_rows: Vec<TeammateTableRow> = Vec::new();
-                for t in raw_teammates {
-                    let death_clock = controller.kills().iter().find(|k| k.victim == t.entity_id).map(|k| k.clock);
-                    let is_t_dead = death_clock.is_some_and(|d| clock >= d);
+                let mut friendly_rows: Vec<crate::draw_command::TeammateTableRow> = Vec::new();
+                let mut enemy_rows: Vec<crate::draw_command::TeammateTableRow> = Vec::new();
 
-                    let wpa_score = if is_t_dead {
-                        if let Some(&locked) = self.locked_teammates_wpa.get(&t.entity_id) {
-                            locked
-                        } else {
-                            let eval_clock = death_clock.unwrap_or(clock);
-                            let score = calculate_player_wpa(
-                                t.entity_id,
-                                eval_clock,
-                                1.0,
-                                &self.damage_events,
-                                controller,
-                                t.hp_cur,
-                                t.hp_max,
-                                t.damage_dealt,
-                                t.damage_received,
-                                t.kills,
-                            ) as f32;
-                            self.locked_teammates_wpa.insert(t.entity_id, score);
-                            score
-                        }
-                    } else {
-                        calculate_player_wpa(
-                            t.entity_id,
-                            clock,
-                            leverage_index,
-                            &self.damage_events,
-                            controller,
-                            t.hp_cur,
-                            t.hp_max,
-                            t.damage_dealt,
-                            t.damage_received,
-                            t.kills,
-                        ) as f32
-                    };
+                for player in controller.player_entities().values() {
+                    if is_spectator_player(player) {
+                        continue;
+                    }
+                    let relation = player.relation();
+                    if relation.is_self() {
+                        continue;
+                    }
+                    let row = self.build_table_row(controller, player, clock, leverage_index);
+                    if relation.is_ally() {
+                        friendly_rows.push(row);
+                    } else if relation.is_enemy() {
+                        enemy_rows.push(row);
+                    }
+                }
 
-                    let (cits, torps) = self.combat_hits.get(&t.entity_id).map(|hits| {
-                        let mut c = 0u32;
-                        let mut t = 0u32;
-                        for h in hits.iter().take_while(|h| h.clock <= clock) {
-                            if h.is_citadel { c += 1; }
-                            if h.is_torpedo { t += 1; }
-                        }
-                        (c, t)
-                    }).unwrap_or((0, 0));
+                sort_table_rows(&mut friendly_rows);
+                sort_table_rows(&mut enemy_rows);
 
-                    let f_key_status = if let Some(props) = controller.vehicle_props(t.entity_id) {
-                        if props.is_in_rage_mode() {
-                            Some("ACTIVE".to_string())
-                        } else if props.selected_weapon()
-                            == Some(&wows_replays::analyzer::decoder::Recognized::Known(
-                                wowsunpack::game_types::WeaponType::Secondaries,
-                            ))
-                        {
-                            Some("SEC".to_string())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                // Hard-set boundaries for Profile 1:
+                // Top self StatsDamage ends at y = 476
+                // Bottom InkpadsInLineFeeds occupies bottom ~190-200px of the 1200px panel
+                let top_boundary_y = 476;
+                let table_gap = 10;
+                let bot_min_h = 186;
+                let panel_bottom = 1200;
+                let max_tables_h = panel_bottom - top_boundary_y - bot_min_h - 6;
 
-                    let f_activations = self
-                        .combat_instructions
-                        .get(&t.entity_id)
-                        .map(|clks| clks.iter().filter(|c| c.0 <= clock.0).count() as u32)
-                        .unwrap_or(0);
+                let friendly_count = friendly_rows.len() as i32;
+                let enemy_count = enemy_rows.len() as i32;
 
-                    table_rows.push(TeammateTableRow {
-                        player_name: t.player_name,
-                        clan_tag: t.clan_tag,
-                        ship_name: t.ship_name,
-                        ship_species: t.ship_species,
-                        wpa: wpa_score as f32,
-                        damage: t.damage_dealt,
-                        hp_cur: t.hp_cur.max(0.0) as u32,
-                        hp_max: t.hp_max.max(0.0) as u32,
-                        received: t.damage_received,
-                        kills: t.kills,
-                        is_dead: t.is_dead,
-                        citadels: cits,
-                        torp_hits: torps,
-                        f_key_status,
-                        f_key_activations: f_activations,
+                // Ideal heights for CB (6 friendly, 7 enemy) while scaling cleanly for larger modes
+                let base_f_row_h = if friendly_count > 9 { 24 } else { 35 };
+                let base_e_row_h = if enemy_count > 9 { 24 } else { 33 };
+                let friendly_overhead = 56; // header (32) + padding (24)
+                let enemy_overhead = 44; // header (32) + padding (12)
+
+                let mut friendly_h = if friendly_count > 0 {
+                    friendly_overhead + friendly_count * base_f_row_h
+                } else {
+                    0
+                };
+                let mut enemy_h = if enemy_count > 0 {
+                    enemy_overhead + enemy_count * base_e_row_h
+                } else {
+                    0
+                };
+
+                let gap_h = if friendly_h > 0 && enemy_h > 0 { table_gap } else { 0 };
+                if friendly_h + gap_h + enemy_h > max_tables_h && (friendly_count + enemy_count) > 0 {
+                    let avail_rows_h = (max_tables_h - gap_h
+                        - if friendly_count > 0 { friendly_overhead } else { 0 }
+                        - if enemy_count > 0 { enemy_overhead } else { 0 })
+                    .max(0);
+                    let total_rows = friendly_count + enemy_count;
+                    let shared_row_h = (avail_rows_h / total_rows).max(20);
+                    friendly_h = if friendly_count > 0 { friendly_overhead + friendly_count * shared_row_h } else { 0 };
+                    enemy_h = if enemy_count > 0 { enemy_overhead + enemy_count * shared_row_h } else { 0 };
+                }
+
+                let friendly_y = top_boundary_y;
+                if friendly_h > 0 {
+                    commands.push(DrawCommand::InkpadsTeammateTable {
+                        x: panel_x,
+                        y: friendly_y,
+                        width: panel_w,
+                        height: friendly_h,
+                        rows: friendly_rows,
                     });
                 }
 
-                let teammate_count = table_rows.len();
-                // Dynamically calculate table height based on exact row count:
-                // Header (40px) + (teammate_count * 38px row height)
-                // 3 rows (Brawl): 154px | 6 rows (Clan): 268px | 8 rows (Ranked): 344px | 11 rows (Random): 458px
-                let table_row_h = if teammate_count > 9 { 34 } else { 38 };
-                let table_h = 40 + (teammate_count as i32 * table_row_h);
+                let enemy_y = friendly_y + friendly_h + gap_h;
+                if enemy_h > 0 {
+                    commands.push(DrawCommand::InkpadsEnemyTable {
+                        x: panel_x,
+                        y: enemy_y,
+                        width: panel_w,
+                        height: enemy_h,
+                        rows: enemy_rows,
+                    });
+                }
 
-                // Hard-set boundaries:
-                // Top section ends at y = 476
-                // Bottom section starts at y = 1000 (fixed 200px height)
-                let top_boundary_y = 476;
-                let bot_boundary_y = 1000;
-                let bot_h = 200;
-
-                // Center the table + ribbons group dynamically inside the middle available region (y = 260 to 1000)
-                let ribbon_h = 50;
-                let ribbon_gap = 20; // vertical gap between table and ribbons
-                let middle_group_h = table_h + ribbon_gap + ribbon_h;
-
-                let available_middle_h = bot_boundary_y - top_boundary_y; // 740px available
-                let table_y = top_boundary_y + (available_middle_h - middle_group_h).max(0) / 2;
-
-                commands.push(DrawCommand::InkpadsTeammateTable {
-                    x: panel_x,
-                    y: table_y,
-                    width: panel_w,
-                    height: table_h,
-                    rows: table_rows,
-                });
-
-                // Ribbons strip: placed below table with ribbon_gap
-                let ribbon_y = table_y + table_h + ribbon_gap;
-                commands.push(DrawCommand::StatsRibbons {
-                    x: panel_x,
-                    y: ribbon_y,
-                    width: panel_w,
-                    ribbons,
-                    large_format: false,
-                });
-
-                // Bottom combat feeds: anchored at fixed y = 1000 with 200px height
+                let feeds_y = (enemy_y + enemy_h + 8).min(panel_bottom - bot_min_h);
+                let feeds_h = (panel_bottom - feeds_y).max(160);
                 commands.push(DrawCommand::InkpadsInLineFeeds {
                     x: panel_x,
-                    y: bot_boundary_y,
+                    y: feeds_y,
                     width: panel_w,
-                    height: bot_h,
+                    height: feeds_h,
                     entries: activity_entries,
                 });
             } else {
@@ -3603,6 +3406,183 @@ impl<'a> MinimapRenderer<'a> {
     commands.sort_by_key(|c| c.z_order());
     commands
 }
+
+    /// Build a single [`TeammateTableRow`] for either friendly or enemy team tables.
+    fn build_table_row(
+        &mut self,
+        controller: &BattleView<'_>,
+        player: &wows_replays::analyzer::battle_controller::Player,
+        clock: GameClock,
+        leverage_index: f32,
+    ) -> crate::draw_command::TeammateTableRow {
+        let entity_id = player.initial_state().entity_id();
+        let dead = controller.dead_ships();
+        let vehicle_props = controller.vehicle_props(entity_id);
+        let hp_max = vehicle_props.as_ref().and_then(|p| p.max_health()).unwrap_or(0.0);
+        let hp_cur = vehicle_props.as_ref().map(|p| p.health()).unwrap_or(0.0);
+        let is_dead = dead.contains_key(&entity_id) || (hp_max > 0.0 && hp_cur <= 0.0);
+
+        let kills =
+            controller.kills().iter().filter(|k| k.killer == Some(entity_id) && k.clock <= clock).count() as u32;
+
+        let damage_dealt = self
+            .damage_events
+            .get(&entity_id)
+            .map(|events| events.iter().take_while(|e| e.clock <= clock).map(|e| e.amount).sum::<f32>())
+            .unwrap_or(0.0) as u32;
+
+        let damage_received = (hp_max - hp_cur).max(0.0) as u32;
+
+        let player_name = self
+            .player_names
+            .get(&entity_id)
+            .cloned()
+            .unwrap_or_else(|| player.initial_state().username().to_string());
+        let clan_tag = self.player_clan_tags.get(&entity_id).cloned().or_else(|| {
+            let c = player.initial_state().clan();
+            if !c.is_empty() { Some(c.to_string()) } else { None }
+        });
+        let ship_name = self.game_params.localized_name_from_param(player.vehicle()).unwrap_or_default();
+        let ship_species = player.vehicle().species().and_then(species_key);
+
+        let death_clock = controller.kills().iter().find(|k| k.victim == entity_id).map(|k| k.clock);
+        let is_t_dead = death_clock.is_some_and(|d| clock >= d);
+
+        let wpa_score = if is_t_dead {
+            if let Some(&locked) = self.locked_teammates_wpa.get(&entity_id) {
+                locked
+            } else {
+                let eval_clock = death_clock.unwrap_or(clock);
+                let score = calculate_player_wpa(
+                    entity_id,
+                    eval_clock,
+                    1.0,
+                    &self.damage_events,
+                    controller,
+                    hp_cur,
+                    hp_max,
+                    damage_dealt,
+                    damage_received,
+                    kills,
+                ) as f32;
+                self.locked_teammates_wpa.insert(entity_id, score);
+                score
+            }
+        } else {
+            calculate_player_wpa(
+                entity_id,
+                clock,
+                leverage_index,
+                &self.damage_events,
+                controller,
+                hp_cur,
+                hp_max,
+                damage_dealt,
+                damage_received,
+                kills,
+            ) as f32
+        };
+
+        let (cits, torps) = self
+            .combat_hits
+            .get(&entity_id)
+            .map(|hits| {
+                let mut c = 0u32;
+                let mut t = 0u32;
+                for h in hits.iter().take_while(|h| h.clock <= clock) {
+                    if h.is_citadel {
+                        c += 1;
+                    }
+                    if h.is_torpedo {
+                        t += 1;
+                    }
+                }
+                (c, t)
+            })
+            .unwrap_or((0, 0));
+
+        let f_key_status = if let Some(props) = vehicle_props.as_ref() {
+            if props.is_in_rage_mode() {
+                Some("ACTIVE".to_string())
+            } else if props.selected_weapon()
+                == Some(&wows_replays::analyzer::decoder::Recognized::Known(
+                    wowsunpack::game_types::WeaponType::Secondaries,
+                ))
+            {
+                Some("SEC".to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let f_activations = self
+            .combat_instructions
+            .get(&entity_id)
+            .map(|clks| clks.iter().filter(|c| c.0 <= clock.0).count() as u32)
+            .unwrap_or(0);
+
+        let radar_hydro_status = if is_dead {
+            None
+        } else if let Some(active_list) = controller.active_consumables().get(&entity_id) {
+            let mut radar_active = false;
+            let mut hydro_active = false;
+            for active in active_list {
+                let still_active = clock.seconds()
+                    < active.activated_at.seconds() + active.duration.map(|d| d.value()).unwrap_or(0.0);
+                let past_start = clock.seconds() >= active.activated_at.seconds();
+                if still_active && past_start {
+                    match active.consumable.known() {
+                        Some(Consumable::Radar) => radar_active = true,
+                        Some(Consumable::HydroacousticSearch) => hydro_active = true,
+                        _ => {}
+                    }
+                }
+            }
+            match (radar_active, hydro_active) {
+                (true, true) => Some("BOTH".to_string()),
+                (true, false) => Some("RADAR".to_string()),
+                (false, true) => Some("HYDRO".to_string()),
+                (false, false) => None,
+            }
+        } else {
+            None
+        };
+
+        crate::draw_command::TeammateTableRow {
+            player_name,
+            clan_tag,
+            ship_name,
+            ship_species,
+            wpa: wpa_score,
+            damage: damage_dealt,
+            hp_cur: hp_cur.max(0.0) as u32,
+            hp_max: hp_max.max(0.0) as u32,
+            received: damage_received,
+            kills,
+            is_dead,
+            citadels: cits,
+            torp_hits: torps,
+            f_key_status,
+            f_key_activations: f_activations,
+            radar_hydro_status,
+        }
+    }
+}
+
+fn is_spectator_player(player: &wows_replays::analyzer::battle_controller::Player) -> bool {
+    player.relation().value() == 3
+        || player.vehicle().id().raw() == 0
+        || (player.initial_state().team_id() != 0 && player.initial_state().team_id() != 1)
+}
+
+fn sort_table_rows(rows: &mut [crate::draw_command::TeammateTableRow]) {
+    rows.sort_by(|a, b| {
+        let order_a = species_hierarchy(a.ship_species.as_deref());
+        let order_b = species_hierarchy(b.ship_species.as_deref());
+        order_a.cmp(&order_b).then_with(|| a.player_name.cmp(&b.player_name))
+    });
 }
 
 /// English fallback name for a ribbon when translation is unavailable.
@@ -4152,6 +4132,7 @@ pub fn should_infer_team_names(
 ) -> bool {
     options.kots_layout
         || options.inkpads_layout
+        || options.inkpads_dual_layout
         || has_merged_perspectives
         || battle_type
             .known()
@@ -4681,6 +4662,9 @@ mod kots_normalization_tests {
 
         let inkpads_opts = crate::config::RenderOptions { inkpads_layout: true, ..Default::default() };
         assert!(super::should_infer_team_names(&inkpads_opts, false, Recognized::Known(BattleType::Random)));
+
+        let inkpads_dual_opts = crate::config::RenderOptions { inkpads_dual_layout: true, ..Default::default() };
+        assert!(super::should_infer_team_names(&inkpads_dual_opts, false, Recognized::Known(BattleType::Random)));
     }
 
     #[test]

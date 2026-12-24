@@ -24,7 +24,9 @@ use crate::error::ModFolderError;
 use crate::rpc::entitydefs::EntitySpec;
 use crate::rpc::entitydefs::parse_scripts;
 
-/// List all available build numbers in the game directory's `bin/` folder, sorted ascending.
+/// List the build numbers in the game directory's `bin/` folder that hold an `idx` directory,
+/// sorted ascending. The game leaves a build's folder behind without its `idx` after an update,
+/// and nothing can be read from it.
 pub fn list_available_builds(game_dir: &Path) -> Result<Vec<u32>, GameDataError> {
     let bin_dir = game_dir.join("bin");
     let mut builds: Vec<u32> = Vec::new();
@@ -32,6 +34,7 @@ pub fn list_available_builds(game_dir: &Path) -> Result<Vec<u32>, GameDataError>
         let entry = entry?;
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
             && let Some(build_num) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok())
+            && entry.path().join("idx").is_dir()
         {
             builds.push(build_num);
         }
@@ -54,42 +57,21 @@ pub struct GameResources {
     pub vfs: VfsPath,
 }
 
-type IdxParseResult = (Vec<idx::IdxFile>, Vec<(String, idx::IdxError)>);
-
-/// Read and parse `.idx` files in deterministic filename order, skipping unreadable ones with a warning.
-fn parse_idx_dir(idx_dir: &Path) -> Result<IdxParseResult, GameDataError> {
-    let mut entries: Vec<_> = read_dir(idx_dir)?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .collect();
-    entries.sort_by_key(|e| e.file_name());
-
-    let mut idx_files = Vec::new();
-    let mut idx_errors = Vec::new();
-    for entry in entries {
-        let path = entry.path();
-        let file_data = std::fs::read(&path)?;
-        match idx::parse(&file_data) {
-            Ok(parsed) => idx_files.push(parsed),
-            Err(e) => {
-                let filename = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-                let header_hex: String =
-                    file_data.iter().take(16).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
-                tracing::warn!(file = %filename, error = %e, header = %header_hex, "Failed to parse idx file, skipping");
-                idx_errors.push((filename, e));
-            }
-        }
-    }
-    Ok((idx_files, idx_errors))
-}
-
 /// Load game resources (entity specs, VFS) from a game directory,
 /// using the build number that matches the replay version.
 pub fn load_game_resources(game_dir: &Path, replay_version: &Version) -> Result<GameResources, GameDataError> {
     let build = find_matching_build(game_dir, replay_version)?;
 
     let idx_dir = game_dir.join("bin").join(build.to_string()).join("idx");
-    let (idx_files, _) = parse_idx_dir(&idx_dir)?;
+    let mut idx_files = Vec::new();
+
+    for entry in read_dir(&idx_dir)? {
+        let entry = entry?;
+        if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            let file_data = std::fs::read(entry.path())?;
+            idx_files.push(idx::parse(&file_data)?);
+        }
+    }
 
     let pkgs_path = game_dir.join("res_packages");
     if !pkgs_path.exists() {
@@ -207,8 +189,26 @@ pub fn build_game_vfs_for_build(game_dir: &Path, build: u32, assets: AssetsBin) 
         bail!("idx directory not found: {}", idx_dir.display());
     }
 
-    let (idx_files, idx_errors) = parse_idx_dir(&idx_dir)
-        .map_err(|e| rootcause::report!("Failed to read idx dir {}: {e}", idx_dir.display()))?;
+    let mut idx_files = Vec::new();
+    let mut idx_errors = Vec::new();
+    for entry in read_dir(&idx_dir).context_with(|| format!("Failed to read idx dir: {}", idx_dir.display()))? {
+        let entry = entry?;
+        if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            let path = entry.path();
+            let data = std::fs::read(&path).attach_with(|| format!("path: {}", path.display()))?;
+            match idx::parse(&data) {
+                Ok(parsed) => idx_files.push(parsed),
+                Err(e) => {
+                    let filename = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    // Log the first 16 bytes as hex for debugging unknown formats
+                    let header_hex: String =
+                        data.iter().take(16).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+                    eprintln!("WARN: Failed to parse idx file {filename}: {e} (header: {header_hex})");
+                    idx_errors.push((filename, e));
+                }
+            }
+        }
+    }
     if idx_files.is_empty() && !idx_errors.is_empty() {
         let names: Vec<_> = idx_errors.iter().map(|(n, e)| format!("{n}: {e}")).collect();
         bail!("All idx files failed to parse for build {build}:\n  {}", names.join("\n  "));
@@ -349,5 +349,18 @@ mod tests {
         std::fs::remove_dir_all(&game_dir).unwrap();
 
         assert_eq!(folder.unwrap(), game_dir.join("res_mods").join("0.6.13.0"));
+    }
+
+    #[test]
+    fn a_build_folder_without_an_idx_directory_is_not_available() {
+        let game_dir = std::env::temp_dir().join(format!("wowsunpack-available-builds-{}", std::process::id()));
+        for dir in ["bin/10846255", "bin/13533378/idx", "bin/13699633/idx", "bin/other/idx"] {
+            std::fs::create_dir_all(game_dir.join(dir)).unwrap();
+        }
+
+        let builds = list_available_builds(&game_dir);
+        std::fs::remove_dir_all(&game_dir).unwrap();
+
+        assert_eq!(builds.unwrap(), [13533378, 13699633]);
     }
 }

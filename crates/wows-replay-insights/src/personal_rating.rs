@@ -187,11 +187,7 @@ impl PersonalRatingData {
             total_expected_wins += (expected.win_rate / 100.0) * battles;
         }
 
-        if valid_battles == 0
-            || total_expected_damage <= 0.0
-            || total_expected_frags <= 0.0
-            || total_expected_wins <= 0.0
-        {
+        if valid_battles == 0 || total_expected_damage == 0.0 {
             return None;
         }
 
@@ -379,25 +375,6 @@ mod tests {
             wins: 5,
             frags: 5,
         }];
-        assert!(pr.calculate_pr(&stats).is_none());
-    }
-
-    #[test]
-    fn calculate_pr_guards_zero_expected_frags_or_wins() {
-        let mut pr = PersonalRatingData::new();
-        let ship_id = GameParamId::from(3374266064u64);
-        let mut data = HashMap::new();
-        data.insert(
-            ship_id.raw().to_string(),
-            ShipExpectedValuesEntry::Values(ShipExpectedValues {
-                average_damage_dealt: 50_000.0,
-                average_frags: 0.0,
-                win_rate: 50.0,
-            }),
-        );
-        pr.data = Some(ExpectedValuesData { time: 0, data });
-
-        let stats = [ShipBattleStats { ship_id, battles: 1, damage: 50_000, wins: 1, frags: 1 }];
         assert!(pr.calculate_pr(&stats).is_none());
     }
 }

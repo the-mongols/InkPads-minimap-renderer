@@ -353,6 +353,15 @@ ui-replay-consumable_charges_unlimited = ใช้ไป { $used } ครั้�
 ui-replay-consumable_header_remaining = คงเหลือ
 ui-replay-consumable_header_total = ทั้งหมด
 ui-replay-consumable_charges_infinite = ∞
+ui-replay-consumable_sent_to = { $count ->
+    [1] ส่งให้ { $ship } ({ $player })
+   *[other] ส่งให้ { $ship } ({ $player }) x{ $count }
+}
+ui-replay-consumable_received_from = { $count ->
+    [1] { $consumable } จาก { $ship } ({ $player })
+   *[other] { $consumable } จาก { $ship } ({ $player }) x{ $count }
+}
+ui-replay-sections-supports_received = อุปกรณ์สนับสนุนที่ได้รับ ({ $total }):
 ui-replay-autoload_latest = โหลดรีเพลย์ล่าสุดอัตโนมัติ
 ui-replay-autoload_latest_tooltip = เปิดแมตช์ทันทีที่เกมเขียนไฟล์เสร็จ
 ui-replay-anonymize_names = ซ่อนชื่อผู้เล่น
@@ -426,6 +435,7 @@ ui-replay-timeline_kind_cap_contested = จุดยึดถูกช่วง�
 ui-replay-timeline_kind_cap_flipped = ยึดจุดได้
 ui-replay-timeline_kind_cap_being_captured = จุดยึดกำลังถูกยึด
 ui-replay-timeline_kind_radar = ใช้เรดาร์
+ui-replay-timeline_kind_support_consumable = อุปกรณ์สนับสนุน
 ui-replay-timeline_kind_advantage = ข้อได้เปรียบเปลี่ยน
 ui-replay-timeline_kind_disconnected = หลุดการเชื่อมต่อ
 
@@ -917,6 +927,30 @@ ui-renderer-advantage-strategic_threat = ภัยคุกคามเชิง
 ui-renderer-advantage-total = รวม
 ui-renderer-advantage-hp_incomplete = ข้อมูล HP/เรือไม่สมบูรณ์ แสดงเฉพาะปัจจัยคะแนน
 
+## ui.renderer.player_card
+ui-renderer-player_card-close = ปิด
+ui-renderer-pin-pin = ปักหมุดโฟกัส
+ui-renderer-pin-unpin = เลิกปักหมุดโฟกัส
+ui-renderer-player_card-empty = ไม่มีบันทึกสำหรับผู้เล่นนี้
+ui-renderer-aim-target = กำลังเล็ง { $ship } ({ $player })
+ui-renderer-aim-no_target = ไม่มีเรือใกล้จุดเล็ง
+ui-renderer-aim-locked = ล็อกแล้ว
+ui-renderer-aim-estimated = ประมาณจากจุดเล็ง
+ui-renderer-aim-distance = จุดเล็งห่าง { $km } กม.
+ui-renderer-player_event-consumable = ใช้ { $consumable }
+ui-renderer-player_event-support_sent = ส่ง { $consumable } ให้ { $ship } ({ $player })
+ui-renderer-player_event-support_received = ได้รับ { $consumable } จาก { $ship } ({ $player })
+ui-renderer-support-from = จาก { $ship } ({ $player })
+ui-renderer-support-remaining = เหลือ { $seconds } วินาที
+ui-renderer-support-no_limit = ไม่จำกัดเวลา
+ui-renderer-player_event-kill = ทำลาย { $ship } ({ $player })
+ui-renderer-player_event-death = ถูกทำลายโดย { $ship } ({ $player })
+ui-renderer-player_event-death_unattributed = ถูกทำลาย
+ui-renderer-player_event-heavy_damage = เสีย HP { $hp } ({ $percent }%)
+ui-renderer-player_event-health_left = HP เหลือ { $left } / { $max }
+ui-renderer-player_event-cap_entered = เข้าสู่ { $cap }
+ui-renderer-player_event-cap_captured = ยึด { $cap }
+
 ## ui.renderer.context
 ui-renderer-context-show_trail = แสดงเส้นทาง
 ui-renderer-context-disable_other_trails = ปิดเส้นทางอื่นทั้งหมด
@@ -932,6 +966,7 @@ ui-renderer-context-disable_all = ปิดทั้งหมด
 ui-renderer-context-disable_other_ranges = ปิดระยะอื่นทั้งหมด
 ui-renderer-context-enable_all_ranges = เปิดระยะของเรือทุกลำ
 ui-renderer-context-realtime_armor = แสดงเกราะแบบเรียลไทม์
+ui-renderer-context-show_events = แสดงเหตุการณ์
 
 ## ui.renderer.controls
 ui-renderer-controls-jump_to_start = ข้ามไปจุดเริ่มต้น
@@ -968,6 +1003,7 @@ ui-renderer-settings-chat_label = แชท
 ui-renderer-settings-kill_feed = ฟีดสังหาร
 ui-renderer-settings-score_label = คะแนน
 ui-renderer-settings-score_timers = ตัวจับเวลาคะแนน
+ui-renderer-settings-animations = แอนิเมชัน
 ui-renderer-settings-team_advantage = ข้อได้เปรียบทีม
 ui-renderer-settings-team_rosters = รายชื่อทีม
 ui-renderer-settings-stats_panel = แผงสถิติ
@@ -1115,8 +1151,6 @@ ui-armor-angle_bad = มากกว่า 45 องศา
 ui-armor-trajectory_ship = เรือ:
 ui-armor-trajectory_select_ship = เลือกเรือ
 ui-armor-trajectory_ship_tooltip = เลือกเรือที่ให้กระสุนสำหรับวิถีกระสุน
-ui-armor-trajectory_add_ship = เพิ่มเรือที่ยิง
-ui-armor-trajectory_add_ship_tooltip = เปิดตรวจสอบการเจาะเพื่อค้นหาและเพิ่มเรือ
 ui-armor-trajectory_shell = กระสุน:
 ui-armor-trajectory_select_shell = เลือกกระสุน
 ui-armor-trajectory_shell_tooltip = เลือกกระสุนที่ใช้จำลองวิถีกระสุน
@@ -1268,6 +1302,10 @@ advantage-absolute = สมบูรณ์
 advantage-strong = แข็งแกร่ง
 advantage-moderate = ปานกลาง
 advantage-weak = อ่อน
+renderer-roster-allies = พันธมิตร
+renderer-roster-enemies = ศัตรู
+renderer-roster-alive = รอด { $alive } / { $total }
+renderer-roster-ping = PING { $hits }
 
 ## ui.search
 ui-search-edit_value = แก้ไขค่า
@@ -1598,6 +1636,8 @@ ui-replay-renderer-pause = หยุดชั่วคราว
 
 ## ui.renderer.annotations
 ui-renderer-annotations-title = เครื่องมือวาด
+ui-renderer-annotations-pin = ปักหมุดเครื่องมือวาด
+ui-renderer-annotations-unpin = เลิกปักหมุดเครื่องมือวาด
 ui-renderer-annotations-undo = เลิกทำ
 ui-renderer-annotations-redo = ทำซ้ำ
 ui-renderer-annotations-ship_hint = ค้นหาเรือ

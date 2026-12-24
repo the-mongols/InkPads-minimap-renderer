@@ -1,19 +1,23 @@
 //! Packet ingestion: translates decoded packet payloads into ECS state changes.
 
 pub mod aviation;
+pub mod buffs;
 pub mod chat;
 pub mod combat;
 pub mod consumables;
 pub mod entities;
 pub mod hydrophone;
 pub mod match_state;
+pub mod pinger;
 pub mod positions;
 pub mod projectiles;
 pub mod vehicles;
 pub mod zones;
 
 use bevy_ecs::world::World;
+use wows_replays::analyzer::decoder::Consumable;
 use wows_replays::analyzer::decoder::DecodedPacketPayload;
+use wows_replays::analyzer::decoder::Recognized;
 use wows_replays::game_constants::GameConstants;
 use wows_replays::types::GameClock;
 use wowsunpack::data::ResourceLoader;
@@ -107,9 +111,11 @@ pub fn dispatch<G: ResourceLoader>(
         }
         DecodedPacketPayload::EntityLeave(leave) => {
             entities::handle_entity_leave(leave.entity_id, clock, world);
+            buffs::release_ship_buffs(leave.entity_id, options.perspective, world);
         }
         DecodedPacketPayload::EntityCreate(entity_create) => {
             entities::handle_entity_create(clock, entity_create, world, resources, constants, version);
+            buffs::seed_ship_buffs(entity_create.entity_id, &entity_create.props, clock, options.perspective, world);
         }
         DecodedPacketPayload::OnArenaStateReceived {
             arena_id,
@@ -145,12 +151,16 @@ pub fn dispatch<G: ResourceLoader>(
             zones::handle_property_update(update, clock, world);
             combat::handle_ribbon_property_update(update, world, clock);
             vehicles::handle_vehicle_nested_property(update, world);
+            buffs::handle_buff_items_update(update, clock, options.perspective, world);
         }
         DecodedPacketPayload::BattleEnd { winning_team, finish_type } => {
             match_state::handle_battle_end(winning_team, finish_type, clock, world);
         }
         DecodedPacketPayload::Consumable { entity, consumable, duration, usage_params } => {
-            consumables::handle_consumable(entity, consumable.clone(), duration, usage_params, clock, world);
+            if consumable == Recognized::Known(Consumable::DamageControl) {
+                pinger::clear_resettable_marks(entity, world);
+            }
+            consumables::handle_consumable(entity, consumable, duration, usage_params, clock, world);
         }
         DecodedPacketPayload::DetectedByHydrophone { detected } => {
             hydrophone::handle_detection(detected, world, clock);
@@ -189,6 +199,18 @@ pub fn dispatch<G: ResourceLoader>(
         DecodedPacketPayload::ShotKills { avatar_id, hits } => {
             projectiles::handle_shot_kills(avatar_id, hits, clock, world, options);
         }
+        DecodedPacketPayload::PingerShots { avatar_id: _, shots } => {
+            pinger::handle_pinger_shots(shots, clock, world);
+        }
+        DecodedPacketPayload::PingerShotKills { avatar_id: _, kills } => {
+            pinger::handle_pinger_shot_kills(kills, clock, world, resources);
+        }
+        DecodedPacketPayload::WaveHitFromEnemy(hit) => {
+            pinger::handle_wave_hit_from_enemy(hit, clock, world, resources);
+        }
+        DecodedPacketPayload::ResettableWaveHitsReset { entity } => {
+            pinger::clear_resettable_marks(entity, world);
+        }
         DecodedPacketPayload::GunSync { entity_id, weapon_type, gun_id, yaw, .. } => {
             vehicles::handle_gun_sync(entity_id, weapon_type, gun_id, yaw, world);
         }
@@ -217,12 +239,18 @@ pub fn dispatch<G: ResourceLoader>(
         }
         DecodedPacketPayload::PlayerNetStats(_) => {}
         DecodedPacketPayload::ServerTimestamp(_) => {}
-        DecodedPacketPayload::OwnShip(_) => {}
-        DecodedPacketPayload::SetWeaponLock(_) => {}
+        DecodedPacketPayload::OwnShip(own_ship) => {
+            vehicles::handle_own_ship(own_ship.entity_id, options.perspective, world);
+        }
+        DecodedPacketPayload::SetWeaponLock(lock) => {
+            vehicles::handle_set_weapon_lock(lock, options.perspective, world);
+        }
         DecodedPacketPayload::ServerTick(_) => {}
         DecodedPacketPayload::SubController(_) => {}
         DecodedPacketPayload::ShotTracking(_) => {}
-        DecodedPacketPayload::GunMarker(_) => {}
+        DecodedPacketPayload::GunMarker(marker) => {
+            vehicles::handle_gun_marker(marker, options.perspective, world);
+        }
         DecodedPacketPayload::SyncShipCracks { .. } => {}
         DecodedPacketPayload::InitFlag(_) => {}
         DecodedPacketPayload::InitMarker => {}

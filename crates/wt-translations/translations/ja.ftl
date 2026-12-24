@@ -353,6 +353,15 @@ ui-replay-consumable_charges_unlimited = { $used } 回使用（使用回数無�
 ui-replay-consumable_header_remaining = 残り
 ui-replay-consumable_header_total = 合計
 ui-replay-consumable_charges_infinite = ∞
+ui-replay-consumable_sent_to = { $count ->
+    [1] 送信先: { $ship } ({ $player })
+   *[other] 送信先: { $ship } ({ $player }) x{ $count }
+}
+ui-replay-consumable_received_from = { $count ->
+    [1] { $consumable } - 送信元: { $ship } ({ $player })
+   *[other] { $consumable } - 送信元: { $ship } ({ $player }) x{ $count }
+}
+ui-replay-sections-supports_received = 受け取った支援消耗品 ({ $total }):
 ui-replay-autoload_latest = 最新リプレイを自動読み込み
 ui-replay-autoload_latest_tooltip = ゲームが書き込みを終えたらすぐに試合を開く
 ui-replay-anonymize_names = プレイヤー名を匿名化
@@ -426,6 +435,7 @@ ui-replay-timeline_kind_cap_contested = 占領ポイント争奪
 ui-replay-timeline_kind_cap_flipped = 占領ポイント確保
 ui-replay-timeline_kind_cap_being_captured = 占領ポイント占領中
 ui-replay-timeline_kind_radar = レーダー使用
+ui-replay-timeline_kind_support_consumable = 支援消耗品
 ui-replay-timeline_kind_advantage = アドバンテージ変化
 ui-replay-timeline_kind_disconnected = 切断
 
@@ -911,6 +921,30 @@ ui-renderer-advantage-strategic_threat = 戦略的脅威
 ui-renderer-advantage-total = 合計
 ui-renderer-advantage-hp_incomplete = HP/艦船データが不完全。スコア要因のみ表示
 
+## ui.renderer.player_card
+ui-renderer-player_card-close = 閉じる
+ui-renderer-pin-pin = フォーカスを固定
+ui-renderer-pin-unpin = フォーカスの固定を解除
+ui-renderer-player_card-empty = このプレイヤーの記録はありません。
+ui-renderer-aim-target = { $ship } ({ $player }) を狙っています
+ui-renderer-aim-no_target = 照準点の近くに艦艇はいません
+ui-renderer-aim-locked = ロック中
+ui-renderer-aim-estimated = 照準点から推定
+ui-renderer-aim-distance = 照準点まで { $km } km
+ui-renderer-player_event-consumable = { $consumable } を使用
+ui-renderer-player_event-support_sent = { $ship } ({ $player }) に { $consumable } を送信
+ui-renderer-player_event-support_received = { $ship } ({ $player }) から { $consumable } を受信
+ui-renderer-support-from = { $ship } ({ $player }) から
+ui-renderer-support-remaining = 残り { $seconds } 秒
+ui-renderer-support-no_limit = 時間制限なし
+ui-renderer-player_event-kill = { $ship } ({ $player }) を撃沈
+ui-renderer-player_event-death = { $ship } ({ $player }) に撃沈された
+ui-renderer-player_event-death_unattributed = 撃沈された
+ui-renderer-player_event-heavy_damage = { $hp } HP を失った ({ $percent }%)
+ui-renderer-player_event-health_left = 残り { $left } / { $max } HP
+ui-renderer-player_event-cap_entered = { $cap } に進入
+ui-renderer-player_event-cap_captured = { $cap } を占領
+
 ## ui.renderer.context
 ui-renderer-context-show_trail = 航跡を表示
 ui-renderer-context-disable_other_trails = 他の全ての航跡を無効化
@@ -926,6 +960,7 @@ ui-renderer-context-disable_all = 全て無効
 ui-renderer-context-disable_other_ranges = 他の全ての射程を無効化
 ui-renderer-context-enable_all_ranges = 全艦船の射程を有効化
 ui-renderer-context-realtime_armor = リアルタイム装甲を表示
+ui-renderer-context-show_events = イベントを表示
 
 ## ui.renderer.controls
 ui-renderer-controls-jump_to_start = 開始位置へ
@@ -962,6 +997,7 @@ ui-renderer-settings-chat_label = チャット
 ui-renderer-settings-kill_feed = 撃沈フィード
 ui-renderer-settings-score_label = スコア
 ui-renderer-settings-score_timers = スコアタイマー
+ui-renderer-settings-animations = アニメーション
 ui-renderer-settings-team_advantage = チームアドバンテージ
 ui-renderer-settings-team_rosters = チーム編成
 ui-renderer-settings-stats_panel = 統計パネル
@@ -1109,8 +1145,6 @@ ui-armor-angle_bad = 45 度超
 ui-armor-trajectory_ship = 艦船:
 ui-armor-trajectory_select_ship = 艦船を選択
 ui-armor-trajectory_ship_tooltip = 弾道計算に使う砲弾の艦船を選択
-ui-armor-trajectory_add_ship = 射撃艦を追加
-ui-armor-trajectory_add_ship_tooltip = 貫通チェックを開いて艦船を検索・追加
 ui-armor-trajectory_shell = 砲弾:
 ui-armor-trajectory_select_shell = 砲弾を選択
 ui-armor-trajectory_shell_tooltip = 弾道計算に使う砲弾を選択
@@ -1262,6 +1296,10 @@ advantage-absolute = 絶対的
 advantage-strong = 強い
 advantage-moderate = 中程度
 advantage-weak = 弱い
+renderer-roster-allies = 味方
+renderer-roster-enemies = 敵
+renderer-roster-alive = 生存 { $alive } / { $total }
+renderer-roster-ping = ピン { $hits }
 
 ## ui.search
 ui-search-edit_value = 値を編集
@@ -1592,6 +1630,8 @@ ui-replay-renderer-pause = 一時停止
 
 ## ui.renderer.annotations
 ui-renderer-annotations-title = 描画ツール
+ui-renderer-annotations-pin = 描画ツールを固定
+ui-renderer-annotations-unpin = 描画ツールの固定を解除
 ui-renderer-annotations-undo = 元に戻す
 ui-renderer-annotations-redo = やり直す
 ui-renderer-annotations-ship_hint = 艦船を検索

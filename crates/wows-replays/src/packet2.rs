@@ -923,22 +923,18 @@ impl<'argtype> Parser<'argtype> {
             self.entities.get_mut(&entity_id).ok_or_else(|| failure(ParseError::UnknownEntity { entity_id }))?;
         let entity_type = entity.entity_type;
 
-        let spec = (entity_type as usize)
-            .checked_sub(1)
-            .and_then(|idx| self.specs.get(idx))
-            .ok_or_else(|| failure(ParseError::InvalidPacketData))?;
+        let spec = &self.specs[entity_type as usize - 1];
 
         if is_slice & 0xFE != 0 {
             return Err(failure(ParseError::InvalidPacketData));
         }
 
         let mut reader = crate::nested_property_path::BitReader::new(payload);
-        let cont = reader.try_read_u8(1).ok_or_else(|| failure(ParseError::InvalidPacketData))?;
+        let cont = reader.read_u8(1);
         if cont != 1 {
             return Err(failure(ParseError::InvalidPacketData));
         }
-        let prop_bits = spec.properties.len().next_power_of_two().trailing_zeros() as u8;
-        let prop_idx = reader.try_read_bits(prop_bits).ok_or_else(|| failure(ParseError::InvalidPacketData))?;
+        let prop_idx = reader.read_u8(spec.properties.len().next_power_of_two().trailing_zeros() as u8);
         // `prop_idx` is read with `next_power_of_two` bits, so it can name an index
         // past the spec's real property count on a corrupt or mis-specced packet;
         // bail gracefully instead of indexing `spec.properties` out of bounds.
@@ -1316,18 +1312,12 @@ impl<'argtype> Parser<'argtype> {
             dirz,
             value.len()
         );*/
-        let entity_type = self
-            .entities
-            .get(&entity_id)
-            .ok_or_else(|| failure(ParseError::UnknownEntity { entity_id }))?
-            .entity_type;
-        let spec = (entity_type as usize)
-            .checked_sub(1)
-            .and_then(|idx| self.specs.get(idx))
-            .ok_or_else(|| failure(ParseError::InvalidPacketData))?;
+        let entity_type = self.entities.get(&entity_id).unwrap().entity_type;
+        let spec = &self.specs[entity_type as usize - 1];
 
         let mut sub = props_data;
         let mut props: HashMap<&str, _> = HashMap::new();
+        let mut stored_props: Vec<_> = vec![];
         for prop_id in 0..spec.internal_properties.len() {
             let spec = &spec.internal_properties[prop_id];
             let value = match spec.prop_type.parse_value(&mut sub) {
@@ -1342,6 +1332,7 @@ impl<'argtype> Parser<'argtype> {
                     }));
                 }
             };
+            stored_props.push(value.clone());
             props.insert(&spec.name, value);
         }
 
@@ -1455,10 +1446,7 @@ impl<'argtype> Parser<'argtype> {
                 *i = &[];
                 PacketType::InitMarker
             }
-            PacketTypeId::Unknown(_) => {
-                let len = u32::try_from((*i).len()).map_err(|_| failure(ParseError::InvalidPacketData))?;
-                self.parse_unknown_packet(i, len)?
-            }
+            PacketTypeId::Unknown(_) => self.parse_unknown_packet(i, (*i).len().try_into().unwrap())?,
         };
         Ok(payload)
     }

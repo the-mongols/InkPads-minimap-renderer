@@ -26,11 +26,7 @@ fn typed_outputs_of_a_fixture_replay() {
         return;
     };
 
-    let ctx = if build_dir.join("res_packages").exists() {
-        CachedContext::new(CliGameDataContext::new(Some(&build_dir), None, None))
-    } else {
-        CachedContext::new(CliGameDataContext::new(None, Some(&build_dir), None))
-    };
+    let ctx = CachedContext::new(CliGameDataContext::new(None, Some(&build_dir), None));
     let ctx: &dyn GameDataContext = &ctx;
 
     let summary = replayshark::summary::summarize(&replay, ctx).expect("summary");

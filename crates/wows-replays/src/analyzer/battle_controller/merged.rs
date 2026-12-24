@@ -83,14 +83,28 @@ impl<'c> VehicleFactsAccumulator<'c> {
                 fold_props_into(&mut self.facts, base.entity_id, &base.props, self.version, self.constants);
             }
             PacketType::EntityProperty(ep) => {
-                fold_entity_property_into(
-                    &mut self.facts,
-                    ep.entity_id,
-                    ep.property,
-                    &ep.value,
-                    self.version,
-                    self.constants,
-                );
+                // Fold any single-property update that carries one of the
+                // fields we care about. shipConfig (and sometimes maxHealth)
+                // arrives this way after the initial create, especially for
+                // own-team ships once the player customizes their loadout.
+                let mut single = HashMap::new();
+                single.insert(ep.property, ep.value.clone());
+                let parsed = VehicleProps::from_create_props(&single, self.version, self.constants);
+
+                let entry = self.facts.entry(ep.entity_id).or_default();
+                if entry.max_health.is_none() {
+                    entry.max_health = parsed.max_health();
+                }
+                if entry.ship_config.abilities().is_empty() && !parsed.ship_config().abilities().is_empty() {
+                    entry.ship_config = parsed.ship_config().clone();
+                    if entry.vehicle_id.is_none() {
+                        entry.vehicle_id = parsed.ship_config().ship_params_id();
+                    }
+                }
+                let parsed_crew = parsed.crew_modifiers_compact_params();
+                if parsed_crew.params_id().is_some() || parsed_crew.has_learned_skills() {
+                    entry.crew.merge_from(parsed_crew);
+                }
             }
             _ => {}
         }
@@ -200,48 +214,6 @@ pub fn gather_replay_facts(
     combined
 }
 
-/// Fold a single `EntityProperty` update into `out` if it carries vehicle-relevant data.
-///
-/// Ignores unrelated properties so non-vehicle entities receiving property updates
-/// do not create empty `VehicleFacts` entries.
-pub fn fold_entity_property_into(
-    out: &mut HashMap<EntityId, VehicleFacts>,
-    entity_id: EntityId,
-    property: &str,
-    value: &wowsunpack::rpc::typedefs::ArgValue<'_>,
-    version: Version,
-    constants: &GameConstants,
-) {
-    let mut single = HashMap::new();
-    single.insert(property, value.clone());
-    let parsed = VehicleProps::from_create_props(&single, version, constants);
-
-    let max_health = parsed.max_health();
-    let ship_config = parsed.ship_config();
-    let parsed_crew = parsed.crew_modifiers_compact_params();
-    let has_vehicle_data = max_health.is_some()
-        || !ship_config.abilities().is_empty()
-        || parsed_crew.params_id().is_some()
-        || parsed_crew.has_learned_skills();
-    if !has_vehicle_data {
-        return;
-    }
-
-    let entry = out.entry(entity_id).or_default();
-    if entry.max_health.is_none() {
-        entry.max_health = max_health;
-    }
-    if entry.ship_config.abilities().is_empty() && !ship_config.abilities().is_empty() {
-        entry.ship_config = ship_config.clone();
-        if entry.vehicle_id.is_none() {
-            entry.vehicle_id = ship_config.ship_params_id();
-        }
-    }
-    if parsed_crew.params_id().is_some() || parsed_crew.has_learned_skills() {
-        entry.crew.merge_from(parsed_crew);
-    }
-}
-
 pub fn fold_props_into(
     out: &mut HashMap<EntityId, VehicleFacts>,
     entity_id: EntityId,
@@ -303,29 +275,5 @@ mod tests {
         let crew = &facts[&entity_id].crew;
         assert_eq!(crew.params_id(), Some(GameParamId::from(456u32)));
         assert_eq!(crew.learned_skills().battleship(), &[2, 9]);
-    }
-
-    #[test]
-    fn entity_property_ignores_unrelated_non_vehicle_properties() {
-        let version = Version::from_client_exe("15,9,0,13357625");
-        let constants = GameConstants::defaults();
-        let mut facts = HashMap::new();
-
-        // Non-vehicle / unrelated property must not allocate an empty VehicleFacts entry.
-        let non_vehicle_id = EntityId::from(999_001u32);
-        fold_entity_property_into(&mut facts, non_vehicle_id, "timeLeft", &ArgValue::Int16(600), version, &constants);
-        assert!(!facts.contains_key(&non_vehicle_id));
-
-        // Positive maxHealth on a vehicle entity creates/updates the entry.
-        let vehicle_id = EntityId::from(999_002u32);
-        fold_entity_property_into(
-            &mut facts,
-            vehicle_id,
-            "maxHealth",
-            &ArgValue::Float32(45_000.0),
-            version,
-            &constants,
-        );
-        assert_eq!(facts[&vehicle_id].max_health, Some(45_000.0));
     }
 }

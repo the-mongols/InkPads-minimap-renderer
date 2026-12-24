@@ -326,8 +326,14 @@ fn normalize(cmd: &DrawCommand) -> String {
         DrawCommand::InkpadsTeammateTable { x, y, width, height, rows } => {
             format!("InkpadsTeammateTable x={x} y={y} w={width} h={height} rows={}", rows.len())
         }
+        DrawCommand::InkpadsEnemyTable { x, y, width, height, rows } => {
+            format!("InkpadsEnemyTable x={x} y={y} w={width} h={height} rows={}", rows.len())
+        }
         DrawCommand::InkpadsInLineFeeds { x, y, width, height, entries } => {
             format!("InkpadsInLineFeeds x={x} y={y} w={width} h={height} n={}", entries.len())
+        }
+        DrawCommand::InkpadsDualTables { x, y, width, height, friendly_rows, enemy_rows, .. } => {
+            format!("InkpadsDualTables x={x} y={y} w={width} h={height} f_rows={} e_rows={}", friendly_rows.len(), enemy_rows.len())
         }
         DrawCommand::KotsDualTables { x, y, width, height, team0_rows, team1_rows, .. } => {
             format!("KotsDualTables x={x} y={y} w={width} h={height} t0_rows={} t1_rows={}", team0_rows.len(), team1_rows.len())

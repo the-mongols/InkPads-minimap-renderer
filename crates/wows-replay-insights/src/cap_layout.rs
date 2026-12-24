@@ -161,11 +161,7 @@ pub fn extract_cap_layout_from_replay<G: ResourceLoader>(
     let mut world = BattleWorld::new(&replay_file.meta, resource_loader, game_constants);
     world.set_shot_tracking(wows_battle_world::ids::ShotTracking::Untracked);
 
-    let Some(replay_version) = wowsunpack::data::Version::try_from_client_exe(&replay_file.meta.clientVersionFromExe)
-    else {
-        warn!("invalid clientVersionFromExe '{}' in {}", replay_file.meta.clientVersionFromExe, path.display());
-        return None;
-    };
+    let replay_version = wowsunpack::data::Version::from_client_exe(&replay_file.meta.clientVersionFromExe);
     let mut parser = Parser::with_version(resource_loader.entity_specs(), replay_version);
     let mut remaining = replay_file.packet_data();
 
@@ -178,10 +174,7 @@ pub fn extract_cap_layout_from_replay<G: ResourceLoader>(
                 }
                 world.process(&packet);
             }
-            Err(e) => {
-                warn!("stopping cap layout scan on packet error in {}: {e:?}", path.display());
-                break;
-            }
+            Err(_) => break,
         }
     }
 

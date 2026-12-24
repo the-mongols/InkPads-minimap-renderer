@@ -26,9 +26,6 @@ pub enum ProcessError {
 
     #[error(transparent)]
     GameData(#[from] GameDataContextError),
-
-    #[error(transparent)]
-    Report(#[from] crate::report::ReportError),
 }
 
 /// What [`battle_report_for`] records while processing. The default is the
@@ -77,5 +74,5 @@ pub fn battle_report_for(
     }
     world.finish();
 
-    Ok(world.try_into_report()?)
+    Ok(world.into_report())
 }

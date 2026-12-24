@@ -3,6 +3,8 @@ use std::io::Read;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 
 use indicatif::ProgressBar;
 use indicatif::ProgressStyle;
@@ -39,7 +41,6 @@ const VFS_DIRS: &[&str] = &[
     "gui/crew_commander/skills",
     "gui/modernization_icons",
     "gui/signal_flags",
-    "gui/dogTags",
     "scripts/entity_defs",
 ];
 
@@ -207,6 +208,18 @@ pub fn delete_old_versions(output_base: &Path) -> usize {
     deleted
 }
 
+/// Held by every in-process dump and collection of the store.
+///
+/// A dump stores its objects long before its `metadata.toml` names them, so a
+/// collection running meanwhile would delete them as unreferenced. Dumps also
+/// hold it against each other, as two dumps of one build delete and rewrite the
+/// same directory, and two spellings of a cache path can name the same one.
+static STORE_WRITER: Mutex<()> = Mutex::new(());
+
+fn lock_store_writer() -> MutexGuard<'static, ()> {
+    STORE_WRITER.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Dump game data with content-addressed deduplication.
 ///
 /// Every file (VFS content, translation catalogs, derived artifacts) is
@@ -225,6 +238,7 @@ pub fn dump_renderer_data(
     allow_existing: bool,
     armor_extraction: ArmorExtraction,
 ) -> Result<(), Report> {
+    let _writer = lock_store_writer();
     let output_dir = dump_dir(output_base, version_str, build);
     let cas_root = cas::cas_root(output_base);
 
@@ -391,7 +405,7 @@ pub fn complete_build(game_dir: &Path, build: u32, output_base: &Path, with_gui:
         .find_by_build(build)
         .ok_or_else(|| report!("build {build} is not in builds.toml; dump it normally first"))?
         .clone();
-    let output_dir = cas::safe_join_rel(output_base, &entry.dir)?;
+    let output_dir = output_base.join(&entry.dir);
     let cas_root = cas::cas_root(output_base);
     let meta_path = output_dir.join("metadata.toml");
     let mut metadata =
@@ -446,7 +460,7 @@ pub fn extract_build_armor(
         .find_by_build(build)
         .ok_or_else(|| report!("build {build} is not in builds.toml; dump it normally first"))?
         .clone();
-    let output_dir = cas::safe_join_rel(output_base, &entry.dir)?;
+    let output_dir = output_base.join(&entry.dir);
     let cas_root = cas::cas_root(output_base);
     let meta_path = output_dir.join("metadata.toml");
     let mut metadata =
@@ -523,7 +537,7 @@ pub fn remove_build(output_base: &Path, target_build: u32) -> Result<(), Report>
         .ok_or_else(|| report!("Build {target_build} not found in builds.toml"))?
         .clone();
 
-    let target_dir = cas::safe_join_rel(output_base, &entry.dir)?;
+    let target_dir = output_base.join(&entry.dir);
     let target_meta = BuildMetadata::load(&target_dir.join("metadata.toml"));
 
     // Collect hashes still in use by other builds (vfs tree + derived data)
@@ -648,7 +662,7 @@ fn copy_build_from_local(
 ) -> Result<bool, Report> {
     let src_cas = cas::cas_root(source_base);
     let dst_cas = cas::cas_root(output_base);
-    let output_dir = cas::safe_join_rel(output_base, &entry.dir)?;
+    let output_dir = output_base.join(&entry.dir);
 
     // A complete copy already on disk only needs registering, unless forced.
     if !force && output_dir.join("metadata.toml").exists() {
@@ -656,7 +670,7 @@ fn copy_build_from_local(
         return Ok(false);
     }
 
-    let src_dir = cas::safe_join_rel(source_base, &entry.dir)?;
+    let src_dir = source_base.join(&entry.dir);
     let meta_path = src_dir.join("metadata.toml");
     let metadata = BuildMetadata::load(&meta_path)
         .ok_or_else(|| report!("source build {} has no readable metadata.toml", entry.dir))?;
@@ -693,12 +707,10 @@ fn copy_build_from_local(
     if metadata.materialized {
         let vfs_dir = output_dir.join("vfs");
         for (rel, hash) in &metadata.files {
-            let dest = cas::safe_join_rel(&vfs_dir, rel)?;
-            cas::link_file(&dst_cas, hash, &dest)?;
+            cas::link_file(&dst_cas, hash, &vfs_dir.join(rel))?;
         }
         for (rel, hash) in &metadata.derived {
-            let dest = cas::safe_join_rel(&output_dir, rel)?;
-            cas::link_file(&dst_cas, hash, &dest)?;
+            cas::link_file(&dst_cas, hash, &output_dir.join(rel))?;
         }
     } else {
         tracing::debug!("build {} is not materialized; copy stores objects only", entry.build);
@@ -1289,6 +1301,7 @@ pub fn reindex_builds(output_base: &Path, only_build: Option<u32>) -> Result<BTr
 /// tree or the derived artifacts). Aborts without deleting anything if any
 /// build's metadata cannot be read, so in-use objects are never removed.
 pub fn gc_cas(output_base: &Path) -> Result<(), Report> {
+    let _writer = lock_store_writer();
     let index = BuildsIndex::load(&output_base.join("builds.toml"))?;
     let cas_root = cas::cas_root(output_base);
 
@@ -1596,6 +1609,7 @@ fn verify_builds_audited(
 /// removing anything if any metadata file cannot be read, so in-use objects are
 /// never deleted. Returns the number of objects removed.
 pub fn gc_unreferenced(output_base: &Path) -> Result<usize, Report> {
+    let _writer = lock_store_writer();
     let cas_root = cas::cas_root(output_base);
     if !cas_root.exists() {
         return Ok(0);

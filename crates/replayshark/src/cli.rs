@@ -479,20 +479,10 @@ fn run_query(command: QueryCommand, ctx: &dyn GameDataContext) -> Result<(), Rep
                 return Ok(());
             }
 
-            let meta = match ReplayFile::meta_from_file(path) {
-                Ok(meta) => meta,
-                Err(e) => {
-                    eprintln!("# {} (meta: {:?})", path.display(), e);
-                    return Ok(());
-                }
-            };
-            let roster = match crate::query::roster(&meta, ctx) {
-                Ok(roster) => roster,
-                Err(e) => {
-                    eprintln!("# {} (roster: {e})", path.display());
-                    return Ok(());
-                }
-            };
+            // A replay whose header or game data does not load has no
+            // roster to show.
+            let Ok(meta) = ReplayFile::meta_from_file(path) else { return Ok(()) };
+            let Ok(roster) = crate::query::roster(&meta, ctx) else { return Ok(()) };
             if roster.matches(&has_class, exclude_own) {
                 print::roster(path, &roster, json);
             }

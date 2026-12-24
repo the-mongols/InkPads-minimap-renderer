@@ -1770,6 +1770,54 @@ impl ShipResearch {
     }
 }
 
+/// How long one submarine sonar hit keeps a ship marked, from one entry of a
+/// pinger component's `sectorParams`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct PingerSector {
+    lifetime: Seconds,
+}
+
+impl PingerSector {
+    pub fn new(lifetime: Seconds) -> Self {
+        Self { lifetime }
+    }
+
+    pub fn lifetime(&self) -> Seconds {
+        self.lifetime
+    }
+}
+
+/// A ship's pinger (submarine sonar) component.
+///
+/// The first hit on a ship marks it for the first sector's lifetime; a second
+/// hit while that mark lasts marks it for the second sector's.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
+pub struct PingerParams {
+    sectors: Vec<PingerSector>,
+    resettable: bool,
+}
+
+impl PingerParams {
+    pub fn new(sectors: Vec<PingerSector>, resettable: bool) -> Self {
+        Self { sectors, resettable }
+    }
+
+    /// Sectors in hit order.
+    pub fn sectors(&self) -> &[PingerSector] {
+        &self.sectors
+    }
+
+    /// Whether the marked ship's Damage Control clears this pinger's marks
+    /// (`isResettable`).
+    pub fn resettable(&self) -> bool {
+        self.resettable
+    }
+}
+
 #[derive(Clone, Builder, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "rkyv", derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize))]
@@ -1813,6 +1861,12 @@ pub struct Vehicle {
     /// "arpeggio". `None` for ships outside any series.
     #[cfg_attr(feature = "serde", serde(default))]
     peculiarity: Option<String>,
+    /// Pinger components keyed by the upgrade that mounts exactly one of them
+    /// (a `_Sonar` module, or a hull with a single pinger). Empty for ships
+    /// without a pinger.
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[builder(default)]
+    pingers: HashMap<String, PingerParams>,
 }
 
 impl Vehicle {
@@ -1885,6 +1939,16 @@ impl Vehicle {
     /// Cosmetic series, e.g. "azurlane". `None` outside any series.
     pub fn peculiarity(&self) -> Option<&str> {
         self.peculiarity.as_deref()
+    }
+
+    /// The pinger mounted by the upgrade `upgrade_name`, if it mounts one.
+    pub fn pinger(&self, upgrade_name: &str) -> Option<&PingerParams> {
+        self.pingers.get(upgrade_name)
+    }
+
+    /// Every pinger component, keyed by the upgrade that mounts it.
+    pub fn pingers(&self) -> &HashMap<String, PingerParams> {
+        &self.pingers
     }
 
     /// This ship with its main battery in the alternative fire mode: guns
@@ -3979,6 +4043,12 @@ pub struct ModifierParam {
     /// left out.
     #[cfg_attr(feature = "serde", serde(default))]
     levels: Vec<Vec<CrewSkillModifier>>,
+
+    /// Whether the client leaves the buff out of what it shows the player, as
+    /// it does for most consumables' effects on the ship using them.
+    #[cfg_attr(feature = "serde", serde(default))]
+    #[builder(default)]
+    hidden: bool,
 }
 
 impl ModifierParam {
@@ -3988,6 +4058,10 @@ impl ModifierParam {
 
     pub fn levels(&self) -> &[Vec<CrewSkillModifier>] {
         &self.levels
+    }
+
+    pub fn hidden(&self) -> bool {
+        self.hidden
     }
 
     /// Whether it applies to ships of `species`.
@@ -4445,7 +4519,7 @@ where
 /// Linear against the distinct lists found so far, which is the right shape
 /// when there are a couple of dozen of them and the first is the answer for
 /// most crews.
-fn share_crew_skills(params: &mut [Param]) {
+pub(crate) fn share_crew_skills(params: &mut [Param]) {
     let mut seen: Vec<Rc<[CrewSkill]>> = Vec::new();
     for param in params {
         let ParamData::Crew(crew) = &mut param.data else { continue };
@@ -4651,6 +4725,7 @@ mod tests {
             research: ShipResearch::default(),
             origin_ship: None,
             peculiarity: None,
+            pingers: HashMap::new(),
         };
         let ship = Param {
             id: ship_id,

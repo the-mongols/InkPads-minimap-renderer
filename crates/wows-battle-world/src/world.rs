@@ -38,7 +38,9 @@ use crate::resources::InteractiveZoneIndex;
 use crate::resources::KillLog;
 use crate::resources::MatchState;
 use crate::resources::MetadataPlayers;
+use crate::resources::OwnShips;
 use crate::resources::PendingDropParams;
+use crate::resources::Pingers;
 use crate::resources::PlaneIndex;
 use crate::resources::PlayerIndex;
 use crate::resources::PresenceLog;
@@ -105,7 +107,6 @@ impl<'res, 'replay, G: ResourceLoader> BattleWorld<'res, 'replay, G> {
     /// BattleController::reset_consumable_inventory_state (charges_used=0, active_until=None).
     /// Call clear_consumable_inventories before reset to drop them entirely.
     pub fn reset(&mut self) {
-        self.query_cache = None;
         // Snapshot seeded slot definitions before wiping the world.
         let inventory_snapshot: Vec<(
             EntityId,
@@ -142,6 +143,12 @@ impl<'res, 'replay, G: ResourceLoader> BattleWorld<'res, 'replay, G> {
 
     pub fn set_source_team(&mut self, team: Option<wows_replays::types::TeamId>) {
         self.options.source_team = SourceTeam(team);
+    }
+
+    /// Tag the packets that follow as coming from `perspective` of a merged
+    /// session.
+    pub fn set_perspective(&mut self, perspective: crate::ids::Perspective) {
+        self.options.perspective = perspective;
     }
 
     /// Accumulate every resolved hit in `HitHistoryLog` for the whole parse.
@@ -294,6 +301,7 @@ fn insert_empty_resources(world: &mut World) {
     world.insert_resource(ActiveTorpedoOrder::default());
     world.insert_resource(SelfStats::default());
     world.insert_resource(Hydrophone::default());
+    world.insert_resource(Pingers::default());
     world.insert_resource(CapturePointOrder::default());
     world.insert_resource(WeatherZoneOrder::default());
     world.insert_resource(InteractiveZoneIndex::default());
@@ -306,6 +314,7 @@ fn insert_empty_resources(world: &mut World) {
     world.insert_resource(ReplayVehicles::default());
     world.insert_resource(BurnStateLog::default());
     world.insert_resource(BurnFlagsObserved::default());
+    world.insert_resource(OwnShips::default());
     world.insert_resource(RibbonLog::default());
     world.insert_resource(PresenceLog::default());
     world.insert_resource(HitHistoryLog::default());

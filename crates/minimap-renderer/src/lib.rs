@@ -16,6 +16,7 @@ pub mod panel_math;
 #[cfg(feature = "rendering")]
 pub mod renderer;
 pub mod roster;
+pub mod shared_text;
 #[cfg(feature = "rendering")]
 pub mod video;
 

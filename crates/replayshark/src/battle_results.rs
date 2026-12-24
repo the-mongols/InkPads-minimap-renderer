@@ -15,7 +15,9 @@ use wows_battle_world::report::BattleReport;
 use wows_replay_insights::battle_report::NormalizedBattleReport;
 use wows_replay_insights::battle_report::resolve_battle_results;
 use wows_replay_insights::personal_rating::PersonalRatingData;
+use wows_replay_insights::personal_rating::ShipBattleStats;
 use wows_replays::ReplayFile;
+use wows_replays::analyzer::battle_controller::BattleResult;
 use wows_replays::context::GameDataContext;
 use wowsunpack::data::Version;
 
@@ -116,7 +118,7 @@ pub fn battle_results(
             let mut normalized =
                 NormalizedBattleReport::from_battle_report(&report, &replay.meta, &provider, constants()?);
             if let Some(pr_data) = pr_data {
-                normalized.populate_personal_ratings(pr_data);
+                populate_personal_ratings(&mut normalized, &report, pr_data);
                 normalized.populate_match_contribution(pr_data);
             }
             serde_json::to_value(&normalized).map_err(BattleResultsError::Serialize)
@@ -128,6 +130,47 @@ fn raw_results(report: &BattleReport) -> Result<Value, BattleResultsError> {
     let raw = report.battle_results().ok_or(BattleResultsError::NoBattleResults)?;
 
     serde_json::from_str(raw).map_err(BattleResultsError::RawResults)
+}
+
+/// Compute and fill in each player's `personal_rating` from a single battle's
+/// worth of `ShipBattleStats`. Skipped for an unrated battle, and for players
+/// with no server results (no `damage` key), matching the toolkit's
+/// actual-damage gate. `report`'s players are positional with
+/// `normalized.players` (both built from the same `report.players()`
+/// iteration order).
+fn populate_personal_ratings(
+    normalized: &mut NormalizedBattleReport,
+    report: &BattleReport,
+    pr_data: &PersonalRatingData,
+) {
+    if !normalized.metadata.rating_scope().is_rated() {
+        return;
+    }
+
+    let battle_result = normalized.metadata.battle_result;
+    for (player, entity_player) in normalized.players.iter_mut().zip(report.players().iter()) {
+        let Some(sr) = player.server_results.as_ref() else {
+            continue;
+        };
+        let Some(damage) = sr.damage else {
+            continue;
+        };
+        let frags = sr.kills.unwrap_or(0);
+        let is_win = matches!(
+            battle_result,
+            Some(BattleResult::Win(team)) | Some(BattleResult::Loss(team)) if team == player.team_id as i8
+        );
+
+        let stats = ShipBattleStats {
+            ship_id: entity_player.vehicle().id(),
+            battles: 1,
+            damage,
+            wins: if is_win { 1 } else { 0 },
+            frags,
+        };
+
+        player.personal_rating = pr_data.calculate_pr(&[stats]);
+    }
 }
 
 #[cfg(test)]

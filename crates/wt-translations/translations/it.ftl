@@ -389,6 +389,15 @@ ui-replay-consumable_charges_unlimited = { $used } usate (cariche illimitate)
 ui-replay-consumable_header_remaining = Rimanenti
 ui-replay-consumable_header_total = Totale
 ui-replay-consumable_charges_infinite = ∞
+ui-replay-consumable_sent_to = { $count ->
+    [1] Inviato a { $ship } ({ $player })
+   *[other] Inviato a { $ship } ({ $player }) x{ $count }
+}
+ui-replay-consumable_received_from = { $count ->
+    [1] { $consumable } da { $ship } ({ $player })
+   *[other] { $consumable } da { $ship } ({ $player }) x{ $count }
+}
+ui-replay-sections-supports_received = Consumabili di supporto ricevuti ({ $total }):
 ui-replay-autoload_latest = Carica automaticamente l'ultimo replay
 ui-replay-autoload_latest_tooltip = Apri una partita non appena il gioco finisce di scriverla
 ui-replay-anonymize_names = Anonimizza i nomi dei giocatori
@@ -465,6 +474,7 @@ ui-replay-timeline_kind_cap_contested = Punto conteso
 ui-replay-timeline_kind_cap_flipped = Punto catturato
 ui-replay-timeline_kind_cap_being_captured = Punto in cattura
 ui-replay-timeline_kind_radar = Radar usato
+ui-replay-timeline_kind_support_consumable = Consumabile di supporto
 ui-replay-timeline_kind_advantage = Cambio di vantaggio
 ui-replay-timeline_kind_disconnected = Disconnesso
 
@@ -1031,6 +1041,30 @@ ui-renderer-advantage-strategic_threat = Minaccia strategica
 ui-renderer-advantage-total = Totale
 ui-renderer-advantage-hp_incomplete = Dati HP/nave incompleti. Mostrati solo i fattori di punteggio
 
+## ui.renderer.player_card
+ui-renderer-player_card-close = Chiudi
+ui-renderer-pin-pin = Fissa il focus
+ui-renderer-pin-unpin = Sblocca il focus
+ui-renderer-player_card-empty = Nessun evento registrato per questo giocatore.
+ui-renderer-aim-target = Mira a { $ship } ({ $player })
+ui-renderer-aim-no_target = Nessuna nave vicino al punto di mira
+ui-renderer-aim-locked = Agganciato
+ui-renderer-aim-estimated = Stimato dal punto di mira
+ui-renderer-aim-distance = Punto di mira a { $km } km
+ui-renderer-player_event-consumable = Usato { $consumable }
+ui-renderer-player_event-support_sent = Inviato { $consumable } a { $ship } ({ $player })
+ui-renderer-player_event-support_received = Ricevuto { $consumable } da { $ship } ({ $player })
+ui-renderer-support-from = da { $ship } ({ $player })
+ui-renderer-support-remaining = { $seconds } s rimanenti
+ui-renderer-support-no_limit = Nessun limite di tempo
+ui-renderer-player_event-kill = Distrutto { $ship } ({ $player })
+ui-renderer-player_event-death = Distrutto da { $ship } ({ $player })
+ui-renderer-player_event-death_unattributed = Distrutto
+ui-renderer-player_event-heavy_damage = Persi { $hp } PS ({ $percent }%)
+ui-renderer-player_event-health_left = { $left } / { $max } PS rimasti
+ui-renderer-player_event-cap_entered = Entrato in { $cap }
+ui-renderer-player_event-cap_captured = Conquistato { $cap }
+
 ## ui.renderer.context
 ui-renderer-context-show_trail = Mostra scia
 ui-renderer-context-disable_other_trails = Disabilita tutte le altre scie
@@ -1046,6 +1080,7 @@ ui-renderer-context-disable_all = Disabilita tutto
 ui-renderer-context-disable_other_ranges = Disabilita tutte le altre portate
 ui-renderer-context-enable_all_ranges = Abilita portate di tutte le navi
 ui-renderer-context-realtime_armor = Mostra corazza in tempo reale
+ui-renderer-context-show_events = Mostra eventi
 
 ## ui.renderer.controls
 ui-renderer-controls-jump_to_start = Vai all'inizio
@@ -1082,6 +1117,7 @@ ui-renderer-settings-chat_label = Chat
 ui-renderer-settings-kill_feed = Registro eliminazioni
 ui-renderer-settings-score_label = Punteggio
 ui-renderer-settings-score_timers = Timer punteggio
+ui-renderer-settings-animations = Animazioni
 ui-renderer-settings-team_advantage = Vantaggio squadra
 ui-renderer-settings-team_rosters = Formazioni squadre
 ui-renderer-settings-stats_panel = Pannello statistiche
@@ -1239,8 +1275,6 @@ ui-armor-angle_bad = oltre 45 gradi
 ui-armor-trajectory_ship = Nave:
 ui-armor-trajectory_select_ship = Seleziona nave
 ui-armor-trajectory_ship_tooltip = Scegli la nave che fornisce il proiettile della traiettoria
-ui-armor-trajectory_add_ship = Aggiungi nave che spara
-ui-armor-trajectory_add_ship_tooltip = Apri Controllo penetrazione per cercare e aggiungere una nave
 ui-armor-trajectory_shell = Proiettile:
 ui-armor-trajectory_select_shell = Seleziona proiettile
 ui-armor-trajectory_shell_tooltip = Scegli il proiettile usato per le traiettorie
@@ -1404,6 +1438,10 @@ advantage-absolute = Assoluto
 advantage-strong = Forte
 advantage-moderate = Moderato
 advantage-weak = Debole
+renderer-roster-allies = Alleati
+renderer-roster-enemies = Nemici
+renderer-roster-alive = { $alive } / { $total } in vita
+renderer-roster-ping = PING { $hits }
 
 ## ui.search
 ui-search-edit_value = Modifica valore
@@ -1773,6 +1811,8 @@ ui-replay-renderer-pause = Pausa
 
 ## ui.renderer.annotations
 ui-renderer-annotations-title = Strumenti di disegno
+ui-renderer-annotations-pin = Fissa gli strumenti di disegno
+ui-renderer-annotations-unpin = Sblocca gli strumenti di disegno
 ui-renderer-annotations-undo = Annulla
 ui-renderer-annotations-redo = Ripeti
 ui-renderer-annotations-ship_hint = Trova una nave

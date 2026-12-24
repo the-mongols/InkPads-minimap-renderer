@@ -333,14 +333,10 @@ fn object_state(
     if corrupt.contains(hash) {
         return ObjectState::Corrupt;
     }
-    let Some(path) = cas::try_cas_path(cas_root, hash) else {
-        corrupt.insert(hash.to_string());
-        return ObjectState::Corrupt;
-    };
-    match cas::hash_file(&path) {
+    match std::fs::read(cas::cas_path(cas_root, hash)) {
         Err(_) => ObjectState::Missing,
-        Ok(actual) => {
-            if actual == hash {
+        Ok(bytes) => {
+            if cas::hash_bytes(&bytes) == hash {
                 verified.insert(hash.to_string());
                 ObjectState::Ok
             } else {
@@ -671,7 +667,7 @@ pub async fn download_build(
     }
 
     let cas_root = cas::cas_root(output_base);
-    let output_dir = cas::safe_join_rel(output_base, &entry.dir)?;
+    let output_dir = output_base.join(&entry.dir);
 
     // A complete download already on disk only needs to be registered, unless a
     // forced refresh is rebuilding it to pick up newer remote data.
@@ -790,9 +786,6 @@ async fn download_object(
     cas_root: &Path,
     hash: &str,
 ) -> Result<(), ObjectFailure> {
-    if !cas::is_valid_hash(hash) {
-        return Err(ObjectFailure::Other(report!("invalid CAS hash '{hash}'")));
-    }
     let url = format!("{base_url}/{}/{}/{}", cas::CAS_DIR, &hash[..2], &hash[2..]);
     let mut attempt = 0;
     loop {

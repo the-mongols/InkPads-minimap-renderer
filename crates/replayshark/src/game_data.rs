@@ -66,7 +66,7 @@ fn read_metadata(path: &Path) -> Option<ExtractedMetadata> {
     let table: toml::Table = contents.parse().ok()?;
     Some(ExtractedMetadata {
         version: table.get("version")?.as_str()?.to_string(),
-        build: u32::try_from(table.get("build")?.as_integer()?).ok()?,
+        build: table.get("build")?.as_integer()? as u32,
     })
 }
 
@@ -204,92 +204,93 @@ pub fn resolve_extracted_dir(path: &Path, replay_version: &Version) -> rootcause
     ))
 }
 
-fn open_extracted_dump(
-    extracted_dir: &Path,
-    replay_version: &Version,
-) -> rootcause::Result<(PathBuf, wows_data_mgr::Dump)> {
-    let dir = resolve_extracted_dir(extracted_dir, replay_version)?;
-    let dump = wows_data_mgr::Dump::open(&dir);
-    Ok((dir, dump))
-}
-
-fn specs_from_extracted(extracted_dir: &Path, replay_version: &Version) -> rootcause::Result<Vec<EntitySpec>> {
-    let dir = resolve_extracted_dir(extracted_dir, replay_version)?;
-    let dump = wows_data_mgr::Dump::open(&dir);
-    if dump.has_game_files() {
-        let vfs = dump.vfs();
-        let loader = DataFileWithCallback::new(|path| {
-            let mut file_data = Vec::new();
-            vfs.join(path)
-                .map_err(wowsunpack::error::GameDataError::from)?
-                .open_file()
-                .map_err(wowsunpack::error::GameDataError::from)?
-                .read_to_end(&mut file_data)
-                .map_err(wowsunpack::error::GameDataError::from)?;
-            Ok(Cow::Owned(file_data))
-        });
-        parse_scripts(&loader).map_err(|e| report!("failed to parse entity defs: {e:?}"))
-    } else {
-        // Legacy hand-extracted layout: game files sit directly under
-        // the version dir with no dump manifest.
-        let loader = DataFileWithCallback::new(|path| {
-            let file_data = std::fs::read(dir.join(path)).map_err(wowsunpack::error::GameDataError::from)?;
-            Ok(Cow::Owned(file_data))
-        });
-        parse_scripts(&loader).map_err(|e| report!("failed to parse entity defs: {e:?}"))
-    }
-}
-
 fn load_game_data(
     game_dir: Option<&Path>,
     extracted_dir: Option<&Path>,
     replay_version: &Version,
 ) -> rootcause::Result<Vec<EntitySpec>> {
-    if let Some(extracted) = extracted_dir {
-        match specs_from_extracted(extracted, replay_version) {
-            Ok(specs) => return Ok(specs),
-            Err(e) if game_dir.is_some() => {
-                eprintln!("# warning: extracted dir check failed ({e}); falling back to game directory");
-            }
-            Err(e) => return Err(e),
+    let specs = match (game_dir, extracted_dir) {
+        (Some(game_dir), _) => {
+            let resources = game_data::load_game_resources(game_dir, replay_version).map_err(|e| report!("{}", e))?;
+            resources.specs
         }
-    }
+        (None, Some(extracted)) => {
+            // Dumps store game files content-addressed; Dump::open resolves
+            // both CAS layouts and materialized vfs/ directories.
+            let dir = resolve_extracted_dir(extracted, replay_version)?;
+            let dump = wows_data_mgr::Dump::open(&dir);
+            if dump.has_game_files() {
+                let vfs = dump.vfs();
+                let loader = DataFileWithCallback::new(|path| {
+                    let mut file_data = Vec::new();
+                    vfs.join(path)
+                        .map_err(wowsunpack::error::GameDataError::from)?
+                        .open_file()
+                        .map_err(wowsunpack::error::GameDataError::from)?
+                        .read_to_end(&mut file_data)
+                        .map_err(wowsunpack::error::GameDataError::from)?;
+                    Ok(Cow::Owned(file_data))
+                });
+                parse_scripts(&loader).map_err(|e| report!("failed to parse entity defs: {e:?}"))?
+            } else {
+                // Legacy hand-extracted layout: game files sit directly under
+                // the version dir with no dump manifest.
+                let loader = DataFileWithCallback::new(|path| {
+                    let file_data = std::fs::read(dir.join(path)).map_err(wowsunpack::error::GameDataError::from)?;
+                    Ok(Cow::Owned(file_data))
+                });
+                parse_scripts(&loader).map_err(|e| report!("failed to parse entity defs: {e:?}"))?
+            }
+        }
+        (None, None) => {
+            bail!("Game directory or extracted files directory must be supplied");
+        }
+    };
 
-    if let Some(game_dir) = game_dir {
-        let resources = game_data::load_game_resources(game_dir, replay_version).map_err(|e| report!("{}", e))?;
-        return Ok(resources.specs);
-    }
-
-    bail!("Game directory or extracted files directory must be supplied")
+    Ok(specs)
 }
 
 /// Open the game-file VFS for a build from whichever source the CLI flags
-/// name, preferring `-e` over `-g`. `None` when neither flag yields a valid build.
+/// name. `None` when neither flag is given or the build's files are absent.
 fn open_build_vfs(game_dir: Option<&Path>, extracted_dir: Option<&Path>, version: &Version) -> Option<VfsPath> {
-    if let Some(extracted) = extracted_dir
-        && let Ok((_dir, dump)) = open_extracted_dump(extracted, version)
-        && dump.has_game_files()
-    {
-        return Some(dump.vfs());
+    match (game_dir, extracted_dir) {
+        (Some(game_dir), _) => game_data::load_game_resources(game_dir, version).ok().map(|resources| resources.vfs),
+        (None, Some(extracted)) => {
+            let dir = resolve_extracted_dir(extracted, version).ok()?;
+            let dump = wows_data_mgr::Dump::open(&dir);
+            if dump.has_game_files() { Some(dump.vfs()) } else { None }
+        }
+        (None, None) => None,
     }
-
-    game_dir.and_then(|dir| game_data::load_game_resources(dir, version).ok().map(|resources| resources.vfs))
 }
 
 /// Load the game metadata provider (game params + entity specs + translations)
-/// for the given replay version, preferring `-e` with fallback to `-g`.
+/// for the given replay version. The provider resolves ship param ids to
+/// localized names; the entity specs drive the packet parser.
 fn load_metadata_provider(
     game_dir: Option<&Path>,
     extracted_dir: Option<&Path>,
     version: &Version,
 ) -> rootcause::Result<GameMetadataProvider> {
-    if let Some(extracted) = extracted_dir {
-        let from_extracted: rootcause::Result<GameMetadataProvider> = (|| {
-            let (dir, dump) = open_extracted_dump(extracted, version)?;
+    match (game_dir, extracted_dir) {
+        (Some(game_dir), _) => {
+            let resources = game_data::load_game_resources(game_dir, version).map_err(|e| report!("{}", e))?;
+            let mut provider = GameMetadataProvider::from_vfs(&resources.vfs)
+                .map_err(|e| report!("failed to load game params: {e:?}"))?;
+            let build = version.build_number().ok_or_else(|| report!("replay version carries no build number"))?;
+            let mo_path = game_data::translations_path(game_dir, build);
+            apply_translations(Some(&mo_path), &mut provider);
+            Ok(provider)
+        }
+        (None, Some(extracted)) => {
+            let dir = resolve_extracted_dir(extracted, version)?;
+            let dump = wows_data_mgr::Dump::open(&dir);
             if !dump.has_game_files() {
                 bail!("no game files found in {}", dir.display());
             }
             let vfs = dump.vfs();
+
+            // Prefer the prebuilt rkyv cache; fall back to parsing GameParams.data.
             let cached =
                 dump.derived_path("game_params.rkyv").and_then(|path| wowsunpack::game_params::cache::load(&path));
             let mut provider = match cached {
@@ -301,27 +302,9 @@ fn load_metadata_provider(
             let mo_path = dump.derived_path("translations/en/LC_MESSAGES/global.mo");
             apply_translations(mo_path.as_deref(), &mut provider);
             Ok(provider)
-        })();
-        match from_extracted {
-            Ok(provider) => return Ok(provider),
-            Err(e) if game_dir.is_some() => {
-                eprintln!("# warning: failed to load metadata from extracted dir ({e}); falling back to game directory");
-            }
-            Err(e) => return Err(e),
         }
+        (None, None) => Err(report!("Game directory or extracted files directory must be supplied")),
     }
-
-    if let Some(game_dir) = game_dir {
-        let resources = game_data::load_game_resources(game_dir, version).map_err(|e| report!("{}", e))?;
-        let mut provider = GameMetadataProvider::from_vfs(&resources.vfs)
-            .map_err(|e| report!("failed to load game params: {e:?}"))?;
-        let build = version.build_number().ok_or_else(|| report!("replay version carries no build number"))?;
-        let mo_path = game_data::translations_path(game_dir, build);
-        apply_translations(Some(&mo_path), &mut provider);
-        return Ok(provider);
-    }
-
-    Err(report!("Game directory or extracted files directory must be supplied"))
 }
 
 /// Load a `.mo` translation catalog into the provider. Ship names are

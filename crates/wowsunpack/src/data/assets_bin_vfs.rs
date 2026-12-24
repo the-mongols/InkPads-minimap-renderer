@@ -8,10 +8,7 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::io::Read;
-use std::io::Seek;
-use std::io::SeekFrom;
-use std::sync::Arc;
+use std::io::Cursor;
 
 use vfs::FileSystem;
 use vfs::VfsMetadata;
@@ -269,52 +266,6 @@ impl AssetsBinVfs {
     }
 }
 
-struct ArcSliceReader {
-    data: Arc<Vec<u8>>,
-    start: usize,
-    end: usize,
-    pos: usize,
-}
-
-impl ArcSliceReader {
-    fn new(data: Arc<Vec<u8>>, start: usize, end: usize) -> Self {
-        let clamped_start = start.min(data.len());
-        let clamped_end = end.min(data.len()).max(clamped_start);
-        Self { data, start: clamped_start, end: clamped_end, pos: clamped_start }
-    }
-}
-
-impl Read for ArcSliceReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let avail = self.end.saturating_sub(self.pos);
-        let to_copy = avail.min(buf.len());
-        if to_copy == 0 {
-            return Ok(0);
-        }
-        buf[..to_copy].copy_from_slice(&self.data[self.pos..self.pos + to_copy]);
-        self.pos += to_copy;
-        Ok(to_copy)
-    }
-}
-
-impl Seek for ArcSliceReader {
-    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
-        let len = (self.end - self.start) as i64;
-        let cur = (self.pos - self.start) as i64;
-        let next = match style {
-            SeekFrom::Start(n) => n as i64,
-            SeekFrom::End(d) => len + d,
-            SeekFrom::Current(d) => cur + d,
-        };
-        if next < 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before start of virtual file"));
-        }
-        let clamped = (next as usize).min(self.end - self.start);
-        self.pos = self.start + clamped;
-        Ok((self.pos - self.start) as u64)
-    }
-}
-
 fn lookup_key(path: &str) -> &str {
     if path.is_empty() { "/" } else { path }
 }
@@ -333,7 +284,8 @@ impl FileSystem for AssetsBinVfs {
     fn open_file(&self, path: &str) -> vfs::VfsResult<Box<dyn vfs::SeekAndRead + Send>> {
         let key = lookup_key(path);
         let loc = self.files.get(key).ok_or_else(|| vfs::VfsError::from(VfsErrorKind::FileNotFound))?;
-        Ok(Box::new(ArcSliceReader::new(Arc::clone(&self.data), loc.byte_offset, loc.byte_end)))
+        let data = self.data[loc.byte_offset..loc.byte_end].to_vec();
+        Ok(Box::new(Cursor::new(data)))
     }
 
     fn create_file(&self, _path: &str) -> vfs::VfsResult<Box<dyn vfs::SeekAndWrite + Send>> {

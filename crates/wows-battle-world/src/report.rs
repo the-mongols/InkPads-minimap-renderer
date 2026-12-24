@@ -8,15 +8,6 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
-#[derive(Debug, thiserror::Error)]
-pub enum ReportError {
-    #[error(
-        "could not resolve the recording (self) player: replay carries no roster RPC \
-         (pre-0.9 format, e.g. build 8.5.1 / 0.8.5)"
-    )]
-    MissingSelfPlayer,
-}
-
 use wows_replays::Rc;
 use wows_replays::analyzer::battle_controller::BattleResult;
 use wows_replays::analyzer::battle_controller::DamageEvent;
@@ -29,6 +20,7 @@ use wows_replays::analyzer::battle_controller::state::BuffZoneState;
 use wows_replays::analyzer::battle_controller::state::BuildingEntity;
 use wows_replays::analyzer::battle_controller::state::CapturePointState;
 use wows_replays::analyzer::battle_controller::state::CapturedBuff;
+use wows_replays::analyzer::battle_controller::state::KillRecord;
 use wows_replays::analyzer::battle_controller::state::LocalWeatherZone;
 use wows_replays::analyzer::battle_controller::state::ResolvedShotHit;
 use wows_replays::analyzer::battle_controller::state::TeamScore;
@@ -110,6 +102,7 @@ pub struct BattleReport {
     torpedo_sightings: Vec<TorpedoSighting>,
     damage_events: HashMap<EntityId, Vec<DamageEvent>>,
     deaths: HashMap<EntityId, GameClock>,
+    kills: Vec<KillRecord>,
     max_duration: u32,
     played_duration: Option<f32>,
     extra_duration: Option<f32>,
@@ -342,6 +335,13 @@ impl BattleReport {
         &self.deaths
     }
 
+    /// Every `ShipDestroyed` event in packet order, respawns included.
+    ///
+    /// As with [`Self::deaths_by_victim`], absence is not proof of survival.
+    pub fn kills(&self) -> &[KillRecord] {
+        &self.kills
+    }
+
     /// Maximum match duration from replay metadata (time limit), in seconds.
     pub fn max_duration(&self) -> u32 {
         self.max_duration
@@ -371,10 +371,7 @@ impl BattleReport {
 impl<'res, 'replay, G: ResourceLoader> BattleWorld<'res, 'replay, G> {
     /// Consume the world and assemble the finish-time battle report.
     #[allow(clippy::mutable_key_type)]
-    /// Assemble a [`BattleReport`] from the world's accumulated state,
-    /// returning `Err` if the recording (self) player cannot be resolved
-    /// (for example in pre-0.9 replays or truncated streams).
-    pub fn try_into_report(mut self) -> Result<BattleReport, ReportError> {
+    pub fn into_report(mut self) -> BattleReport {
         // Per-vehicle damage from receiveDamagesOnShip, folded per aggressor.
         // For non-self players this is the only damage source available.
         let damage_by_entity: HashMap<EntityId, f64> = self
@@ -470,12 +467,11 @@ impl<'res, 'replay, G: ResourceLoader> BattleWorld<'res, 'replay, G> {
             }));
 
         // Pre-0.9 replays carry no roster RPC, so no player is ever tagged Self
-        // and the report cannot be built.
-        let self_player = players
-            .iter()
-            .find(|player| player.relation().is_self())
-            .cloned()
-            .ok_or(ReportError::MissingSelfPlayer)?;
+        // and the report cannot be built. Fail fast and loud, matching the original.
+        let self_player = players.iter().find(|player| player.relation().is_self()).cloned().expect(
+            "could not resolve the recording (self) player: replay carries no roster RPC \
+             (pre-0.9 format, e.g. build 8.5.1 / 0.8.5)",
+        );
 
         let match_state = self.world().resource::<MatchState>();
         let battle_start_clock = match_state.battle_start_clock;
@@ -548,8 +544,9 @@ impl<'res, 'replay, G: ResourceLoader> BattleWorld<'res, 'replay, G> {
         let salvos = std::mem::take(&mut self.world_mut().resource_mut::<SalvoLog>().0);
         let torpedo_sightings = std::mem::take(&mut self.world_mut().resource_mut::<TorpedoSightingLog>().0);
         let damage_events = std::mem::take(&mut self.world_mut().resource_mut::<DamageLedger>().0);
+        let kills = std::mem::take(&mut self.world_mut().resource_mut::<KillLog>().0);
 
-        Ok(BattleReport {
+        BattleReport {
             arena_id,
             self_player,
             version,
@@ -583,19 +580,11 @@ impl<'res, 'replay, G: ResourceLoader> BattleWorld<'res, 'replay, G> {
             torpedo_sightings,
             damage_events,
             deaths: death_clock_by_victim,
+            kills,
             max_duration,
             played_duration,
             extra_duration,
-        })
-    }
-
-    /// Assemble a [`BattleReport`] from the world's accumulated state.
-    ///
-    /// Panics if the recording (self) player cannot be resolved (for example
-    /// in pre-0.9 replays). Prefer [`Self::try_into_report`] when handling
-    /// arbitrary replay inputs.
-    pub fn into_report(self) -> BattleReport {
-        self.try_into_report().expect("failed to build BattleReport")
+        }
     }
 
     /// Build a populated VehicleEntity for one player's entity, or None if the

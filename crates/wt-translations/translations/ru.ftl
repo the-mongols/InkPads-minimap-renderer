@@ -392,6 +392,15 @@ ui-replay-consumable_charges_unlimited = Использовано { $used } (з�
 ui-replay-consumable_header_remaining = Осталось
 ui-replay-consumable_header_total = Всего
 ui-replay-consumable_charges_infinite = ∞
+ui-replay-consumable_sent_to = { $count ->
+    [1] Отправлено: { $ship } ({ $player })
+   *[other] Отправлено: { $ship } ({ $player }) x{ $count }
+}
+ui-replay-consumable_received_from = { $count ->
+    [1] { $consumable } от { $ship } ({ $player })
+   *[other] { $consumable } от { $ship } ({ $player }) x{ $count }
+}
+ui-replay-sections-supports_received = Полученное снаряжение поддержки ({ $total }):
 ui-replay-autoload_latest = Автозагрузка последнего реплея
 ui-replay-autoload_latest_tooltip = Открывать бой сразу после того, как игра закончит его запись
 ui-replay-anonymize_names = Анонимизировать имена игроков
@@ -470,6 +479,7 @@ ui-replay-timeline_kind_cap_contested = Точка оспаривается
 ui-replay-timeline_kind_cap_flipped = Точка захвачена
 ui-replay-timeline_kind_cap_being_captured = Точка захватывается
 ui-replay-timeline_kind_radar = Использован радар
+ui-replay-timeline_kind_support_consumable = Снаряжение поддержки
 ui-replay-timeline_kind_advantage = Смена преимущества
 ui-replay-timeline_kind_disconnected = Отключение
 
@@ -1099,6 +1109,30 @@ ui-renderer-advantage-strategic_threat = Стратегическая угроз
 ui-renderer-advantage-total = Итого
 ui-renderer-advantage-hp_incomplete = Данные HP/кораблей неполные. Показаны только факторы очков
 
+## ui.renderer.player_card
+ui-renderer-player_card-close = Закрыть
+ui-renderer-pin-pin = Закрепить фокус
+ui-renderer-pin-unpin = Открепить фокус
+ui-renderer-player_card-empty = Для этого игрока ничего не записано.
+ui-renderer-aim-target = Целится в { $ship } ({ $player })
+ui-renderer-aim-no_target = У точки прицеливания нет кораблей
+ui-renderer-aim-locked = Захват
+ui-renderer-aim-estimated = Оценено по точке прицеливания
+ui-renderer-aim-distance = Точка прицеливания в { $km } км
+ui-renderer-player_event-consumable = Использовано: { $consumable }
+ui-renderer-player_event-support_sent = Отправлено { $consumable } кораблю { $ship } ({ $player })
+ui-renderer-player_event-support_received = Получено { $consumable } от { $ship } ({ $player })
+ui-renderer-support-from = от { $ship } ({ $player })
+ui-renderer-support-remaining = осталось { $seconds } с
+ui-renderer-support-no_limit = Без ограничения по времени
+ui-renderer-player_event-kill = Уничтожен { $ship } ({ $player })
+ui-renderer-player_event-death = Уничтожен кораблём { $ship } ({ $player })
+ui-renderer-player_event-death_unattributed = Уничтожен
+ui-renderer-player_event-heavy_damage = Потеряно { $hp } ОБ ({ $percent }%)
+ui-renderer-player_event-health_left = Осталось { $left } / { $max } ОБ
+ui-renderer-player_event-cap_entered = Вошёл в { $cap }
+ui-renderer-player_event-cap_captured = Захватил { $cap }
+
 ## ui.renderer.context
 ui-renderer-context-show_trail = Показать след
 ui-renderer-context-disable_other_trails = Отключить все остальные следы
@@ -1114,6 +1148,7 @@ ui-renderer-context-disable_all = Отключить все
 ui-renderer-context-disable_other_ranges = Отключить все остальные дальности
 ui-renderer-context-enable_all_ranges = Включить дальности всех кораблей
 ui-renderer-context-realtime_armor = Показывать броню в реальном времени
+ui-renderer-context-show_events = Показать события
 
 ## ui.renderer.controls
 ui-renderer-controls-jump_to_start = Перейти к началу
@@ -1150,6 +1185,7 @@ ui-renderer-settings-chat_label = Чат
 ui-renderer-settings-kill_feed = Лента убийств
 ui-renderer-settings-score_label = Счёт
 ui-renderer-settings-score_timers = Таймеры очков
+ui-renderer-settings-animations = Анимации
 ui-renderer-settings-team_advantage = Преимущество команды
 ui-renderer-settings-team_rosters = Составы команд
 ui-renderer-settings-stats_panel = Панель статистики
@@ -1316,8 +1352,6 @@ ui-armor-angle_bad = более 45 град.
 ui-armor-trajectory_ship = Корабль:
 ui-armor-trajectory_select_ship = Выбрать корабль
 ui-armor-trajectory_ship_tooltip = Выберите корабль, снаряд которого используется для траектории
-ui-armor-trajectory_add_ship = Добавить стреляющий корабль
-ui-armor-trajectory_add_ship_tooltip = Открыть проверку пробития, чтобы найти и добавить корабль
 ui-armor-trajectory_shell = Снаряд:
 ui-armor-trajectory_select_shell = Выбрать снаряд
 ui-armor-trajectory_shell_tooltip = Выберите снаряд для расчёта траекторий
@@ -1487,6 +1521,10 @@ advantage-absolute = Абсолютное
 advantage-strong = Сильное
 advantage-moderate = Умеренное
 advantage-weak = Слабое
+renderer-roster-allies = Союзники
+renderer-roster-enemies = Противники
+renderer-roster-alive = { $alive } / { $total } в строю
+renderer-roster-ping = ПИНГ { $hits }
 
 ## ui.search
 ui-search-edit_value = Изменить значение
@@ -1897,6 +1935,8 @@ ui-replay-renderer-pause = Пауза
 
 ## ui.renderer.annotations
 ui-renderer-annotations-title = Инструменты рисования
+ui-renderer-annotations-pin = Закрепить инструменты рисования
+ui-renderer-annotations-unpin = Открепить инструменты рисования
 ui-renderer-annotations-undo = Отменить
 ui-renderer-annotations-redo = Повторить
 ui-renderer-annotations-ship_hint = Найти корабль

@@ -1114,11 +1114,18 @@ fn draw_vertical_score_strip(
 }
 
 /// Draw the game timer.
-fn draw_timer(pm: &mut Pixmap, time_remaining: Option<i64>, elapsed: ElapsedClock, fonts: &GameFonts, map_width: u32) {
+fn draw_timer(
+    pm: &mut Pixmap,
+    time_remaining: Option<i64>,
+    elapsed: ElapsedClock,
+    fonts: &GameFonts,
+    map_width: u32,
+    scale_factor: f32,
+) {
     let font = &fonts.primary;
     let center_x = map_width as i32 / 2;
-    let main_scale = fonts.scale(36.0);
-    let small_scale = fonts.scale(18.0);
+    let main_scale = fonts.scale(36.0 * scale_factor);
+    let small_scale = fonts.scale(18.0 * scale_factor);
 
     if let Some(remaining) = time_remaining {
         // Show time remaining as main timer (centered)
@@ -1127,7 +1134,7 @@ fn draw_timer(pm: &mut Pixmap, time_remaining: Option<i64>, elapsed: ElapsedCloc
         let remaining_text = format!("{:02}:{:02}", r_mins, r_secs);
         let (rw, _) = text_size(main_scale, font, &remaining_text);
         let rx = center_x - rw as i32 / 2;
-        draw_text_shadow(pm, [255, 255, 255], rx, 8, main_scale, font, &remaining_text);
+        draw_text_shadow(pm, [255, 255, 255], rx, (8.0 * scale_factor).round() as i32, main_scale, font, &remaining_text);
 
         // Show elapsed as smaller text below
         let e_mins = (elapsed.seconds() as i32) / 60;
@@ -1135,7 +1142,7 @@ fn draw_timer(pm: &mut Pixmap, time_remaining: Option<i64>, elapsed: ElapsedCloc
         let elapsed_text = format!("+{:02}:{:02}", e_mins, e_secs);
         let (ew, _) = text_size(small_scale, font, &elapsed_text);
         let ex = center_x - ew as i32 / 2;
-        draw_text_shadow(pm, [180, 190, 205], ex, 48, small_scale, font, &elapsed_text);
+        draw_text_shadow(pm, [180, 190, 205], ex, (48.0 * scale_factor).round() as i32, small_scale, font, &elapsed_text);
     } else {
         // Fallback: just show elapsed time centered (no timeLeft data yet)
         let mins = (elapsed.seconds() as i32) / 60;
@@ -1143,7 +1150,7 @@ fn draw_timer(pm: &mut Pixmap, time_remaining: Option<i64>, elapsed: ElapsedCloc
         let text = format!("{:02}:{:02}", mins, secs);
         let (w, _) = text_size(main_scale, font, &text);
         let x = center_x - w as i32 / 2;
-        draw_text_shadow(pm, [255, 255, 255], x, 22, main_scale, font, &text);
+        draw_text_shadow(pm, [255, 255, 255], x, (22.0 * scale_factor).round() as i32, main_scale, font, &text);
     }
 }
 
@@ -1907,7 +1914,7 @@ pub enum SidePanelLayout {
 
 impl SidePanelLayout {
     pub fn from_options(opts: &RenderOptions) -> Self {
-        if opts.kots_layout {
+        if opts.kots_layout || opts.inkpads_dual_layout {
             Self::KotsDualTables
         } else if opts.show_stats_panel {
             Self::StatsPanel
@@ -1962,6 +1969,7 @@ pub struct ImageTarget {
     pub aspect_ratio_16_9: bool,
     pub discord_layout: bool,
     pub inkpads_layout: bool,
+    pub inkpads_dual_layout: bool,
     pub kots_layout: bool,
     pub ship_scale: f32,
     pub hud_height: u32,
@@ -2118,6 +2126,7 @@ impl ImageTarget {
             aspect_ratio_16_9,
             discord_layout,
             inkpads_layout: false,
+            inkpads_dual_layout: false,
             kots_layout: layout == SidePanelLayout::KotsDualTables,
             ship_scale: 1.0,
         }
@@ -2448,8 +2457,15 @@ impl RenderTarget for ImageTarget {
                     .map(|(level, _)| self.text_resolver.resolve(&wt_translations::TranslatableText::Advantage(level)))
                     .unwrap_or_default();
                 let advantage_team = advantage.map(|(_, team)| team as i32).unwrap_or(-1);
-                let scale_factor = if self.large_elements { 1.8f32 } else { 1.0f32 };
-                let bar_height = if self.kots_layout { 80.0 } else { (60.0 * scale_factor).round() };
+                let use_top_bar = self.kots_layout || self.inkpads_dual_layout;
+                let scale_factor = if self.inkpads_layout && !use_top_bar {
+                    1.8f32 * 0.87
+                } else if self.large_elements {
+                    1.8f32
+                } else {
+                    1.0f32
+                };
+                let bar_height = if use_top_bar { 80.0 } else { (60.0 * scale_factor).round() };
                 if self.discord_layout && self.map_x_offset > 0 {
                     draw_vertical_score_strip(
                         &mut self.canvas,
@@ -2483,7 +2499,7 @@ impl RenderTarget for ImageTarget {
                         team0_name.as_deref(),
                         team1_name.as_deref(),
                         bar_height,
-                        self.kots_layout,
+                        use_top_bar,
                     );
                 }
             }
@@ -2502,7 +2518,12 @@ impl RenderTarget for ImageTarget {
                         &self.fonts,
                     );
                 } else {
-                    draw_timer(&mut self.canvas, *time_remaining, *elapsed, &self.fonts, self.hud_width);
+                    let timer_sf = if self.inkpads_layout && !self.inkpads_dual_layout && !self.kots_layout {
+                        0.87
+                    } else {
+                        1.0
+                    };
+                    draw_timer(&mut self.canvas, *time_remaining, *elapsed, &self.fonts, self.hud_width, timer_sf);
                 }
             }
             DrawCommand::PreBattleCountdown { seconds } => {
@@ -3618,6 +3639,18 @@ impl RenderTarget for ImageTarget {
                     &self.ship_icons,
                 );
             }
+            DrawCommand::InkpadsEnemyTable { x, y, width, height, rows } => {
+                draw_inkpads_enemy_table(
+                    &mut self.canvas,
+                    *x,
+                    *y,
+                    *width,
+                    *height,
+                    rows,
+                    &self.fonts,
+                    &self.ship_icons,
+                );
+            }
             DrawCommand::InkpadsInLineFeeds { x, y, width, height, entries } => {
                 draw_inkpads_inline_feeds(
                     &mut self.canvas,
@@ -3629,6 +3662,30 @@ impl RenderTarget for ImageTarget {
                     &self.fonts,
                     &self.ship_icons,
                     &self.death_cause_icons,
+                );
+            }
+            DrawCommand::InkpadsDualTables {
+                x,
+                y,
+                width,
+                height,
+                friendly_name,
+                enemy_name,
+                friendly_rows,
+                enemy_rows,
+            } => {
+                draw_inkpads_dual_tables(
+                    &mut self.canvas,
+                    *x,
+                    *y,
+                    *width,
+                    *height,
+                    friendly_name,
+                    enemy_name,
+                    friendly_rows,
+                    enemy_rows,
+                    &self.fonts,
+                    &self.ship_icons,
                 );
             }
             DrawCommand::KotsDualTables {
@@ -3681,6 +3738,7 @@ fn draw_inkpads_teammate_table(
 
     // Panel background
     draw_filled_rect(pm, x as f32, y as f32, width as f32, height as f32, [24, 28, 36], 0.85);
+    draw_filled_rect(pm, x as f32, y as f32, 3.0, height as f32, [76, 232, 170], 0.90);
     draw_line(pm, x as f32, y as f32, (x + width) as f32, y as f32, [55, 60, 72], 0.5, 1.0);
 
     let padding = 12i32;
@@ -3789,6 +3847,181 @@ fn draw_inkpads_teammate_table(
     }
 }
 
+fn measure_inkpads_logo(fonts: &GameFonts, size: f32) -> (i32, i32) {
+    let scale = fonts.scale(size);
+    let (ink_w, ink_h) = text_size(scale, &fonts.primary, "Ink");
+    let (pads_w, pads_h) = text_size(scale, &fonts.primary, "Pads");
+    ((ink_w + pads_w + 1) as i32, ink_h.max(pads_h) as i32)
+}
+
+fn draw_inkpads_logo(pm: &mut Pixmap, x: i32, y: i32, fonts: &GameFonts, size: f32) {
+    let scale = fonts.scale(size);
+    let (ink_w, _) = text_size(scale, &fonts.primary, "Ink");
+    // Double-pass horizontal bolding for crisp Outfit-ExtraBold-like presence
+    draw_text_shadow(pm, [255, 255, 255], x, y, scale, &fonts.primary, "Ink");
+    draw_text_shadow(pm, [255, 255, 255], x + 1, y, scale, &fonts.primary, "Ink");
+
+    let pads_x = x + ink_w as i32 + 1;
+    draw_text_shadow(pm, [0, 212, 255], pads_x, y, scale, &fonts.primary, "Pads");
+    draw_text_shadow(pm, [0, 212, 255], pads_x + 1, y, scale, &fonts.primary, "Pads");
+}
+
+fn format_player_ship_inline(row: &crate::draw_command::TeammateTableRow) -> String {
+    let player_label = format_player_clan_label(row);
+    if !row.ship_name.is_empty() {
+        format!("{} ({})", player_label, row.ship_name)
+    } else {
+        player_label
+    }
+}
+
+fn format_player_clan_label(row: &crate::draw_command::TeammateTableRow) -> String {
+    if let Some(ref tag) = row.clan_tag {
+        let clean = tag.trim().trim_start_matches('[').trim_end_matches(']').trim();
+        if !clean.is_empty() {
+            return format!("[{}] {}", clean, row.player_name);
+        }
+    }
+    row.player_name.clone()
+}
+
+fn row_hp_pct(row: &crate::draw_command::TeammateTableRow) -> u32 {
+    if row.is_dead || row.hp_max == 0 {
+        0
+    } else {
+        ((row.hp_cur as f64 / row.hp_max as f64 * 100.0).round() as u32).min(100)
+    }
+}
+
+fn team_avg_hp_pct(rows: &[crate::draw_command::TeammateTableRow]) -> u32 {
+    if rows.is_empty() {
+        return 0;
+    }
+    let sum: u32 = rows.iter().map(row_hp_pct).sum();
+    ((sum as f64 / rows.len() as f64).round() as u32).min(100)
+}
+
+fn enemy_f_key_display(row: &crate::draw_command::TeammateTableRow) -> (&str, [u8; 3]) {
+    if let Some(ref st) = row.f_key_status {
+        if st == "ACTIVE" {
+            (st.as_str(), [255, 215, 60])
+        } else if st == "SEC" {
+            (st.as_str(), [80, 220, 255])
+        } else {
+            (st.as_str(), [255, 255, 255])
+        }
+    } else {
+        ("-", [120, 125, 135])
+    }
+}
+
+fn enemy_radar_hydro_display(row: &crate::draw_command::TeammateTableRow) -> (&str, [u8; 3]) {
+    match row.radar_hydro_status.as_deref() {
+        Some("BOTH") => ("BOTH", [255, 200, 60]),
+        Some("RADAR") => ("RADAR", [255, 110, 80]),
+        Some("HYDRO") => ("HYDRO", [70, 220, 210]),
+        Some(other) => (other, [220, 230, 245]),
+        None => ("-", [120, 125, 135]),
+    }
+}
+
+fn draw_inkpads_enemy_table(
+    pm: &mut Pixmap,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    rows: &[crate::draw_command::TeammateTableRow],
+    fonts: &GameFonts,
+    _ship_icons: &HashMap<String, ShipIcon>,
+) {
+    if rows.is_empty() {
+        return;
+    }
+
+    draw_filled_rect(pm, x as f32, y as f32, width as f32, height as f32, [24, 28, 36], 0.85);
+    draw_filled_rect(pm, x as f32, y as f32, 3.0, height as f32, [254, 77, 42], 0.90);
+    draw_line(pm, x as f32, y as f32, (x + width) as f32, y as f32, [55, 60, 72], 0.5, 1.0);
+
+    let padding = 12i32;
+    let header_h = 30i32;
+    let row_count = rows.len() as i32;
+    let available_h = height - header_h - 10;
+    let row_h = if row_count > 0 { (available_h / row_count).clamp(20, 44) } else { 32 };
+
+    let font = &fonts.primary;
+    let font_size = if row_count > 9 { 13.5f32 } else { 15.5f32 };
+    let font_scale = fonts.scale(font_size);
+
+    let player_col_w = (width as f32 * 0.32) as i32;
+    let stat_col_w = (width - player_col_w - padding * 2) / 6;
+
+    let headers = ["ENEMY / SHIP", "CIT / TRP", "DAMAGE", "HP", "KILLS", "F-KEY", "RDR / HYD"];
+    let mut hx = x + padding;
+
+    draw_text_shadow(pm, [235, 150, 140], hx, y + 6, font_scale, font, headers[0]);
+    hx += player_col_w;
+
+    for &h in &headers[1..] {
+        draw_text_shadow(pm, [160, 175, 200], hx, y + 6, font_scale, font, h);
+        hx += stat_col_w;
+    }
+
+    let div_y = y + header_h;
+    draw_line(pm, x as f32 + 4.0, div_y as f32, (x + width - 4) as f32, div_y as f32, [55, 60, 72], 0.4, 1.0);
+
+    let mut ry = div_y + 4;
+    for row in rows {
+        if ry + row_h > y + height {
+            break;
+        }
+
+        let text_color = if row.is_dead { [120, 125, 135] } else { [230, 235, 245] };
+        let mut rx = x + padding;
+
+        let label_with_ship = format_player_ship_inline(row);
+        let name_display = truncate_to_fit_fonts(&label_with_ship, (player_col_w - 6) as u32, fonts, font_size);
+        let text_y = ry + (row_h - font_size as i32) / 2;
+        draw_text_shadow_fonts(pm, text_color, rx, text_y, fonts, font_size, &name_display);
+        rx += player_col_w;
+
+        let cits_torps_str = format!("{} | {}", row.citadels, row.torp_hits);
+        let cits_torps_col = if row.is_dead {
+            [120, 125, 135]
+        } else if row.citadels > 0 || row.torp_hits > 0 {
+            [130, 230, 255]
+        } else {
+            text_color
+        };
+        draw_text_shadow(pm, cits_torps_col, rx, text_y, font_scale, font, &cits_torps_str);
+        rx += stat_col_w;
+
+        let dmg_str = format_number_commas(row.damage);
+        draw_text_shadow(pm, text_color, rx, text_y, font_scale, font, &dmg_str);
+        rx += stat_col_w;
+
+        let hp_pct = row_hp_pct(row);
+        let hp_str = format!("{}%", hp_pct);
+        let hp_col = hp_percentage_color(hp_pct, row.is_dead);
+        draw_text_shadow(pm, hp_col, rx, text_y, font_scale, font, &hp_str);
+        rx += stat_col_w;
+
+        let kills_str = if row.kills > 0 { row.kills.to_string() } else { "-".to_string() };
+        let kills_col = if row.kills > 0 && !row.is_dead { [255, 215, 80] } else { text_color };
+        draw_text_shadow(pm, kills_col, rx, text_y, font_scale, font, &kills_str);
+        rx += stat_col_w;
+
+        let (f_key_str, f_key_col) = if row.is_dead { ("-", [120, 125, 135]) } else { enemy_f_key_display(row) };
+        draw_text_shadow(pm, f_key_col, rx, text_y, font_scale, font, f_key_str);
+        rx += stat_col_w;
+
+        let (rh_str, rh_col) = if row.is_dead { ("-", [120, 125, 135]) } else { enemy_radar_hydro_display(row) };
+        draw_text_shadow(pm, rh_col, rx, text_y, font_scale, font, rh_str);
+
+        ry += row_h;
+    }
+}
+
 fn draw_inkpads_inline_feeds(
     pm: &mut Pixmap,
     x: i32,
@@ -3884,22 +4117,12 @@ fn draw_inkpads_inline_feeds(
         }
     }
 
-    // Subtle watermark in the bottom right corner of the stats panel, below/right of the chat activity feed
-    let credit_text = "Developed by The_Mongols";
-    let credit_scale = fonts.scale_cond_bold(9.5f32);
-    let (credit_w, credit_h) = text_size(credit_scale, &fonts.cond_bold, credit_text);
-    let credit_x = x + width - padding - credit_w as i32;
-    let credit_y = y + height - padding - credit_h as i32;
-    draw_text_shadow_alpha(
-        pm,
-        [255, 255, 255],
-        0.20,
-        credit_x,
-        credit_y,
-        credit_scale,
-        &fonts.cond_bold,
-        credit_text,
-    );
+    // Full-color InkPads logo in the bottom-right corner of the stats panel
+    let logo_size = 18.0f32;
+    let (logo_w, logo_h) = measure_inkpads_logo(fonts, logo_size);
+    let logo_x = x + width - padding - logo_w;
+    let logo_y = y + height - padding - logo_h;
+    draw_inkpads_logo(pm, logo_x, logo_y, fonts, logo_size);
 }
 
 fn format_number_commas(n: u32) -> String {
@@ -4618,6 +4841,316 @@ fn draw_kots_player_row(
     draw_line(pm, x as f32, (ry + row_h) as f32, (x + width) as f32, (ry + row_h) as f32, [45, 52, 65], 0.4, 1.0);
 }
 
+fn draw_inkpads_dual_tables(
+    pm: &mut Pixmap,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    friendly_name: &str,
+    enemy_name: &str,
+    friendly_rows: &[crate::draw_command::TeammateTableRow],
+    enemy_rows: &[crate::draw_command::TeammateTableRow],
+    fonts: &GameFonts,
+    ship_icons: &HashMap<String, ShipIcon>,
+) {
+    draw_filled_rect(pm, x as f32, y as f32, width as f32, height as f32, [18, 22, 30], 0.95);
+    draw_line(pm, x as f32, y as f32, x as f32, (y + height) as f32, [65, 75, 95], 0.9, 2.0);
+
+    let padding = 12i32;
+    let stat_col_w = 103i32;
+    let player_col_w = width - padding * 2 - stat_col_w * 6;
+
+    let friendly_color = [76, 232, 170];
+    let enemy_color = [254, 77, 42];
+
+    // 60 / 40 vertical split favoring the friendly team
+    let split_y = y + (height as f32 * 0.60).round() as i32;
+    let banner_h = 44i32;
+    let total_h = 46i32;
+    let col_header_h = 32i32;
+
+    let draw_dual_col_header = |pm: &mut Pixmap, hy: i32, headers: [&str; 7]| {
+        draw_filled_rect(pm, x as f32, hy as f32, width as f32, col_header_h as f32, [20, 24, 33], 0.96);
+        draw_line(pm, x as f32, hy as f32, (x + width) as f32, hy as f32, [75, 85, 105], 0.8, 1.5);
+        draw_line(pm, x as f32, (hy + col_header_h) as f32, (x + width) as f32, (hy + col_header_h) as f32, [75, 85, 105], 0.8, 1.5);
+
+        for col_idx in [1, 3, 5] {
+            let cx = x + padding + player_col_w + (col_idx - 1) * stat_col_w;
+            draw_filled_rect(pm, cx as f32, hy as f32, stat_col_w as f32, col_header_h as f32, [255, 255, 255], 0.035);
+        }
+        for col_idx in 0..=6 {
+            let cx = x + padding + player_col_w + col_idx * stat_col_w;
+            draw_line(pm, cx as f32, hy as f32, cx as f32, (hy + col_header_h) as f32, [60, 72, 95], 0.45, 1.0);
+        }
+
+        let header_scale = fonts.scale(15.0);
+        let header_ascent = fonts.primary.as_scaled(header_scale).ascent();
+        let header_y = (hy as f32 + (col_header_h as f32 - header_ascent) / 2.0).round() as i32;
+
+        draw_text_shadow(pm, [185, 200, 225], x + padding + 6, header_y, header_scale, &fonts.primary, headers[0]);
+        for (col_idx, &h) in headers[1..].iter().enumerate() {
+            let cx = x + padding + player_col_w + col_idx as i32 * stat_col_w;
+            let (hw, _) = text_size(header_scale, &fonts.primary, h);
+            let hx = cx + (stat_col_w - hw as i32) / 2;
+            draw_text_shadow(pm, [185, 200, 225], hx, header_y, header_scale, &fonts.primary, h);
+        }
+    };
+
+    let draw_dual_banner = |pm: &mut Pixmap, by: i32, name: &str, subtitle: &str, accent: [u8; 3], rows: &[crate::draw_command::TeammateTableRow]| {
+        draw_filled_rect(pm, x as f32, by as f32, width as f32, banner_h as f32, [24, 29, 40], 0.95);
+        draw_filled_rect(pm, x as f32, by as f32, 6.0, banner_h as f32, accent, 1.0);
+
+        let (nfont, nscale) = fonts.font_and_scale(name, 22.0);
+        let nascent = nfont.as_scaled(nscale).ascent();
+        let name_y = (by as f32 + (banner_h as f32 - nascent) / 2.0).round() as i32;
+        draw_text_shadow_fonts(pm, [255, 255, 255], x + padding + 6, name_y, fonts, 22.0, name);
+
+        let (tnw, _) = text_size_fonts(fonts, 22.0, name);
+        let sub_scale = fonts.scale(13.0);
+        let sub_ascent = fonts.primary.as_scaled(sub_scale).ascent();
+        let sub_y = (by as f32 + (banner_h as f32 - sub_ascent) / 2.0).round() as i32;
+        draw_text_shadow(pm, [170, 185, 210], x + padding + 16 + tnw as i32, sub_y, sub_scale, &fonts.primary, subtitle);
+
+        let alive_count = rows.iter().filter(|r| !r.is_dead).count();
+        let alive_str = format!("ALIVE: {} / {}", alive_count, rows.len());
+        let alive_scale = fonts.scale(15.0);
+        let alive_ascent = fonts.primary.as_scaled(alive_scale).ascent();
+        let (aw, _) = text_size(alive_scale, &fonts.primary, &alive_str);
+        let alive_y = (by as f32 + (banner_h as f32 - alive_ascent) / 2.0).round() as i32;
+        draw_text_shadow(pm, accent, x + width - padding - aw as i32, alive_y, alive_scale, &fonts.primary, &alive_str);
+    };
+
+    let draw_row_shell = |pm: &mut Pixmap, ry: i32, rh: i32, i: usize, row: &crate::draw_command::TeammateTableRow, team_color: [u8; 3]| {
+        let bg_color = if row.is_dead {
+            [17, 20, 27]
+        } else if i.is_multiple_of(2) {
+            [23, 28, 38]
+        } else {
+            [27, 33, 46]
+        };
+        let bg_alpha = if row.is_dead { 0.70 } else { 0.55 };
+        draw_filled_rect(pm, x as f32, ry as f32, width as f32, rh as f32, bg_color, bg_alpha);
+
+        for col_idx in [1, 3, 5] {
+            let cx = x + padding + player_col_w + (col_idx - 1) * stat_col_w;
+            draw_filled_rect(pm, cx as f32, ry as f32, stat_col_w as f32, rh as f32, [255, 255, 255], 0.035);
+        }
+        for col_idx in 0..=6 {
+            let cx = x + padding + player_col_w + col_idx * stat_col_w;
+            draw_line(pm, cx as f32, ry as f32, cx as f32, (ry + rh) as f32, [55, 65, 82], 0.35, 1.0);
+        }
+
+        let name_color = if row.is_dead { [120, 125, 135] } else { [240, 245, 255] };
+        let ship_color = if row.is_dead { [95, 100, 110] } else { [160, 175, 195] };
+
+        let icon_size = if rh >= 50 { 28 } else { 22 };
+        let icon_x = x + padding + 4;
+        let icon_y = ry + (rh - icon_size) / 2;
+
+        if let Some(ref sp) = row.ship_species {
+            let key_sp = sp.as_str();
+            let dead_key = format!("{}_dead", key_sp);
+            let icon = if row.is_dead {
+                ship_icons.get(&dead_key).or_else(|| ship_icons.get(key_sp))
+            } else {
+                ship_icons.get(key_sp)
+            };
+            if let Some(icon) = icon {
+                let icon_col = if row.is_dead { [120, 125, 135] } else { team_color };
+                let icon_op = if row.is_dead { 0.65 } else { 0.95 };
+                draw_table_ship_class_icon(pm, icon, icon_x, icon_y, icon_size, icon_col, icon_op);
+            }
+        }
+
+        let player_label = format_player_clan_label(row);
+        let text_x = icon_x + icon_size + 8;
+        let max_text_w = (player_col_w - (icon_size + 16)).max(40) as u32;
+        let name_sz = if rh >= 56 { 16.5 } else { 15.0 };
+        let ship_sz = if rh >= 56 { 14.0 } else { 12.5 };
+        let name_disp = truncate_to_fit_fonts(&player_label, max_text_w, fonts, name_sz);
+        let ship_disp = truncate_to_fit_fonts(&row.ship_name, max_text_w, fonts, ship_sz);
+
+        let (_, name_h) = text_size_fonts(fonts, name_sz, &name_disp);
+        let (_, ship_h) = text_size_fonts(fonts, ship_sz, &ship_disp);
+        let line_gap = 2;
+        let total_block_h = name_h as i32 + line_gap + ship_h as i32;
+        let text_start_y = ry + (rh - total_block_h) / 2;
+        draw_text_shadow_fonts(pm, name_color, text_x, text_start_y, fonts, name_sz, &name_disp);
+        draw_text_shadow_fonts(pm, ship_color, text_x, text_start_y + name_h as i32 + line_gap, fonts, ship_sz, &ship_disp);
+    };
+
+    let draw_centered_stat = |pm: &mut Pixmap, col_idx: i32, ry: i32, rh: i32, scale: PxScale, text: &str, color: [u8; 3]| {
+        let col_x = x + padding + player_col_w + col_idx * stat_col_w;
+        let ascent = fonts.primary.as_scaled(scale).ascent();
+        let sy = (ry as f32 + (rh as f32 - ascent) / 2.0).round() as i32;
+        let (tw, _) = text_size(scale, &fonts.primary, text);
+        let sx = col_x + (stat_col_w - tw as i32) / 2;
+        draw_text_shadow(pm, color, sx, sy, scale, &fonts.primary, text);
+    };
+
+    let draw_total_bar_shell = |pm: &mut Pixmap, ty: i32, label: &str| {
+        draw_filled_rect(pm, x as f32, ty as f32, width as f32, total_h as f32, [18, 23, 33], 0.96);
+        draw_line(pm, x as f32, ty as f32, (x + width) as f32, ty as f32, [60, 72, 92], 0.8, 1.5);
+        draw_line(pm, x as f32, (ty + total_h) as f32, (x + width) as f32, (ty + total_h) as f32, [60, 72, 92], 0.8, 1.5);
+
+        for col_idx in [1, 3, 5] {
+            let cx = x + padding + player_col_w + (col_idx - 1) * stat_col_w;
+            draw_filled_rect(pm, cx as f32, ty as f32, stat_col_w as f32, total_h as f32, [255, 255, 255], 0.035);
+        }
+        for col_idx in 0..=6 {
+            let cx = x + padding + player_col_w + col_idx * stat_col_w;
+            draw_line(pm, cx as f32, ty as f32, cx as f32, (ty + total_h) as f32, [60, 72, 92], 0.45, 1.0);
+        }
+
+        let (lbl_font, lbl_scale) = fonts.font_and_scale(label, 17.5);
+        let l_ascent = lbl_font.as_scaled(lbl_scale).ascent();
+        let label_y = (ty as f32 + (total_h as f32 - l_ascent) / 2.0).round() as i32;
+        draw_text_shadow_fonts(pm, [230, 238, 250], x + padding + 6, label_y, fonts, 17.5, label);
+    };
+
+    // ── 1. TOP 60%: FRIENDLY TEAM ─────────────────────────────────────────────
+    draw_dual_banner(pm, y, friendly_name, "(FRIENDLY)", friendly_color, friendly_rows);
+    draw_line(pm, x as f32, (y + banner_h) as f32, (x + width) as f32, (y + banner_h) as f32, [55, 65, 80], 0.6, 1.0);
+
+    let f_header_y = y + banner_h;
+    draw_dual_col_header(pm, f_header_y, ["PLAYER / SHIP", "WPA", "DAMAGE", "RECEIVED", "DMG TRADE", "HP", "KILLS"]);
+
+    let f_start_y = f_header_y + col_header_h;
+    let f_total_y = split_y - total_h - 2;
+    let f_avail_h = f_total_y - f_start_y;
+    let f_count = friendly_rows.len() as i32;
+    let f_row_h = if f_count > 0 { (f_avail_h / f_count).clamp(40, 92) } else { 64 };
+
+    let f_team_avg_wpa = if !friendly_rows.is_empty() {
+        friendly_rows.iter().map(|r| r.wpa as f64).sum::<f64>() / friendly_rows.len() as f64
+    } else {
+        1.0
+    };
+    let f_stat_scale = fonts.scale(20.0);
+
+    let mut ry = f_start_y;
+    for (i, row) in friendly_rows.iter().enumerate() {
+        if ry + f_row_h > f_total_y {
+            break;
+        }
+        draw_row_shell(pm, ry, f_row_h, i, row, friendly_color);
+        let text_col = if row.is_dead { [120, 125, 135] } else { [240, 245, 255] };
+        let hp_pct = row_hp_pct(row);
+        let dmg_trade = if row.received == 0 {
+            "-".to_string()
+        } else {
+            format!("{:.1}x", row.damage as f64 / row.received as f64)
+        };
+        let kills_str = if row.kills > 0 { row.kills.to_string() } else { "-".to_string() };
+        let kills_col = if row.kills > 0 && !row.is_dead { [255, 215, 80] } else { text_col };
+
+        draw_centered_stat(pm, 0, ry, f_row_h, f_stat_scale, &format!("{:.2}", row.wpa), wpa_color(row.wpa as f64, f_team_avg_wpa));
+        draw_centered_stat(pm, 1, ry, f_row_h, f_stat_scale, &format_number_commas(row.damage), text_col);
+        draw_centered_stat(pm, 2, ry, f_row_h, f_stat_scale, &format_number_commas(row.received), text_col);
+        draw_centered_stat(pm, 3, ry, f_row_h, f_stat_scale, &dmg_trade, text_col);
+        draw_centered_stat(pm, 4, ry, f_row_h, f_stat_scale, &format!("{}%", hp_pct), hp_percentage_color(hp_pct, row.is_dead));
+        draw_centered_stat(pm, 5, ry, f_row_h, f_stat_scale, &kills_str, kills_col);
+
+        draw_line(pm, x as f32, (ry + f_row_h) as f32, (x + width) as f32, (ry + f_row_h) as f32, [45, 52, 65], 0.4, 1.0);
+        ry += f_row_h;
+    }
+
+    let f_label = if friendly_name.trim().is_empty() { "FRIENDLY TOTAL".to_string() } else { format!("{} TOTAL", friendly_name.trim()) };
+    draw_total_bar_shell(pm, f_total_y, &f_label);
+    let f_tot_scale = fonts.scale(20.0);
+    let f_tot_dmg: u32 = friendly_rows.iter().map(|r| r.damage).sum();
+    let f_tot_rec: u32 = friendly_rows.iter().map(|r| r.received).sum();
+    let f_tot_kills: u32 = friendly_rows.iter().map(|r| r.kills).sum();
+    let f_tot_hp = team_avg_hp_pct(friendly_rows);
+    let f_tot_trade = if f_tot_rec == 0 { "-".to_string() } else { format!("{:.1}x", f_tot_dmg as f64 / f_tot_rec as f64) };
+
+    draw_centered_stat(pm, 0, f_total_y, total_h, f_tot_scale, &format!("{:.2}", f_team_avg_wpa), [210, 225, 245]);
+    draw_centered_stat(pm, 1, f_total_y, total_h, f_tot_scale, &format_number_commas(f_tot_dmg), [255, 255, 255]);
+    draw_centered_stat(pm, 2, f_total_y, total_h, f_tot_scale, &format_number_commas(f_tot_rec), [210, 220, 235]);
+    draw_centered_stat(pm, 3, f_total_y, total_h, f_tot_scale, &f_tot_trade, [220, 230, 245]);
+    draw_centered_stat(pm, 4, f_total_y, total_h, f_tot_scale, &format!("{}%", f_tot_hp), hp_percentage_color(f_tot_hp, false));
+    draw_centered_stat(pm, 5, f_total_y, total_h, f_tot_scale, &f_tot_kills.to_string(), [255, 215, 80]);
+
+    // ── 2. METALLIC CENTER DIVIDER (y = split_y) ──────────────────────────────
+    draw_filled_rect(pm, x as f32, (split_y - 2) as f32, width as f32, 4.0, [32, 40, 56], 1.0);
+    draw_line(pm, x as f32, (split_y - 2) as f32, (x + width) as f32, (split_y - 2) as f32, [80, 95, 125], 0.9, 1.5);
+    draw_line(pm, x as f32, (split_y + 2) as f32, (x + width) as f32, (split_y + 2) as f32, [80, 95, 125], 0.9, 1.5);
+
+    // ── 3. BOTTOM 40%: ENEMY TEAM ─────────────────────────────────────────────
+    let e_total_y = split_y + 2;
+    let e_label = if enemy_name.trim().is_empty() { "ENEMY TOTAL".to_string() } else { format!("{} TOTAL", enemy_name.trim()) };
+    draw_total_bar_shell(pm, e_total_y, &e_label);
+    let e_tot_scale = fonts.scale(19.5);
+    let e_tot_cits: u32 = enemy_rows.iter().map(|r| r.citadels).sum();
+    let e_tot_torps: u32 = enemy_rows.iter().map(|r| r.torp_hits).sum();
+    let e_tot_dmg: u32 = enemy_rows.iter().map(|r| r.damage).sum();
+    let e_tot_hp = team_avg_hp_pct(enemy_rows);
+    let e_tot_kills: u32 = enemy_rows.iter().map(|r| r.kills).sum();
+    let e_tot_fkeys: u32 = enemy_rows.iter().map(|r| r.f_key_activations).sum();
+
+    let e_cit_col = if e_tot_cits > 0 || e_tot_torps > 0 { [130, 230, 255] } else { [240, 245, 255] };
+    draw_centered_stat(pm, 0, e_total_y, total_h, e_tot_scale, &format!("{} | {}", e_tot_cits, e_tot_torps), e_cit_col);
+    draw_centered_stat(pm, 1, e_total_y, total_h, e_tot_scale, &format_number_commas(e_tot_dmg), [255, 255, 255]);
+    draw_centered_stat(pm, 2, e_total_y, total_h, e_tot_scale, &format!("{}%", e_tot_hp), hp_percentage_color(e_tot_hp, false));
+    draw_centered_stat(pm, 3, e_total_y, total_h, e_tot_scale, &e_tot_kills.to_string(), [255, 215, 80]);
+    let (e_fk_str, e_fk_col) = if e_tot_fkeys > 0 { (e_tot_fkeys.to_string(), [255, 215, 60]) } else { ("-".to_string(), [150, 160, 175]) };
+    draw_centered_stat(pm, 4, e_total_y, total_h, e_tot_scale, &e_fk_str, e_fk_col);
+    draw_centered_stat(pm, 5, e_total_y, total_h, e_tot_scale, "-", [150, 160, 175]);
+
+    let e_banner_y = y + height - banner_h;
+    let e_header_y = e_banner_y - col_header_h;
+    let e_start_y = e_total_y + total_h;
+    let e_avail_h = e_header_y - e_start_y;
+    let e_count = enemy_rows.len() as i32;
+    let e_row_h = if e_count > 0 { (e_avail_h / e_count).clamp(32, 58) } else { 50 };
+    let e_lineup_start_y = e_header_y - (e_count * e_row_h);
+    let e_stat_scale = fonts.scale(17.5);
+
+    let mut ey = e_lineup_start_y;
+    for (i, row) in enemy_rows.iter().enumerate() {
+        if ey + e_row_h > e_header_y {
+            break;
+        }
+        draw_row_shell(pm, ey, e_row_h, i, row, enemy_color);
+        let text_col = if row.is_dead { [120, 125, 135] } else { [240, 245, 255] };
+        let cit_col = if row.is_dead {
+            [120, 125, 135]
+        } else if row.citadels > 0 || row.torp_hits > 0 {
+            [130, 230, 255]
+        } else {
+            text_col
+        };
+        let hp_pct = row_hp_pct(row);
+        let kills_str = if row.kills > 0 { row.kills.to_string() } else { "-".to_string() };
+        let kills_col = if row.kills > 0 && !row.is_dead { [255, 215, 80] } else { text_col };
+        let (f_key_str, f_key_col) = if row.is_dead { ("-", [120, 125, 135]) } else { enemy_f_key_display(row) };
+        let (rh_str, rh_col) = if row.is_dead { ("-", [120, 125, 135]) } else { enemy_radar_hydro_display(row) };
+
+        draw_centered_stat(pm, 0, ey, e_row_h, e_stat_scale, &format!("{} | {}", row.citadels, row.torp_hits), cit_col);
+        draw_centered_stat(pm, 1, ey, e_row_h, e_stat_scale, &format_number_commas(row.damage), text_col);
+        draw_centered_stat(pm, 2, ey, e_row_h, e_stat_scale, &format!("{}%", hp_pct), hp_percentage_color(hp_pct, row.is_dead));
+        draw_centered_stat(pm, 3, ey, e_row_h, e_stat_scale, &kills_str, kills_col);
+        draw_centered_stat(pm, 4, ey, e_row_h, e_stat_scale, f_key_str, f_key_col);
+        draw_centered_stat(pm, 5, ey, e_row_h, e_stat_scale, rh_str, rh_col);
+
+        draw_line(pm, x as f32, (ey + e_row_h) as f32, (x + width) as f32, (ey + e_row_h) as f32, [45, 52, 65], 0.4, 1.0);
+        ey += e_row_h;
+    }
+
+    draw_dual_col_header(pm, e_header_y, ["ENEMY / SHIP", "CIT / TRP", "DAMAGE", "HP", "KILLS", "F-KEY", "RDR / HYD"]);
+    draw_dual_banner(pm, e_banner_y, enemy_name, "(ENEMY)", enemy_color, enemy_rows);
+
+    // Center InkPads logo inside the bottom enemy banner underneath the 'HP' column (col index 2)
+    let logo_size = 20.0f32;
+    let (logo_w, _) = measure_inkpads_logo(fonts, logo_size);
+    let logo_ascent = fonts.primary.as_scaled(fonts.scale(logo_size)).ascent();
+    let hp_col_center_x = x + padding + player_col_w + 2 * stat_col_w + stat_col_w / 2;
+    let logo_x = hp_col_center_x - logo_w / 2;
+    let logo_y = (e_banner_y as f32 + (banner_h as f32 - logo_ascent) / 2.0).round() as i32;
+    draw_inkpads_logo(pm, logo_x, logo_y, fonts, logo_size);
+}
+
 /// Look up a plane icon by key, falling back across generic consumable/species keys
 /// when an ammo-specific icon variant (e.g. `consumables/bomber_plane_drop_ally`)
 /// does not ship in the game assets.
@@ -4696,8 +5229,6 @@ mod cjk_tests {
             fallbacks,
             primary_scale_factor: 1.0,
             fallback_scale_factors,
-            primary_bytes: Vec::new(),
-            fallback_bytes: Vec::new(),
             cond_bold,
             cond_bold_scale_factor: 1.0,
         };

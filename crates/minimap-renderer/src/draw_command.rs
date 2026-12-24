@@ -639,8 +639,21 @@ pub enum DrawCommand {
     StatsActivityFeed { x: i32, y: i32, width: i32, height: i32, entries: Vec<ActivityFeedEntry> },
     /// Teammate performance table in the middle section of --inkpads-layout
     InkpadsTeammateTable { x: i32, y: i32, width: i32, height: i32, rows: Vec<TeammateTableRow> },
-    /// In-line side-by-side Kill Feed (30%) and Chat Feed (70%) in the bottom section of --inkpads-layout
+    /// Compressed enemy team table below the friendly table in --inkpads-layout
+    InkpadsEnemyTable { x: i32, y: i32, width: i32, height: i32, rows: Vec<TeammateTableRow> },
+    /// In-line side-by-side Kill Feed (40%) and Chat Feed (60%) in the bottom section of --inkpads-layout
     InkpadsInLineFeeds { x: i32, y: i32, width: i32, height: i32, entries: Vec<ActivityFeedEntry> },
+    /// InkPads Profile 2 dual team performance tables (60/40 split favoring friendly team)
+    InkpadsDualTables {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        friendly_name: String,
+        enemy_name: String,
+        friendly_rows: Vec<TeammateTableRow>,
+        enemy_rows: Vec<TeammateTableRow>,
+    },
     /// KOTS Tournament dual team performance tables (both 9-player rosters, North spawn above South spawn)
     KotsDualTables {
         x: i32,
@@ -674,6 +687,7 @@ pub struct TeammateTableRow {
     pub torp_hits: u32,
     pub f_key_status: Option<String>,
     pub f_key_activations: u32,
+    pub radar_hydro_status: Option<String>,
 }
 
 /// Which gutter a [`DrawCommand::TeamRoster`] sits in.
@@ -863,7 +877,9 @@ impl DrawCommand {
                 | Self::StatsRibbons { .. }
                 | Self::StatsActivityFeed { .. }
                 | Self::InkpadsTeammateTable { .. }
+                | Self::InkpadsEnemyTable { .. }
                 | Self::InkpadsInLineFeeds { .. }
+                | Self::InkpadsDualTables { .. }
                 | Self::KotsDualTables { .. }
         )
     }
@@ -879,7 +895,9 @@ impl DrawCommand {
                 | Self::StatsRibbons { .. }
                 | Self::StatsActivityFeed { .. }
                 | Self::InkpadsTeammateTable { .. }
+                | Self::InkpadsEnemyTable { .. }
                 | Self::InkpadsInLineFeeds { .. }
+                | Self::InkpadsDualTables { .. }
                 | Self::KotsDualTables { .. }
         )
     }
@@ -929,7 +947,9 @@ impl DrawCommand {
             | Self::StatsRibbons { .. }
             | Self::StatsActivityFeed { .. }
             | Self::InkpadsTeammateTable { .. }
+            | Self::InkpadsEnemyTable { .. }
             | Self::InkpadsInLineFeeds { .. }
+            | Self::InkpadsDualTables { .. }
             | Self::KotsDualTables { .. } => 40,
         }
     }

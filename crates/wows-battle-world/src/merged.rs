@@ -42,6 +42,7 @@ use crate::scan::scan_replay;
 
 use crate::BattleWorld;
 use crate::components::Vehicle;
+use crate::ids::Perspective;
 use crate::resources::EntityIndex;
 
 /// Errors raised while building or driving a [`MergedReplays`] session.
@@ -119,13 +120,13 @@ impl<'res, 'data, G: ResourceLoader> MergedReplays<'res, 'data, G> {
         let mut combined_facts: HashMap<EntityId, VehicleFacts> = HashMap::new();
         let mut scanned_metas = Vec::with_capacity(replay_count);
         let mut scanned_positions = Vec::with_capacity(replay_count);
-
         for (i, r) in replays.iter().enumerate() {
             let mut meta = MetadataCollector::new(r.meta.playerName.as_str(), game_constants);
             let mut positions = PositionTimelineCollector::default();
             let mut facts = FactsCollector::new(version, game_constants);
             scan_replay(specs, game_constants, version, r, &mut [&mut meta, &mut positions, &mut facts]);
             self_teams.push(meta.self_team);
+            total_duration = GameClock(total_duration.0.max(meta.last_clock.0));
             // battleStage is a primary-owned broadcast; trust only the primary.
             if i == 0 {
                 battle_start_clock = meta.battle_start_clock;
@@ -148,7 +149,6 @@ impl<'res, 'data, G: ResourceLoader> MergedReplays<'res, 'data, G> {
                 }
             }
         }
-
         // Align clocks across replay perspectives relative to primary battle start.
         let primary_start = scanned_metas.first().and_then(|m| m.battle_start_clock);
         let clock_offsets = compute_clock_offsets(
@@ -163,15 +163,13 @@ impl<'res, 'data, G: ResourceLoader> MergedReplays<'res, 'data, G> {
             if offset != 0.0 {
                 for track in pos.timeline.values_mut() {
                     for (c, _) in &mut track.world {
-                        c.0 -= offset;
+                        c.0 = (c.0 - offset).max(0.0);
                     }
                     for (c, _) in &mut track.minimap {
-                        c.0 -= offset;
+                        c.0 = (c.0 - offset).max(0.0);
                     }
                 }
             }
-            let last_clock = scanned_metas[i].last_clock.0 - offset;
-            total_duration = GameClock(total_duration.0.max(last_clock));
             timeline_parts.push(pos.timeline);
         }
         let position_timeline = Arc::new(merge_position_timelines(timeline_parts));
@@ -323,6 +321,7 @@ impl<'res, 'data, G: ResourceLoader> MergedReplays<'res, 'data, G> {
         // it does without any merger involved.
         if self.replays.len() > 1 {
             self.world.set_source_team(self.self_teams[idx]);
+            self.world.set_perspective(Perspective(idx));
         }
         if is_primary || forward_secondary_packet(&self.world, &packet) {
             self.world.process(&packet);
@@ -481,6 +480,10 @@ fn is_cross_perspective_method(method: &str) -> bool {
         method,
         "receiveArtilleryShots"
             | "receiveTorpedoes"
+            | "receivePingerShots"
+            | "receivePingerShotKills"
+            | "receiveWaveFromEnemy"
+            | "resetResettableWaveEnemyHits"
             | "receiveTorpedoDirection"
             | "receive_addMinimapSquadron"
             | "receive_removeMinimapSquadron"
@@ -490,6 +493,7 @@ fn is_cross_perspective_method(method: &str) -> bool {
             | "updateMinimapVisionInfo"
             | "consumableUsed"
             | "onConsumableUsed"
+            | "squadronConsumableUsed"
             | "syncGun"
             | "setAmmoForWeapon"
             | "syncShipCracks"
@@ -498,6 +502,13 @@ fn is_cross_perspective_method(method: &str) -> bool {
     )
 }
 
+/// Gather damage events from every replay's perspective and union them.
+///
+/// receiveDamagesOnShip events only fire on perspectives that can see the
+/// victim. Damage dealt by a teammate to an enemy spotted by no one on the
+/// recording player's perspective is invisible to the merged session, so we
+/// run a per-replay BattleWorld for each alt perspective and combine
+/// the results, counting a hit several perspectives saw once.
 fn compute_clock_offsets(
     primary_start: Option<GameClock>,
     starts: impl Iterator<Item = Option<GameClock>>,

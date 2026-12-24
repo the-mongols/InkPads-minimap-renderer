@@ -312,17 +312,6 @@ fn group_children(paths: &PathSet, entries: &mut [VfsEntryMeta], mut pairs: Vec<
     children
 }
 
-/// Format an informative I/O error when inflating a VFS entry fails.
-fn deflate_io_error(path: &str, volume: &str, entry: &VfsFileEntry, err: std::io::Error) -> VfsError {
-    VfsError::from(VfsErrorKind::IoError(std::io::Error::new(
-        err.kind(),
-        format!(
-            "Decompressing '{}' from '{}' (offset {}, size {}, unpacked {}): {}",
-            path, volume, entry.offset, entry.size, entry.unpacked_size, err
-        ),
-    )))
-}
-
 /// The index of `info` in `table`, appending it if it is new.
 ///
 /// Linear because the table holds a handful of values; a build that somehow
@@ -383,7 +372,7 @@ where
         if compression != 0 {
             let mut data = Vec::with_capacity(file_entry.unpacked_size as usize);
             let mut decoder = DeflateDecoder::new(source_bytes);
-            std::io::copy(&mut decoder, &mut data).map_err(|e| deflate_io_error(path, volume, file_entry, e))?;
+            std::io::copy(&mut decoder, &mut data).map_err(|e| VfsError::from(VfsErrorKind::IoError(e)))?;
             Ok(Box::new(Cursor::new(data)))
         } else {
             let data = source_bytes.to_vec();
@@ -511,7 +500,7 @@ mod async_impl {
             if compression != 0 {
                 let mut data = Vec::with_capacity(file_entry.unpacked_size as usize);
                 let mut decoder = DeflateDecoder::new(source_bytes);
-                std::io::copy(&mut decoder, &mut data).map_err(|e| deflate_io_error(path, volume, file_entry, e))?;
+                std::io::copy(&mut decoder, &mut data).map_err(|e| VfsError::from(VfsErrorKind::IoError(e)))?;
                 Ok(Box::new(async_std::io::Cursor::new(data)))
             } else {
                 let data = source_bytes.to_vec();

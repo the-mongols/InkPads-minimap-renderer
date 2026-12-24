@@ -392,6 +392,15 @@ ui-replay-consumable_charges_unlimited = Використано { $used } (не�
 ui-replay-consumable_header_remaining = Залишилось
 ui-replay-consumable_header_total = Усього
 ui-replay-consumable_charges_infinite = ∞
+ui-replay-consumable_sent_to = { $count ->
+    [1] Надіслано: { $ship } ({ $player })
+   *[other] Надіслано: { $ship } ({ $player }) x{ $count }
+}
+ui-replay-consumable_received_from = { $count ->
+    [1] { $consumable } від { $ship } ({ $player })
+   *[other] { $consumable } від { $ship } ({ $player }) x{ $count }
+}
+ui-replay-sections-supports_received = Отримане спорядження підтримки ({ $total }):
 ui-replay-autoload_latest = Автозавантаження останнього реплею
 ui-replay-autoload_latest_tooltip = Відкривати бій, щойно гра завершить його запис
 ui-replay-anonymize_names = Анонімізувати імена гравців
@@ -470,6 +479,7 @@ ui-replay-timeline_kind_cap_contested = Точку оспорено
 ui-replay-timeline_kind_cap_flipped = Точку захоплено
 ui-replay-timeline_kind_cap_being_captured = Точку захоплюють
 ui-replay-timeline_kind_radar = Використано радар
+ui-replay-timeline_kind_support_consumable = Спорядження підтримки
 ui-replay-timeline_kind_advantage = Зміна переваги
 ui-replay-timeline_kind_disconnected = Від'єднання
 
@@ -1099,6 +1109,30 @@ ui-renderer-advantage-strategic_threat = Стратегічна загроза
 ui-renderer-advantage-total = Разом
 ui-renderer-advantage-hp_incomplete = Дані HP/кораблів неповні. Показано лише фактори очок
 
+## ui.renderer.player_card
+ui-renderer-player_card-close = Закрити
+ui-renderer-pin-pin = Закріпити фокус
+ui-renderer-pin-unpin = Відкріпити фокус
+ui-renderer-player_card-empty = Для цього гравця нічого не записано.
+ui-renderer-aim-target = Цілиться в { $ship } ({ $player })
+ui-renderer-aim-no_target = Біля точки прицілювання немає кораблів
+ui-renderer-aim-locked = Захоплено
+ui-renderer-aim-estimated = Оцінено за точкою прицілювання
+ui-renderer-aim-distance = Точка прицілювання за { $km } км
+ui-renderer-player_event-consumable = Використано: { $consumable }
+ui-renderer-player_event-support_sent = Надіслано { $consumable } кораблю { $ship } ({ $player })
+ui-renderer-player_event-support_received = Отримано { $consumable } від { $ship } ({ $player })
+ui-renderer-support-from = від { $ship } ({ $player })
+ui-renderer-support-remaining = залишилось { $seconds } с
+ui-renderer-support-no_limit = Без обмеження часу
+ui-renderer-player_event-kill = Знищено { $ship } ({ $player })
+ui-renderer-player_event-death = Знищений кораблем { $ship } ({ $player })
+ui-renderer-player_event-death_unattributed = Знищений
+ui-renderer-player_event-heavy_damage = Втрачено { $hp } ОМ ({ $percent }%)
+ui-renderer-player_event-health_left = Залишилось { $left } / { $max } ОМ
+ui-renderer-player_event-cap_entered = Увійшов до { $cap }
+ui-renderer-player_event-cap_captured = Захопив { $cap }
+
 ## ui.renderer.context
 ui-renderer-context-show_trail = Показати слід
 ui-renderer-context-disable_other_trails = Вимкнути всі інші сліди
@@ -1114,6 +1148,7 @@ ui-renderer-context-disable_all = Вимкнути все
 ui-renderer-context-disable_other_ranges = Вимкнути всі інші дальності
 ui-renderer-context-enable_all_ranges = Увімкнути дальності всіх кораблів
 ui-renderer-context-realtime_armor = Показати броню в реальному часі
+ui-renderer-context-show_events = Показати події
 
 ## ui.renderer.controls
 ui-renderer-controls-jump_to_start = Перейти до початку
@@ -1150,6 +1185,7 @@ ui-renderer-settings-chat_label = Чат
 ui-renderer-settings-kill_feed = Стрічка знищень
 ui-renderer-settings-score_label = Рахунок
 ui-renderer-settings-score_timers = Таймери очок
+ui-renderer-settings-animations = Анімації
 ui-renderer-settings-team_advantage = Перевага команди
 ui-renderer-settings-team_rosters = Склади команд
 ui-renderer-settings-stats_panel = Панель статистики
@@ -1316,8 +1352,6 @@ ui-armor-angle_bad = понад 45 град
 ui-armor-trajectory_ship = Корабель:
 ui-armor-trajectory_select_ship = Оберіть корабель
 ui-armor-trajectory_ship_tooltip = Оберіть корабель, снаряд якого використовується для траєкторії
-ui-armor-trajectory_add_ship = Додати корабель, що стріляє
-ui-armor-trajectory_add_ship_tooltip = Відкрити перевірку пробиття, щоб знайти й додати корабель
 ui-armor-trajectory_shell = Снаряд:
 ui-armor-trajectory_select_shell = Оберіть снаряд
 ui-armor-trajectory_shell_tooltip = Оберіть снаряд для симуляції траєкторій
@@ -1487,6 +1521,10 @@ advantage-absolute = Абсолютна
 advantage-strong = Сильна
 advantage-moderate = Помірна
 advantage-weak = Слабка
+renderer-roster-allies = Союзники
+renderer-roster-enemies = Супротивники
+renderer-roster-alive = { $alive } / { $total } у строю
+renderer-roster-ping = ПІНГ { $hits }
 
 ## ui.search
 ui-search-edit_value = Змінити значення
@@ -1902,6 +1940,8 @@ ui-replay-renderer-pause = Пауза
 
 ## ui.renderer.annotations
 ui-renderer-annotations-title = Інструменти малювання
+ui-renderer-annotations-pin = Закріпити інструменти малювання
+ui-renderer-annotations-unpin = Відкріпити інструменти малювання
 ui-renderer-annotations-undo = Скасувати
 ui-renderer-annotations-redo = Повернути
 ui-renderer-annotations-ship_hint = Знайти корабель

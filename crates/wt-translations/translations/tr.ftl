@@ -327,6 +327,15 @@ ui-replay-consumable_charges_unlimited = { $used } kez kullanıldı (sınırsız
 ui-replay-consumable_header_remaining = Kalan
 ui-replay-consumable_header_total = Toplam
 ui-replay-consumable_charges_infinite = ∞
+ui-replay-consumable_sent_to = { $count ->
+    [1] Gönderildi: { $ship } ({ $player })
+   *[other] Gönderildi: { $ship } ({ $player }) x{ $count }
+}
+ui-replay-consumable_received_from = { $count ->
+    [1] { $consumable }, gönderen: { $ship } ({ $player })
+   *[other] { $consumable }, gönderen: { $ship } ({ $player }) x{ $count }
+}
+ui-replay-sections-supports_received = Alınan destek sarf malzemeleri ({ $total }):
 ui-replay-autoload_latest = En Son Tekrarı Otomatik Yükle
 ui-replay-autoload_latest_tooltip = Oyun bir maçı yazmayı bitirir bitirmez aç
 ui-replay-anonymize_names = Oyuncu adlarını anonimleştir
@@ -400,6 +409,7 @@ ui-replay-timeline_kind_cap_contested = Nokta Çekişmesi
 ui-replay-timeline_kind_cap_flipped = Nokta Ele Geçirildi
 ui-replay-timeline_kind_cap_being_captured = Nokta Ele Geçiriliyor
 ui-replay-timeline_kind_radar = Radar Kullanıldı
+ui-replay-timeline_kind_support_consumable = Destek Sarf Malzemesi
 ui-replay-timeline_kind_advantage = Avantaj Değişimi
 ui-replay-timeline_kind_disconnected = Bağlantı Kesildi
 
@@ -877,6 +887,30 @@ ui-renderer-advantage-strategic_threat = Stratejik Tehdit
 ui-renderer-advantage-total = Toplam
 ui-renderer-advantage-hp_incomplete = HP/gemi verileri eksik. Yalnızca puan faktörleri gösteriliyor
 
+## ui.renderer.player_card
+ui-renderer-player_card-close = Kapat
+ui-renderer-pin-pin = Odağı sabitle
+ui-renderer-pin-unpin = Odağı serbest bırak
+ui-renderer-player_card-empty = Bu oyuncu için kayıt yok.
+ui-renderer-aim-target = { $ship } ({ $player }) hedefleniyor
+ui-renderer-aim-no_target = Nişan noktasının yakınında gemi yok
+ui-renderer-aim-locked = Kilitli
+ui-renderer-aim-estimated = Nişan noktasından tahmin edildi
+ui-renderer-aim-distance = Nişan noktası { $km } km uzakta
+ui-renderer-player_event-consumable = { $consumable } kullanıldı
+ui-renderer-player_event-support_sent = { $ship } ({ $player }) gemisine { $consumable } gönderildi
+ui-renderer-player_event-support_received = { $ship } ({ $player }) gemisinden { $consumable } alındı
+ui-renderer-support-from = { $ship } ({ $player }) gemisinden
+ui-renderer-support-remaining = { $seconds } sn kaldı
+ui-renderer-support-no_limit = Süre sınırı yok
+ui-renderer-player_event-kill = { $ship } ({ $player }) yok edildi
+ui-renderer-player_event-death = { $ship } ({ $player }) tarafından yok edildi
+ui-renderer-player_event-death_unattributed = Yok edildi
+ui-renderer-player_event-heavy_damage = { $hp } HP kaybedildi (%{ $percent })
+ui-renderer-player_event-health_left = { $left } / { $max } HP kaldı
+ui-renderer-player_event-cap_entered = { $cap } bölgesine girdi
+ui-renderer-player_event-cap_captured = { $cap } ele geçirildi
+
 ## ui.renderer.context
 ui-renderer-context-show_trail = İzi Göster
 ui-renderer-context-disable_other_trails = Tüm Diğer İzleri Devre Dışı Bırak
@@ -892,6 +926,7 @@ ui-renderer-context-disable_all = Tümünü Devre Dışı Bırak
 ui-renderer-context-disable_other_ranges = Tüm Diğer Menzilleri Devre Dışı Bırak
 ui-renderer-context-enable_all_ranges = Tüm Gemilerin Menzillerini Etkinleştir
 ui-renderer-context-realtime_armor = Gerçek Zamanlı Zırhı Göster
+ui-renderer-context-show_events = Olayları göster
 
 ## ui.renderer.controls
 ui-renderer-controls-jump_to_start = Başa atla
@@ -928,6 +963,7 @@ ui-renderer-settings-chat_label = Sohbet
 ui-renderer-settings-kill_feed = Öldürme Akışı
 ui-renderer-settings-score_label = Puan
 ui-renderer-settings-score_timers = Puan Sayaçları
+ui-renderer-settings-animations = Animasyonlar
 ui-renderer-settings-team_advantage = Takım Avantajı
 ui-renderer-settings-team_rosters = Takım Kadroları
 ui-renderer-settings-stats_panel = İstatistik Paneli
@@ -1071,8 +1107,6 @@ ui-armor-angle_bad = 45 derecenin üstünde
 ui-armor-trajectory_ship = Gemi:
 ui-armor-trajectory_select_ship = Gemi seç
 ui-armor-trajectory_ship_tooltip = Yörünge mermisini sağlayan gemiyi seçin
-ui-armor-trajectory_add_ship = Ateş eden gemi ekle
-ui-armor-trajectory_add_ship_tooltip = Gemi arayıp eklemek için Delme Kontrolü'nü aç
 ui-armor-trajectory_shell = Mermi:
 ui-armor-trajectory_select_shell = Mermi seç
 ui-armor-trajectory_shell_tooltip = Yörünge atışlarında kullanılacak mermiyi seçin
@@ -1222,6 +1256,10 @@ advantage-absolute = Mutlak
 advantage-strong = Güçlü
 advantage-moderate = Orta
 advantage-weak = Zayıf
+renderer-roster-allies = Müttefikler
+renderer-roster-enemies = Düşmanlar
+renderer-roster-alive = { $alive } / { $total } hayatta
+renderer-roster-ping = PING { $hits }
 
 ## ui.search
 ui-search-edit_value = Değeri düzenle
@@ -1552,6 +1590,8 @@ ui-replay-renderer-pause = Duraklat
 
 ## ui.renderer.annotations
 ui-renderer-annotations-title = Çizim Araçları
+ui-renderer-annotations-pin = Çizim araçlarını sabitle
+ui-renderer-annotations-unpin = Çizim araçlarının sabitlemesini kaldır
 ui-renderer-annotations-undo = Geri Al
 ui-renderer-annotations-redo = Yinele
 ui-renderer-annotations-ship_hint = Gemi bul

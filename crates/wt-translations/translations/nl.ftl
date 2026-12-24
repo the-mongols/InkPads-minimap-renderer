@@ -392,6 +392,15 @@ ui-replay-consumable_charges_unlimited = { $used } gebruikt (onbeperkte ladingen
 ui-replay-consumable_header_remaining = Resterend
 ui-replay-consumable_header_total = Totaal
 ui-replay-consumable_charges_infinite = ∞
+ui-replay-consumable_sent_to = { $count ->
+    [1] Verzonden naar { $ship } ({ $player })
+   *[other] Verzonden naar { $ship } ({ $player }) x{ $count }
+}
+ui-replay-consumable_received_from = { $count ->
+    [1] { $consumable } van { $ship } ({ $player })
+   *[other] { $consumable } van { $ship } ({ $player }) x{ $count }
+}
+ui-replay-sections-supports_received = Ontvangen ondersteunende verbruiksartikelen ({ $total }):
 ui-replay-autoload_latest = Nieuwste replay automatisch laden
 ui-replay-autoload_latest_tooltip = Een wedstrijd openen zodra het spel klaar is met wegschrijven
 ui-replay-anonymize_names = Spelersnamen anonimiseren
@@ -468,6 +477,7 @@ ui-replay-timeline_kind_cap_contested = Innamepunt betwist
 ui-replay-timeline_kind_cap_flipped = Innamepunt veroverd
 ui-replay-timeline_kind_cap_being_captured = Innamepunt wordt veroverd
 ui-replay-timeline_kind_radar = Radar gebruikt
+ui-replay-timeline_kind_support_consumable = Ondersteuningsverbruiksartikel
 ui-replay-timeline_kind_advantage = Voordeelwijziging
 ui-replay-timeline_kind_disconnected = Verbinding verbroken
 
@@ -1040,6 +1050,30 @@ ui-renderer-advantage-strategic_threat = Strategische dreiging
 ui-renderer-advantage-total = Totaal
 ui-renderer-advantage-hp_incomplete = HP/scheepsgegevens onvolledig. Alleen scorefactoren weergegeven
 
+## ui.renderer.player_card
+ui-renderer-player_card-close = Sluiten
+ui-renderer-pin-pin = Focus vastzetten
+ui-renderer-pin-unpin = Focus losmaken
+ui-renderer-player_card-empty = Niets vastgelegd voor deze speler.
+ui-renderer-aim-target = Richt op { $ship } ({ $player })
+ui-renderer-aim-no_target = Geen schip bij het richtpunt
+ui-renderer-aim-locked = Vergrendeld
+ui-renderer-aim-estimated = Geschat uit het richtpunt
+ui-renderer-aim-distance = Richtpunt op { $km } km
+ui-renderer-player_event-consumable = { $consumable } gebruikt
+ui-renderer-player_event-support_sent = { $consumable } naar { $ship } ({ $player }) gestuurd
+ui-renderer-player_event-support_received = { $consumable } van { $ship } ({ $player }) ontvangen
+ui-renderer-support-from = van { $ship } ({ $player })
+ui-renderer-support-remaining = nog { $seconds } s
+ui-renderer-support-no_limit = Geen tijdslimiet
+ui-renderer-player_event-kill = { $ship } ({ $player }) vernietigd
+ui-renderer-player_event-death = Vernietigd door { $ship } ({ $player })
+ui-renderer-player_event-death_unattributed = Vernietigd
+ui-renderer-player_event-heavy_damage = { $hp } HP verloren ({ $percent }%)
+ui-renderer-player_event-health_left = { $left } / { $max } HP over
+ui-renderer-player_event-cap_entered = { $cap } binnengegaan
+ui-renderer-player_event-cap_captured = { $cap } veroverd
+
 ## ui.renderer.context
 ui-renderer-context-show_trail = Spoor tonen
 ui-renderer-context-disable_other_trails = Alle andere sporen uitschakelen
@@ -1055,6 +1089,7 @@ ui-renderer-context-disable_all = Alles uitschakelen
 ui-renderer-context-disable_other_ranges = Alle andere bereiken uitschakelen
 ui-renderer-context-enable_all_ranges = Bereiken van alle schepen inschakelen
 ui-renderer-context-realtime_armor = Realtime pantser tonen
+ui-renderer-context-show_events = Gebeurtenissen tonen
 
 ## ui.renderer.controls
 ui-renderer-controls-jump_to_start = Naar begin springen
@@ -1091,6 +1126,7 @@ ui-renderer-settings-chat_label = Chat
 ui-renderer-settings-kill_feed = Eliminatiefeed
 ui-renderer-settings-score_label = Score
 ui-renderer-settings-score_timers = Scoretimers
+ui-renderer-settings-animations = Animaties
 ui-renderer-settings-team_advantage = Teamvoordeel
 ui-renderer-settings-team_rosters = Teamopstellingen
 ui-renderer-settings-stats_panel = Statistiekenpaneel
@@ -1251,8 +1287,6 @@ ui-armor-angle_bad = boven 45 deg
 ui-armor-trajectory_ship = Schip:
 ui-armor-trajectory_select_ship = Schip selecteren
 ui-armor-trajectory_ship_tooltip = Kies het schip dat de granaat voor de baan levert
-ui-armor-trajectory_add_ship = Vurend schip toevoegen
-ui-armor-trajectory_add_ship_tooltip = Penetratiecontrole openen om een schip te zoeken en toe te voegen
 ui-armor-trajectory_shell = Granaat:
 ui-armor-trajectory_select_shell = Granaat selecteren
 ui-armor-trajectory_shell_tooltip = Kies de granaat die voor banen wordt gebruikt
@@ -1416,6 +1450,10 @@ advantage-absolute = Absoluut
 advantage-strong = Sterk
 advantage-moderate = Matig
 advantage-weak = Zwak
+renderer-roster-allies = Bondgenoten
+renderer-roster-enemies = Vijanden
+renderer-roster-alive = { $alive } / { $total } in leven
+renderer-roster-ping = PING { $hits }
 
 ## ui.search
 ui-search-edit_value = Waarde bewerken
@@ -1806,6 +1844,8 @@ ui-replay-renderer-pause = Pauze
 
 ## ui.renderer.annotations
 ui-renderer-annotations-title = Tekengereedschap
+ui-renderer-annotations-pin = Tekengereedschap vastzetten
+ui-renderer-annotations-unpin = Tekengereedschap losmaken
 ui-renderer-annotations-undo = Ongedaan maken
 ui-renderer-annotations-redo = Opnieuw
 ui-renderer-annotations-ship_hint = Zoek een schip

@@ -379,6 +379,15 @@ ui-replay-consumable_charges_unlimited = Použito { $used } (neomezený počet n
 ui-replay-consumable_header_remaining = Zbývá
 ui-replay-consumable_header_total = Celkem
 ui-replay-consumable_charges_infinite = ∞
+ui-replay-consumable_sent_to = { $count ->
+    [1] Odesláno pro { $ship } ({ $player })
+   *[other] Odesláno pro { $ship } ({ $player }) x{ $count }
+}
+ui-replay-consumable_received_from = { $count ->
+    [1] { $consumable } od { $ship } ({ $player })
+   *[other] { $consumable } od { $ship } ({ $player }) x{ $count }
+}
+ui-replay-sections-supports_received = Přijatý podpůrný spotřební materiál ({ $total }):
 ui-replay-autoload_latest = Automaticky načíst nejnovější záznam
 ui-replay-autoload_latest_tooltip = Otevřít bitvu, jakmile ji hra dokončí zapisovat
 ui-replay-anonymize_names = Anonymizovat jména hráčů
@@ -452,6 +461,7 @@ ui-replay-timeline_kind_cap_contested = Sporný bod
 ui-replay-timeline_kind_cap_flipped = Bod obsazen
 ui-replay-timeline_kind_cap_being_captured = Bod se obsazuje
 ui-replay-timeline_kind_radar = Použit radar
+ui-replay-timeline_kind_support_consumable = Podpůrný spotřební materiál
 ui-replay-timeline_kind_advantage = Změna výhody
 ui-replay-timeline_kind_disconnected = Odpojení
 
@@ -1037,6 +1047,30 @@ ui-renderer-advantage-strategic_threat = Strategická hrozba
 ui-renderer-advantage-total = Celkem
 ui-renderer-advantage-hp_incomplete = Data HP/lodí neúplná. Zobrazeny pouze faktory skóre
 
+## ui.renderer.player_card
+ui-renderer-player_card-close = Zavřít
+ui-renderer-pin-pin = Připnout zaměření
+ui-renderer-pin-unpin = Odepnout zaměření
+ui-renderer-player_card-empty = Pro tohoto hráče nebylo nic zaznamenáno.
+ui-renderer-aim-target = Míří na { $ship } ({ $player })
+ui-renderer-aim-no_target = U bodu míření není žádná loď
+ui-renderer-aim-locked = Zaměřeno
+ui-renderer-aim-estimated = Odhadnuto z bodu míření
+ui-renderer-aim-distance = Bod míření je { $km } km daleko
+ui-renderer-player_event-consumable = Použito: { $consumable }
+ui-renderer-player_event-support_sent = Odesláno { $consumable } pro { $ship } ({ $player })
+ui-renderer-player_event-support_received = Přijato { $consumable } od { $ship } ({ $player })
+ui-renderer-support-from = od { $ship } ({ $player })
+ui-renderer-support-remaining = zbývá { $seconds } s
+ui-renderer-support-no_limit = Bez časového limitu
+ui-renderer-player_event-kill = Zničena { $ship } ({ $player })
+ui-renderer-player_event-death = Zničena lodí { $ship } ({ $player })
+ui-renderer-player_event-death_unattributed = Zničena
+ui-renderer-player_event-heavy_damage = Ztraceno { $hp } HP ({ $percent } %)
+ui-renderer-player_event-health_left = Zbývá { $left } / { $max } HP
+ui-renderer-player_event-cap_entered = Vjel do { $cap }
+ui-renderer-player_event-cap_captured = Obsadil { $cap }
+
 ## ui.renderer.context
 ui-renderer-context-show_trail = Zobrazit stopu
 ui-renderer-context-disable_other_trails = Zakázat všechny ostatní stopy
@@ -1052,6 +1086,7 @@ ui-renderer-context-disable_all = Zakázat vše
 ui-renderer-context-disable_other_ranges = Zakázat všechny ostatní dostoely
 ui-renderer-context-enable_all_ranges = Povolit dostoely všech lodí
 ui-renderer-context-realtime_armor = Zobrazit pancíř v reálném čase
+ui-renderer-context-show_events = Zobrazit události
 
 ## ui.renderer.controls
 ui-renderer-controls-jump_to_start = Přeskočit na začátek
@@ -1088,6 +1123,7 @@ ui-renderer-settings-chat_label = Chat
 ui-renderer-settings-kill_feed = Přehled zabití
 ui-renderer-settings-score_label = Skóre
 ui-renderer-settings-score_timers = Časovače skóre
+ui-renderer-settings-animations = Animace
 ui-renderer-settings-team_advantage = Výhoda týmu
 ui-renderer-settings-team_rosters = Sestavy týmů
 ui-renderer-settings-stats_panel = Panel statistik
@@ -1249,8 +1285,6 @@ ui-armor-angle_bad = nad 45 deg
 ui-armor-trajectory_ship = Loď:
 ui-armor-trajectory_select_ship = Vybrat loď
 ui-armor-trajectory_ship_tooltip = Vyberte loď, jejíž střela se použije pro trajektorii
-ui-armor-trajectory_add_ship = Přidat střílející loď
-ui-armor-trajectory_add_ship_tooltip = Otevřít kontrolu průniku pro vyhledání a přidání lodi
 ui-armor-trajectory_shell = Střela:
 ui-armor-trajectory_select_shell = Vybrat střelu
 ui-armor-trajectory_shell_tooltip = Vyberte střelu použitou pro simulaci trajektorie
@@ -1416,6 +1450,10 @@ advantage-absolute = Absolutní
 advantage-strong = Silná
 advantage-moderate = Střední
 advantage-weak = Slabá
+renderer-roster-allies = Spojenci
+renderer-roster-enemies = Nepřátelé
+renderer-roster-alive = { $alive } / { $total } naživu
+renderer-roster-ping = PING { $hits }
 
 ## ui.search
 ui-search-edit_value = Upravit hodnotu
@@ -1810,6 +1848,8 @@ ui-replay-renderer-pause = Pozastavit
 
 ## ui.renderer.annotations
 ui-renderer-annotations-title = Kreslicí nástroje
+ui-renderer-annotations-pin = Připnout kreslicí nástroje
+ui-renderer-annotations-unpin = Odepnout kreslicí nástroje
 ui-renderer-annotations-undo = Zpět
 ui-renderer-annotations-redo = Znovu
 ui-renderer-annotations-ship_hint = Najít loď

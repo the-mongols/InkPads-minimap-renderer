@@ -51,6 +51,7 @@ use wowsunpack::game_types::PlaneId;
 use wowsunpack::game_types::Ribbon;
 
 use crate::components::Aim;
+use crate::components::BuffRecord;
 use crate::components::BuffZoneData;
 use crate::components::Building;
 use crate::components::BuildingState;
@@ -62,6 +63,8 @@ use crate::components::MinimapPlacement;
 use crate::components::Plane;
 use crate::components::PlaneState;
 use crate::components::ProjectileState;
+use crate::components::ShipBuff;
+use crate::components::ShipBuffs;
 use crate::components::SmokeScreen;
 use crate::components::SmokeScreenState;
 use crate::components::Transform3d;
@@ -79,6 +82,10 @@ use crate::resources::DeadShips;
 use crate::resources::EntityIndex;
 use crate::resources::KillLog;
 use crate::resources::MatchState;
+use crate::resources::PingMark;
+use crate::resources::PingMarkKey;
+use crate::resources::PingerWave;
+use crate::resources::Pingers;
 use crate::resources::PlayerIndex;
 use crate::resources::ScoringRules as ScoringRulesResource;
 use crate::resources::SelfStats;
@@ -110,6 +117,7 @@ pub struct QueryCache {
     smoke_state: QueryState<(&'static GameId, &'static SmokeScreenState)>,
     vehicle_by_entity: QueryState<&'static VehicleState>,
     aim_by_entity: QueryState<&'static Aim>,
+    buffs_by_entity: QueryState<&'static ShipBuffs>,
 }
 
 impl QueryCache {
@@ -131,6 +139,7 @@ impl QueryCache {
             smoke_state: world.query(),
             vehicle_by_entity: world.query(),
             aim_by_entity: world.query(),
+            buffs_by_entity: world.query(),
         }
     }
 
@@ -155,6 +164,7 @@ impl QueryCache {
         self.smoke_state.update_archetypes(world);
         self.vehicle_by_entity.update_archetypes(world);
         self.aim_by_entity.update_archetypes(world);
+        self.buffs_by_entity.update_archetypes(world);
     }
 }
 
@@ -219,10 +229,28 @@ impl<'w> BattleView<'w> {
         self.cache.vehicles.iter_manual(self.world).map(|(gid, vs)| (gid.0, &vs.0)).collect()
     }
 
-    /// Aim state (turret/target yaws, selected ammo) for a single entity.
+    /// Aim state (turret yaws, aim points, weapon locks, selected ammo) for a single entity.
     pub fn aim(&self, id: EntityId) -> Option<&'w Aim> {
         let entity = self.entity_of(id)?;
         self.cache.aim_by_entity.get_manual(self.world, entity).ok()
+    }
+
+    /// Buffs on a vehicle, in the server's list order. Empty for an entity
+    /// without any. A timed buff the server has not yet removed may have run
+    /// out; compare [`ShipBuff::ends_at`].
+    pub fn ship_buffs(&self, id: EntityId) -> impl Iterator<Item = &'w ShipBuff> {
+        self.buffs_of(id).into_iter().flat_map(ShipBuffs::buffs)
+    }
+
+    /// Every buff a vehicle has had since it was first seen, in the order each
+    /// appeared, with when it left the vehicle's list.
+    pub fn ship_buff_history(&self, id: EntityId) -> &'w [BuffRecord] {
+        self.buffs_of(id).map_or(&[], ShipBuffs::history)
+    }
+
+    fn buffs_of(&self, id: EntityId) -> Option<&'w ShipBuffs> {
+        let entity = self.entity_of(id)?;
+        self.cache.buffs_by_entity.get_manual(self.world, entity).ok()
     }
 
     /// Coarse entity kind for a single entity, if tracked.
@@ -274,12 +302,12 @@ impl<'w> BattleView<'w> {
             .collect()
     }
 
-    /// World-space gun aim yaw (radians) per entity.
+    /// World-space main battery aim bearing (radians) per entity.
     pub fn target_yaws(&self) -> HashMap<EntityId, f32> {
         self.cache
             .aims
             .iter_manual(self.world)
-            .filter_map(|(gid, aim)| aim.target_yaw.map(|r| (gid.0, r.value())))
+            .filter_map(|(gid, aim)| aim.artillery.map(|point| (gid.0, point.yaw.value())))
             .collect()
     }
 
@@ -382,6 +410,19 @@ impl<'w> BattleView<'w> {
                 ProjectileState::Artillery { .. } => None,
             })
             .collect()
+    }
+
+    /// Submarine sonar waves in the order sent, including some whose front
+    /// has already stopped. Where a front is at a clock, if it is still moving,
+    /// is [`PingerWave::front_at`].
+    pub fn pinger_waves(&self) -> &'w [PingerWave] {
+        &self.world.resource::<Pingers>().waves
+    }
+
+    /// Ships marked by a submarine's sonar, keyed by submarine and ship. A
+    /// mark may have lapsed since the last packet; compare its `expires_at`.
+    pub fn ping_marks(&self) -> &'w HashMap<PingMarkKey, PingMark> {
+        &self.world.resource::<Pingers>().marks
     }
 
     /// Buff zone states (arms race powerup drops) keyed by entity id.

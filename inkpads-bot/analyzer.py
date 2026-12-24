@@ -87,6 +87,7 @@ class ReplayAnalyzer:
             "received": 0,
             "spotting": 0,
             "potential": 0,
+            "frags": 0,
             "current_health": 0
         })
 
@@ -824,7 +825,8 @@ class ReplayAnalyzer:
                 self.sunk_ships.add(eid)
                 s = self.ships[eid]
                 killer_eid = args[8] if len(args) > 8 else None
-                if killer_eid and killer_eid in self.ships and killer_eid not in self.sunk_ships:
+                if killer_eid and killer_eid in self.ships:
+                    self.player_stats[killer_eid]["frags"] = self.player_stats[killer_eid].get("frags", 0) + 1
                     lev = self._get_live_leverage(clock)
                     victim_class = s.get("ship_class") or "CA"
                     v_weight = self.class_weights.get(victim_class, 1.00)
@@ -979,10 +981,10 @@ class ReplayAnalyzer:
             # Base accrued WPA from live action-time events
             accrued_wpa = self.player_wpa.get(eid, 0.0)
 
-            # Fallback for non-self players only if live damage events were absent:
-            if accrued_wpa == 0.0 and dmg > 0:
-                class_mult = self.class_weights.get(s_class, 1.0)
-                accrued_wpa = (float(dmg) / 40000.0) * class_mult * 0.90
+            # Fallback for players only if live damage events were absent (use neutral target weight 1.0 matching renderer.rs)
+            frags = int(st.get("frags", 0) or 0)
+            if accrued_wpa == 0.0 and (dmg > 0 or frags > 0):
+                accrued_wpa = ((float(dmg) / 40000.0) * 1.00 * 0.90) + (frags * 0.25)
 
             # Add survival efficiency bonus only for survivors (matching renderer.rs)
             wpa_efficiency = 0.0
@@ -1021,6 +1023,7 @@ class ReplayAnalyzer:
                 "received": rcv,
                 "spotting": st.get("spotting", 0),
                 "potential": st.get("potential", 0),
+                "frags": frags,
                 "wpa": total_wpa,
                 "uwpa": total_uwpa,
                 "survived": eid not in self.sunk_ships

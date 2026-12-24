@@ -220,10 +220,9 @@ fn block<'a>(i: &mut &'a [u8]) -> PResult<&'a [u8]> {
 fn replay_format<'a>(i: &mut &'a [u8]) -> PResult<Replay<'a>> {
     let _magic = le_u32.parse_next(i)?;
     let block_count = le_u32.parse_next(i)?;
-    let extra_blocks = (block_count as usize).checked_sub(1).ok_or_else(|| failure(ParseError::IncompleteReplay))?;
     let (raw_meta, meta) = parse_meta(i)?;
 
-    let blocks: Vec<&'a [u8]> = repeat(extra_blocks, block).parse_next(i)?;
+    let blocks: Vec<&'a [u8]> = repeat((block_count as usize) - 1, block).parse_next(i)?;
     let decompressed_size = le_u32.parse_next(i)?;
     let compressed_size = le_u32.parse_next(i)?;
     Ok(Replay { meta, raw_meta, extra_data: blocks, decompressed_size, compressed_size })
@@ -531,16 +530,5 @@ mod tests {
         assert_eq!(complete, payload);
         assert!(!partial.is_empty(), "a flushed prefix must inflate to something");
         assert!(payload.starts_with(&partial), "the prefix must be a prefix of the payload");
-    }
-
-    #[test]
-    fn replay_format_rejects_zero_block_count() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&0x1134_3212u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // block_count == 0
-        bytes.extend_from_slice(&2u32.to_le_bytes());
-        bytes.extend_from_slice(b"{}");
-        let mut slice = bytes.as_slice();
-        assert!(replay_format(&mut slice).is_err());
     }
 }

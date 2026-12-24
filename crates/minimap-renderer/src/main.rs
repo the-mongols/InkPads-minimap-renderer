@@ -223,9 +223,13 @@ struct Args {
     #[arg(long = "discord-layout")]
     discord_layout: bool,
 
-    /// Enable high-density webapp/VOD Vault layout (teammate performance table, 30/70 bottom feed split)
+    /// Enable high-density webapp/VOD Vault layout (Profile 1: self stats, friendly + enemy tables, inline feeds)
     #[arg(long = "inkpads-layout")]
     inkpads_layout: bool,
+
+    /// Enable Clan Battles dual-table focus layout (Profile 2: 60/40 friendly-weighted dual tables + top scoreboard strip)
+    #[arg(long = "inkpads-dual-layout")]
+    inkpads_dual_layout: bool,
 
     /// Enable King of the Sea (KOTS) tournament dual-render layout (dual team tables, scoreboard strip above map)
     #[arg(long = "kots-layout")]
@@ -451,7 +455,7 @@ fn main() -> Result<(), Report> {
     };
     // Merged/dual replays default to a clean 1:1 map layout without stats panel sidebars
     let merge_mode = !args.merge.is_empty() || args.red_replay.is_some();
-    if merge_mode && !args.stats_panel && !args.kots_layout {
+    if merge_mode && !args.stats_panel && !args.kots_layout && !args.inkpads_dual_layout {
         config.show_stats_panel = false;
     }
     config.apply_cli_overrides(&wows_minimap_renderer::config::CliOverrides {
@@ -476,6 +480,7 @@ fn main() -> Result<(), Report> {
         aspect_ratio_16_9: args.aspect_ratio_16_9,
         discord_layout: args.discord_layout,
         inkpads_layout: args.inkpads_layout,
+        inkpads_dual_layout: args.inkpads_dual_layout,
         kots_layout: args.kots_layout,
         ship_scale: args.ship_scale,
         team0_name: args.team0_name.clone(),
@@ -504,6 +509,7 @@ fn main() -> Result<(), Report> {
         options.stats_panel_width,
     );
     target.inkpads_layout = options.inkpads_layout;
+    target.inkpads_dual_layout = options.inkpads_dual_layout;
     target.kots_layout = options.kots_layout;
     target.ship_scale = options.ship_scale;
 

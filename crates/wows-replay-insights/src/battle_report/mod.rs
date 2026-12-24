@@ -2,10 +2,14 @@
 //! that feeds it.
 
 mod build;
+mod economics;
+mod kills;
 mod resolve;
 mod results;
 
 pub use build::*;
+pub use economics::*;
+pub use kills::*;
 pub use resolve::resolve_battle_results;
 pub use results::*;
 
@@ -15,12 +19,14 @@ use std::time::Duration;
 
 use serde_json::Value;
 use wows_battle_world::report::BattleReport;
+use wows_replays::Rc;
 use wows_replays::ReplayMeta;
 use wows_replays::analyzer::battle_controller::BattleResult;
 use wows_replays::analyzer::battle_controller::ConnectionChangeInfo;
 use wows_replays::analyzer::battle_controller::ConnectionChangeKind;
 use wows_replays::analyzer::battle_controller::Player;
 use wows_replays::analyzer::battle_controller::state::ActiveConsumable;
+use wows_replays::analyzer::battle_controller::state::TeamScore;
 use wows_replays::analyzer::decoder::DamageStatEntry;
 use wows_replays::types::AccountId;
 use wows_replays::types::EntityId;
@@ -30,14 +36,19 @@ use wowsunpack::data::ResourceLoader;
 use wowsunpack::data::TranslationKey;
 use wowsunpack::data::Version;
 use wowsunpack::game_params::provider::GameMetadataProvider;
+use wowsunpack::game_params::translations::translate_consumable;
+use wowsunpack::game_params::translations::translate_consumable_description;
 use wowsunpack::game_params::types::GameParamProvider;
 use wowsunpack::game_params::types::ParamData;
 use wowsunpack::game_params::types::Species;
 use wowsunpack::game_types::BattleType;
+use wowsunpack::game_types::ConsumableUsageParams;
 use wowsunpack::game_types::DamageStatCategory;
+use wowsunpack::game_types::FinishType;
 use wowsunpack::rating_scope::RatingScope;
 use wowsunpack::recognized::Recognized;
 
+use crate::consumable_label::consumable_display_name;
 use crate::match_contribution::CriticalBursts;
 use crate::match_contribution::MatchContributionResult;
 use crate::match_contribution::MatchContributionVersion;
@@ -65,6 +76,13 @@ pub struct MatchMetadata {
     /// independently of `battle_result`: a replay can carry one without the
     /// other.
     pub results_battle_result: Option<BattleResult>,
+    /// Why the battle ended, from the `BattleEnd` packet. `None` when the stream carries no end
+    /// reason.
+    #[serde(skip)]
+    pub finish_type: Option<Recognized<FinishType>>,
+    /// Each team's points when the stream ended.
+    #[serde(skip)]
+    pub team_scores: Vec<TeamScore>,
 }
 
 impl MatchMetadata {
@@ -142,6 +160,9 @@ pub struct NormalizedPlayer {
     pub achievements: Vec<AchievementResult>,
     pub ribbons: Vec<RibbonResult>,
     pub consumables: Vec<ConsumableResult>,
+    /// The support consumables other ships sent this one.
+    #[serde(skip_serializing_if = "ReceivedSupports::is_empty")]
+    pub supports_received: ReceivedSupports,
     pub heal_count: Option<u32>,
     pub personal_rating: Option<PersonalRatingResult>,
     pub match_contribution: Option<MatchContributionResult>,
@@ -270,24 +291,26 @@ impl NormalizedPlayer {
     /// Re-derives every field the metadata provider names, for a locale
     /// change.
     ///
-    /// `player` is the same entity this was built from; the provider names
-    /// the ship, the bot, the build, the earned awards and the ships a
-    /// match contribution burst landed on, and all of those change with the
-    /// active language. What is left alone is what the provider never named:
-    /// the raw username, the results figures, and the rating's figures.
-    pub fn refresh_translations(&mut self, player: &Player, provider: &GameMetadataProvider, version: &Version) {
-        let state = player.initial_state();
+    /// `player` is the same entity this was built from, and `roster` is every
+    /// player of its battle; the provider names the ship, the bot, the build,
+    /// the earned awards, the ships a match contribution burst landed on, the
+    /// ships and players its support consumables went to, the support
+    /// consumables it received and the ships and players that sent them, and
+    /// all of those change with the active language. What is left alone is
+    /// what the provider never named: the raw username, the results figures,
+    /// and the rating's figures.
+    pub fn refresh_translations(
+        &mut self,
+        player: &Player,
+        roster: &[Rc<Player>],
+        provider: &GameMetadataProvider,
+        version: &Version,
+    ) {
         let vehicle_param = player.vehicle();
 
         self.ship_name = provider.localized_name_from_param(vehicle_param);
 
-        self.display_name = if state.is_bot() && state.username().starts_with("IDS_") {
-            provider
-                .localized_name_from_id(&TranslationKey::new(state.username()))
-                .unwrap_or_else(|| state.username().to_string())
-        } else {
-            state.username().to_string()
-        };
+        self.display_name = player_display_name(player, provider);
 
         self.build = TranslatedBuild::new(player, provider, version);
 
@@ -319,6 +342,31 @@ impl NormalizedPlayer {
             burst.victim_ship_name = GameParamProvider::game_param_by_id(provider, burst.victim_ship)
                 .and_then(|param| provider.localized_name_from_param(&param));
         }
+
+        let in_roster = |entity: EntityId| roster.iter().find(|player| player.initial_state().entity_id() == entity);
+
+        let recipients = self.consumables.iter_mut().flat_map(|consumable| consumable.recipients.iter_mut());
+        for recipient in recipients {
+            recipient.ship_name = GameParamProvider::game_param_by_id(provider, recipient.ship_id)
+                .and_then(|param| provider.localized_name_from_param(&param));
+            if let Some(receiver) = in_roster(recipient.entity_id) {
+                recipient.player_name = player_display_name(receiver, provider);
+            }
+        }
+
+        for support in self.supports_received.iter_mut() {
+            if let Some(name) = translate_consumable(&support.icon_key, provider) {
+                support.display_name = name;
+            }
+            if let Some(description) = translate_consumable_description(&support.icon_key, provider) {
+                support.description = description;
+            }
+            support.caster_ship_name = GameParamProvider::game_param_by_id(provider, support.caster_ship_id)
+                .and_then(|param| provider.localized_name_from_param(&param));
+            if let Some(caster) = in_roster(support.caster_entity_id) {
+                support.caster_player_name = player_display_name(caster, provider);
+            }
+        }
     }
 
     /// The ship's name for display: the localized name, else the ship's
@@ -345,7 +393,7 @@ impl NormalizedBattleReport {
             return;
         }
 
-        let battle_result = self.metadata.resolved_battle_result();
+        let is_win = matches!(self.metadata.resolved_battle_result(), Some(BattleResult::Win(_)));
 
         for player in &mut self.players {
             if player.personal_rating.is_some() {
@@ -355,10 +403,6 @@ impl NormalizedBattleReport {
                 continue;
             };
             let frags = player.server_results.as_ref().and_then(|results| results.kills).unwrap_or(0);
-            let is_win = matches!(
-                battle_result,
-                Some(BattleResult::Win(team)) | Some(BattleResult::Loss(team)) if team == player.team_id as i8
-            );
 
             player.personal_rating =
                 crate::personal_rating::rate_single_battle(table, player.ship_id, damage, frags, is_win);
@@ -446,6 +490,11 @@ impl NormalizedPlayer {
 pub struct NormalizedBattleReport {
     pub metadata: MatchMetadata,
     pub players: Vec<NormalizedPlayer>,
+    /// The recording player's credits and experience. `None` when the replay
+    /// carries no private results, the build's constants do not name them, or
+    /// the constants carry a malformed economics layout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub economics: Option<Economics>,
     /// Kept from the packet stream so match contribution can be rated once the
     /// expected values are loaded, after the `BattleReport` is gone.
     #[serde(skip)]
@@ -458,6 +507,9 @@ pub struct NormalizedBattleReport {
     /// means that player could not be rated, not that nobody tried.
     #[serde(skip)]
     pub match_contribution_version: Option<MatchContributionVersion>,
+    /// Every kill in packet order. Not part of serialized output.
+    #[serde(skip)]
+    pub kills: Vec<Kill>,
 }
 
 impl NormalizedBattleReport {
@@ -472,6 +524,9 @@ impl NormalizedBattleReport {
             .and_then(|s| serde_json::from_str(s).ok())
             .map(|raw| resolve_battle_results(raw, constants));
 
+        let roster: HashMap<EntityId, &Player> =
+            report.players().iter().map(|player| (player.initial_state().entity_id(), &**player)).collect();
+
         let mut players: Vec<NormalizedPlayer> = report
             .players()
             .iter()
@@ -479,12 +534,20 @@ impl NormalizedBattleReport {
                 let player_results = resolved_results
                     .as_ref()
                     .and_then(|r| r.pointer(&format!("/playersPublicInfo/{}", player.initial_state().db_id())));
-                build_player(player, report, provider, player_results)
+                build_player(player, report, provider, player_results, &roster)
             })
             .collect();
 
         attribute_received_damage(&mut players);
+        attribute_received_supports(&mut players);
         compute_inverse_percentages(&mut players);
+
+        let economics = resolved_results.as_ref().and_then(|r| r.get("privateDataList")).and_then(|private| {
+            let layout = EconomicsLayout::from_constants(constants)
+                .inspect_err(|e| tracing::warn!("battle results economics not read: {e}"))
+                .ok()?;
+            Economics::from_private_results(private, &layout)
+        });
 
         let metadata = MatchMetadata {
             map: report.map_name().to_string(),
@@ -495,12 +558,11 @@ impl NormalizedBattleReport {
             max_duration: report.max_duration(),
             played_duration: report.played_duration(),
             extra_duration: report.extra_duration(),
-            timestamp: try_replay_timestamp(meta).unwrap_or_else(|| {
-                tracing::warn!(date_time = %meta.dateTime, "failed to parse replay timestamp; defaulting to UNIX_EPOCH");
-                jiff::Timestamp::UNIX_EPOCH
-            }),
+            timestamp: replay_timestamp(meta),
             battle_result: report.battle_result().cloned(),
             results_battle_result: results_battle_result(&resolved_results, report),
+            finish_type: report.finish_type().cloned(),
+            team_scores: report.team_scores().to_vec(),
         };
 
         let torpedo_detections = TorpedoDetections::from_report(report, &players, provider);
@@ -509,9 +571,11 @@ impl NormalizedBattleReport {
         NormalizedBattleReport {
             metadata,
             players,
+            economics,
             torpedo_detections,
             critical_bursts,
             match_contribution_version: None,
+            kills: Kill::list(report),
         }
     }
 }
@@ -867,17 +931,20 @@ fn extract_server_results(pr: &Value, is_air_carrier: bool) -> ServerResults {
 
 /// Resolve a player's equipped consumables and tally activations against each
 /// slot. Ported from the toolkit's `resolve_player_consumables` (result-only).
+/// `roster` names the ships a support consumable was sent to, keyed by vehicle entity.
 fn resolve_player_consumables(
     player: &Player,
     provider: &GameMetadataProvider,
     version: Version,
     activations: &[ActiveConsumable],
+    roster: &HashMap<EntityId, &Player>,
 ) -> (Vec<ConsumableResult>, Option<u32>) {
     let Some(build) = crate::build::ResolvedBuild::from_player(player, provider, version) else {
         return (Vec::new(), None);
     };
 
     let mut charges_used: Vec<u32> = vec![0; build.slots.len()];
+    let mut targets: Vec<Vec<(EntityId, u32)>> = vec![Vec::new(); build.slots.len()];
     for activation in activations {
         let pick = build.slots.iter().enumerate().find(|(idx, slot)| {
             if slot.consumable_type.known() != activation.consumable.known() {
@@ -888,8 +955,20 @@ fn resolve_player_consumables(
                 wowsunpack::game_types::ChargeCount::Finite(total) => charges_used[*idx] < total,
             }
         });
-        if let Some((idx, _)) = pick {
-            charges_used[idx] = charges_used[idx].saturating_add(1);
+        let Some((idx, _)) = pick else {
+            continue;
+        };
+        charges_used[idx] = charges_used[idx].saturating_add(1);
+
+        let Some(ConsumableUsageParams::Entity { target_id, .. }) = activation.usage_params else {
+            continue;
+        };
+        let Ok(target) = u32::try_from(target_id).map(EntityId::from) else {
+            continue;
+        };
+        match targets[idx].iter_mut().find(|(id, _)| *id == target) {
+            Some((_, count)) => *count = count.saturating_add(1),
+            None => targets[idx].push((target, 1)),
         }
     }
 
@@ -904,23 +983,51 @@ fn resolve_player_consumables(
         .slots
         .iter()
         .zip(charges_used)
-        .map(|(slot, used)| {
-            let display_name = wowsunpack::game_params::translations::translate_consumable(&slot.icon_key, provider)
-                .unwrap_or_else(|| slot.consumable_type_raw.clone());
+        .zip(targets)
+        .map(|((slot, used), targets)| {
+            let display_name = consumable_display_name(&slot.icon_key, &slot.consumable_type_raw, provider);
             let description =
                 wowsunpack::game_params::translations::translate_consumable_description(&slot.icon_key, provider)
                     .unwrap_or_default();
+            // A target that is not a player's ship has no name to show.
+            let recipients = targets
+                .into_iter()
+                .filter_map(|(target, count)| {
+                    let recipient = roster.get(&target)?;
+                    Some(ConsumableRecipient {
+                        entity_id: target,
+                        ship_id: recipient.vehicle().id(),
+                        ship_name: provider.localized_name_from_param(recipient.vehicle()),
+                        player_name: player_display_name(recipient, provider),
+                        count,
+                    })
+                })
+                .collect();
             ConsumableResult {
                 display_name,
                 description,
                 icon_key: slot.icon_key.clone(),
                 charges_used: used,
                 total_charges: slot.total_charges,
+                recipients,
             }
         })
         .collect();
 
     (consumables, heal_count)
+}
+
+/// The name a player is shown under: bots whose username is an `IDS_` key
+/// translate to a readable name; humans keep their raw username.
+fn player_display_name(player: &Player, provider: &GameMetadataProvider) -> String {
+    let state = player.initial_state();
+    if state.is_bot() && state.username().starts_with("IDS_") {
+        provider
+            .localized_name_from_id(&TranslationKey::new(state.username()))
+            .unwrap_or_else(|| state.username().to_string())
+    } else {
+        state.username().to_string()
+    }
 }
 
 /// Extract one normalized player. Numeric derivations mirror the toolkit's
@@ -930,6 +1037,7 @@ fn build_player(
     report: &BattleReport,
     provider: &GameMetadataProvider,
     player_results: Option<&Value>,
+    roster: &HashMap<EntityId, &Player>,
 ) -> NormalizedPlayer {
     let vehicle = player.vehicle_entity();
     let state = player.initial_state();
@@ -937,10 +1045,7 @@ fn build_player(
     let relation = player.relation();
     let is_self = relation.is_self();
 
-    let species = vehicle_param.species().and_then(|r| r.known().cloned()).unwrap_or_else(|| {
-        tracing::warn!(ship = %vehicle_param.name(), "ship has no known species; defaulting to Auxiliary");
-        Species::Auxiliary
-    });
+    let species = vehicle_param.species().and_then(|r| r.known().cloned()).expect("ship has no species?");
 
     let ship_name = provider.localized_name_from_param(vehicle_param);
 
@@ -1057,6 +1162,7 @@ fn build_player(
         provider,
         report.version(),
         report.active_consumables().get(&state.entity_id()).map(Vec::as_slice).unwrap_or(&[]),
+        roster,
     );
 
     let time_lived_secs = vehicle.and_then(|v| v.death_info()).map(|death_info| death_info.time_lived().as_secs());
@@ -1067,15 +1173,7 @@ fn build_player(
     let division_label = report.divisions().get(&state.entity_id()).copied().map(|div| format!("({div})"));
     let division_id = if state.division_id() > 0 { Some(state.division_id() as u32) } else { None };
 
-    // Bots whose username is an IDS_ key translate to a readable name; humans
-    // keep their raw username. Mirrors mod.rs display_name.
-    let display_name = if state.is_bot() && state.username().starts_with("IDS_") {
-        provider
-            .localized_name_from_id(&TranslationKey::new(state.username()))
-            .unwrap_or_else(|| state.username().to_string())
-    } else {
-        state.username().to_string()
-    };
+    let display_name = player_display_name(player, provider);
 
     NormalizedPlayer {
         entity_id: state.entity_id(),
@@ -1109,6 +1207,7 @@ fn build_player(
         achievements,
         ribbons,
         consumables,
+        supports_received: ReceivedSupports::default(),
         heal_count,
         personal_rating: None,
         match_contribution: None,
@@ -1153,6 +1252,34 @@ fn connection_note(player: &Player, until: Option<Duration>) -> Option<Connectio
         .collect();
     let time_offline = TimeOffline::of(&changes, until);
     Some(ConnectionNote::Interrupted { events, time_offline })
+}
+
+/// Second pass: hands each player the support consumables the others sent it, from the
+/// recipients each caster's consumables list.
+fn attribute_received_supports(players: &mut [NormalizedPlayer]) {
+    let mut received: HashMap<EntityId, ReceivedSupports> = HashMap::new();
+    for caster in players.iter() {
+        for consumable in &caster.consumables {
+            for recipient in &consumable.recipients {
+                received.entry(recipient.entity_id).or_default().add(ReceivedSupport {
+                    display_name: consumable.display_name.clone(),
+                    description: consumable.description.clone(),
+                    icon_key: consumable.icon_key.clone(),
+                    caster_entity_id: caster.entity_id,
+                    caster_ship_id: caster.ship_id,
+                    caster_ship_name: caster.ship_name.clone(),
+                    caster_player_name: caster.display_name.clone(),
+                    count: recipient.count,
+                });
+            }
+        }
+    }
+
+    for player in players.iter_mut() {
+        if let Some(supports) = received.remove(&player.entity_id) {
+            player.supports_received = supports;
+        }
+    }
 }
 
 /// Second pass: attribute each player's received damage from the per-victim

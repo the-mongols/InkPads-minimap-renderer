@@ -353,6 +353,15 @@ ui-replay-consumable_charges_unlimited = 已使用 { $used } 次（次数无限�
 ui-replay-consumable_header_remaining = 剩余
 ui-replay-consumable_header_total = 总计
 ui-replay-consumable_charges_infinite = ∞
+ui-replay-consumable_sent_to = { $count ->
+    [1] 发送给 { $ship } ({ $player })
+   *[other] 发送给 { $ship } ({ $player }) x{ $count }
+}
+ui-replay-consumable_received_from = { $count ->
+    [1] { $consumable }，来自 { $ship } ({ $player })
+   *[other] { $consumable }，来自 { $ship } ({ $player }) x{ $count }
+}
+ui-replay-sections-supports_received = 收到的支援消耗品 ({ $total })：
 ui-replay-autoload_latest = 自动加载最新回放
 ui-replay-autoload_latest_tooltip = 游戏写入完成后立即打开比赛
 ui-replay-anonymize_names = 匿名化玩家名称
@@ -426,6 +435,7 @@ ui-replay-timeline_kind_cap_contested = 占领点争夺中
 ui-replay-timeline_kind_cap_flipped = 占领点被占领
 ui-replay-timeline_kind_cap_being_captured = 占领点正被占领
 ui-replay-timeline_kind_radar = 使用雷达
+ui-replay-timeline_kind_support_consumable = 支援消耗品
 ui-replay-timeline_kind_advantage = 优势变化
 ui-replay-timeline_kind_disconnected = 掉线
 
@@ -917,6 +927,30 @@ ui-renderer-advantage-strategic_threat = 战略威胁
 ui-renderer-advantage-total = 总计
 ui-renderer-advantage-hp_incomplete = HP/舰船数据不完整。仅显示分数因素
 
+## ui.renderer.player_card
+ui-renderer-player_card-close = 关闭
+ui-renderer-pin-pin = 固定焦点
+ui-renderer-pin-unpin = 取消固定焦点
+ui-renderer-player_card-empty = 该玩家没有记录。
+ui-renderer-aim-target = 正在瞄准 { $ship } ({ $player })
+ui-renderer-aim-no_target = 瞄准点附近没有舰船
+ui-renderer-aim-locked = 已锁定
+ui-renderer-aim-estimated = 根据瞄准点估计
+ui-renderer-aim-distance = 瞄准点距离 { $km } 公里
+ui-renderer-player_event-consumable = 使用了 { $consumable }
+ui-renderer-player_event-support_sent = 向 { $ship } ({ $player }) 发送了 { $consumable }
+ui-renderer-player_event-support_received = 从 { $ship } ({ $player }) 收到了 { $consumable }
+ui-renderer-support-from = 来自 { $ship } ({ $player })
+ui-renderer-support-remaining = 剩余 { $seconds } 秒
+ui-renderer-support-no_limit = 无时间限制
+ui-renderer-player_event-kill = 击沉了 { $ship } ({ $player })
+ui-renderer-player_event-death = 被 { $ship } ({ $player }) 击沉
+ui-renderer-player_event-death_unattributed = 被击沉
+ui-renderer-player_event-heavy_damage = 损失 { $hp } 生命值 ({ $percent }%)
+ui-renderer-player_event-health_left = 剩余 { $left } / { $max } 生命值
+ui-renderer-player_event-cap_entered = 进入 { $cap }
+ui-renderer-player_event-cap_captured = 占领 { $cap }
+
 ## ui.renderer.context
 ui-renderer-context-show_trail = 显示轨迹
 ui-renderer-context-disable_other_trails = 禁用所有其他轨迹
@@ -932,6 +966,7 @@ ui-renderer-context-disable_all = 全部禁用
 ui-renderer-context-disable_other_ranges = 禁用所有其他范围
 ui-renderer-context-enable_all_ranges = 启用所有舰船范围
 ui-renderer-context-realtime_armor = 显示实时装甲
+ui-renderer-context-show_events = 显示事件
 
 ## ui.renderer.controls
 ui-renderer-controls-jump_to_start = 跳至开始
@@ -968,6 +1003,7 @@ ui-renderer-settings-chat_label = 聊天
 ui-renderer-settings-kill_feed = 击沉通知
 ui-renderer-settings-score_label = 分数
 ui-renderer-settings-score_timers = 分数计时器
+ui-renderer-settings-animations = 动画
 ui-renderer-settings-team_advantage = 团队优势
 ui-renderer-settings-team_rosters = 队伍名单
 ui-renderer-settings-stats_panel = 统计面板
@@ -1115,8 +1151,6 @@ ui-armor-angle_bad = 大于 45 度
 ui-armor-trajectory_ship = 舰船：
 ui-armor-trajectory_select_ship = 选择舰船
 ui-armor-trajectory_ship_tooltip = 选择提供弹道炮弹的舰船
-ui-armor-trajectory_add_ship = 添加射击舰船
-ui-armor-trajectory_add_ship_tooltip = 打开穿深检查以搜索并添加舰船
 ui-armor-trajectory_shell = 炮弹：
 ui-armor-trajectory_select_shell = 选择炮弹
 ui-armor-trajectory_shell_tooltip = 选择用于弹道投射的炮弹
@@ -1268,6 +1302,10 @@ advantage-absolute = 绝对
 advantage-strong = 强势
 advantage-moderate = 中等
 advantage-weak = 弱势
+renderer-roster-allies = 友军
+renderer-roster-enemies = 敌军
+renderer-roster-alive = 存活 { $alive } / { $total }
+renderer-roster-ping = 声呐 { $hits }
 
 ## ui.search
 ui-search-edit_value = 编辑值
@@ -1598,6 +1636,8 @@ ui-replay-renderer-pause = 暂停
 
 ## ui.renderer.annotations
 ui-renderer-annotations-title = 绘图工具
+ui-renderer-annotations-pin = 固定绘图工具
+ui-renderer-annotations-unpin = 取消固定绘图工具
 ui-renderer-annotations-undo = 撤销
 ui-renderer-annotations-redo = 重做
 ui-renderer-annotations-ship_hint = 查找舰船

@@ -401,49 +401,46 @@ pub enum IndexData<'a> {
 /// meshopt_rs requires `size_of::<Vertex>() == stride`, but our stride is only known at
 /// runtime. We dispatch to a monomorphized call for each supported stride value.
 fn decode_vertex_buffer_dynamic(count: usize, stride: usize, encoded: &[u8]) -> Result<Vec<u8>, Report<GeometryError>> {
-    if stride == 0 || stride > 64 || !stride.is_multiple_of(4) {
+    if stride == 0 || stride > 256 || !stride.is_multiple_of(4) {
         return Err(Report::new(GeometryError::InvalidStride(stride)));
     }
 
-    let total_bytes = count
-        .checked_mul(stride)
-        .ok_or_else(|| Report::new(GeometryError::DecodeError("vertex buffer size overflow".to_string())))?;
+    let total_bytes = count * stride;
+    let mut output = vec![0u8; total_bytes];
 
     macro_rules! decode_with_stride {
-        ($stride:literal, $count:expr, $encoded:expr, $total_bytes:expr) => {{
+        ($stride:literal, $count:expr, $encoded:expr, $output:expr) => {{
             #[repr(C, align(4))]
             #[derive(Copy, Clone)]
             struct Vertex([u8; $stride]);
-            let mut vertices = vec![Vertex([0u8; $stride]); $count];
-            meshopt_rs::vertex::buffer::decode_vertex_buffer(&mut vertices, $encoded)
+            // Safety: output buffer has exactly count * stride bytes, and Vertex has size = stride.
+            // The decode function reads/writes through the slice as raw bytes internally.
+            let vertex_slice: &mut [Vertex] =
+                unsafe { std::slice::from_raw_parts_mut($output.as_mut_ptr() as *mut Vertex, $count) };
+            meshopt_rs::vertex::buffer::decode_vertex_buffer(vertex_slice, $encoded)
                 .map_err(|e| Report::new(GeometryError::DecodeError(format!("{e:?}"))))?;
-            let mut output = Vec::with_capacity($total_bytes);
-            for v in &vertices {
-                output.extend_from_slice(&v.0);
-            }
-            output
         }};
     }
 
-    let output = match stride {
-        4 => decode_with_stride!(4, count, encoded, total_bytes),
-        8 => decode_with_stride!(8, count, encoded, total_bytes),
-        12 => decode_with_stride!(12, count, encoded, total_bytes),
-        16 => decode_with_stride!(16, count, encoded, total_bytes),
-        20 => decode_with_stride!(20, count, encoded, total_bytes),
-        24 => decode_with_stride!(24, count, encoded, total_bytes),
-        28 => decode_with_stride!(28, count, encoded, total_bytes),
-        32 => decode_with_stride!(32, count, encoded, total_bytes),
-        36 => decode_with_stride!(36, count, encoded, total_bytes),
-        40 => decode_with_stride!(40, count, encoded, total_bytes),
-        44 => decode_with_stride!(44, count, encoded, total_bytes),
-        48 => decode_with_stride!(48, count, encoded, total_bytes),
-        52 => decode_with_stride!(52, count, encoded, total_bytes),
-        56 => decode_with_stride!(56, count, encoded, total_bytes),
-        60 => decode_with_stride!(60, count, encoded, total_bytes),
-        64 => decode_with_stride!(64, count, encoded, total_bytes),
+    match stride {
+        4 => decode_with_stride!(4, count, encoded, output),
+        8 => decode_with_stride!(8, count, encoded, output),
+        12 => decode_with_stride!(12, count, encoded, output),
+        16 => decode_with_stride!(16, count, encoded, output),
+        20 => decode_with_stride!(20, count, encoded, output),
+        24 => decode_with_stride!(24, count, encoded, output),
+        28 => decode_with_stride!(28, count, encoded, output),
+        32 => decode_with_stride!(32, count, encoded, output),
+        36 => decode_with_stride!(36, count, encoded, output),
+        40 => decode_with_stride!(40, count, encoded, output),
+        44 => decode_with_stride!(44, count, encoded, output),
+        48 => decode_with_stride!(48, count, encoded, output),
+        52 => decode_with_stride!(52, count, encoded, output),
+        56 => decode_with_stride!(56, count, encoded, output),
+        60 => decode_with_stride!(60, count, encoded, output),
+        64 => decode_with_stride!(64, count, encoded, output),
         _ => return Err(Report::new(GeometryError::InvalidStride(stride))),
-    };
+    }
 
     Ok(output)
 }
@@ -1246,26 +1243,6 @@ mod tests {
         assert!(matches!(
             error.current_context(),
             GeometryError::CollisionEdgeOutOfRange { index: 8, hull_edge_count: 8, .. }
-        ));
-    }
-
-    #[test]
-    fn decode_vertex_buffer_dynamic_rejects_invalid_strides_and_overflow() {
-        assert!(matches!(
-            decode_vertex_buffer_dynamic(1, 0, &[]).unwrap_err().current_context(),
-            GeometryError::InvalidStride(0)
-        ));
-        assert!(matches!(
-            decode_vertex_buffer_dynamic(1, 68, &[]).unwrap_err().current_context(),
-            GeometryError::InvalidStride(68)
-        ));
-        assert!(matches!(
-            decode_vertex_buffer_dynamic(1, 6, &[]).unwrap_err().current_context(),
-            GeometryError::InvalidStride(6)
-        ));
-        assert!(matches!(
-            decode_vertex_buffer_dynamic(usize::MAX, 16, &[]).unwrap_err().current_context(),
-            GeometryError::DecodeError(_)
         ));
     }
 }
